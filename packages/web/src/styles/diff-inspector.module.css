@@ -1,3 +1,14 @@
+@keyframes drawerReveal {
+  from {
+    opacity: 0;
+    transform: translateX(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
 .drawer {
   border-left: 1px solid var(--border-subtle);
   background: var(--bg-rail);
@@ -6,6 +17,16 @@
   height: 100%;
   min-width: 0;
   overflow: hidden;
+}
+
+.drawer:not([data-embedded="true"]) {
+  animation: drawerReveal 150ms var(--ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .drawer:not([data-embedded="true"]) {
+    animation: none;
+  }
 }
 
 .header {
@@ -126,6 +147,11 @@
   flex-shrink: 0;
 }
 
+:global(html[data-host-titlebar="custom"]) .tabBar {
+  min-height: 44px;
+  padding-right: calc(10px + var(--host-inset-right, 0px));
+}
+
 .tabStrip {
   display: flex;
   align-items: center;
@@ -141,18 +167,24 @@
 }
 
 .tabChip {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  border-bottom: 2px solid transparent;
   margin-bottom: -1px;
-  padding-bottom: 4px;
+  padding-bottom: 6px;
   flex-shrink: 0;
-  transition: border-color 120ms var(--ease-out);
 }
 
-.tabChip[data-active="true"] {
-  border-bottom-color: var(--accent-interactive);
+.tabActiveIndicator {
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--accent-interactive);
+  pointer-events: none;
 }
 
 .tabChipMain {
@@ -345,6 +377,12 @@
   .tabBar {
     padding: 8px 10px 0;
     gap: 6px;
+  }
+
+  :global(html[data-host-titlebar="custom"]) .drawer:not([data-embedded="true"]) > .tabBar {
+    min-height: 44px;
+    padding: 8px calc(10px + var(--host-inset-right, 0px)) 0
+      calc(10px + var(--host-inset-left, 0px));
   }
 
   .mobileBackBtn {

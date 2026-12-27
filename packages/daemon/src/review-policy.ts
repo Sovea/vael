@@ -1,5 +1,6 @@
 import type { ReviewVerdict, RunTranscript, RunTranscriptBlock, TaskRepoDiff } from "@vael/shared";
 import { getTranscriptBlocks, modelFamilyOf } from "@vael/shared";
+import { formatActiveDecisionsBlock, type HandoffDecisionInput } from "./handoff.js";
 
 /** Diff text included in a review prompt; larger diffs list the remaining files instead. */
 export const MAX_REVIEW_DIFF_CHARS = 60_000;
@@ -107,6 +108,7 @@ export function buildReviewPrompt(input: {
   baseRef: string;
   headSha: string;
   diff: TaskRepoDiff;
+  decisions?: readonly HandoffDecisionInput[];
 }): string {
   const { diff } = input;
   const commitLines = diff.commits
@@ -130,6 +132,12 @@ export function buildReviewPrompt(input: {
   }
 
   const request = input.latestRequest?.trim();
+  const decisionsSection = input.decisions
+    ? formatActiveDecisionsBlock(input.decisions, {
+        heading:
+          "## Active Decisions (Binding)\nCheck that the changes respect these active human decisions (flag concrete violations as blocking; do not enforce superseded decisions):",
+      })
+    : null;
   const sections = [
     `You are reviewing code changes that another coding agent (${input.implementers.join(", ")}) committed in the \`${input.mountSlug}\` repository. Your working directory is that repository. Read any file you need for context, but do not modify files, run mutating commands, or commit.`,
     [
@@ -146,6 +154,7 @@ export function buildReviewPrompt(input: {
           ]
         : []),
     ].join("\n"),
+    ...(decisionsSection ? [decisionsSection] : []),
     [
       `## Commits under review (${diff.commits.length}, \`${describeRange(input.baseRef, input.headSha)}\`)`,
       ...commitLines,
@@ -163,11 +172,11 @@ export function buildReviewPrompt(input: {
     ].join("\n"),
     [
       "## How to report",
-      "Look for correctness bugs, regressions, security problems, and requirements the change misses. Skip style preferences unless they hide a bug. For each finding, give the file and line, what is wrong, and a concrete scenario where it fails. If nothing is worth acting on, say so in one sentence.",
+      "Look for concrete correctness bugs, regressions, data loss or security problems, and clear requirement misses. Skip style preferences and speculative defensive checks unless you can show a concrete failure scenario. For each finding, give the file and line, what is wrong, and the exact scenario where it fails. If nothing is worth acting on, say so in one sentence.",
       "",
       "End your reply with exactly one line:",
       "VERDICT: clean | issues | blocking",
-      "(blocking: must be fixed before this change is used; issues: worth fixing; clean: nothing worth acting on)",
+      "(blocking: ONLY for concrete correctness bugs, data loss/security flaws, or requirement regressions with a clear failure path; issues: non-blocking flaws or worthwhile follow-ups; clean: nothing worth acting on — never mark speculative defensive checks as blocking)",
     ].join("\n"),
   ];
   return sections.join("\n\n");

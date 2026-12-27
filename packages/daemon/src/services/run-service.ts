@@ -2,17 +2,13 @@ import path from "node:path";
 import type {
   AgentConfigOption,
   AttachmentRecord,
-  EnqueueMessageInput,
   NodeExecutor,
-  NodeManagedRunSummary,
   NodeMcpServerSpec,
   NodeRunAttachment,
   NormalizedRunEvent,
   PendingPermissionRequest,
   PermissionMode,
   ProviderSessionRecord,
-  QueuedMessageRecord,
-  QueuePausedReason,
   RespondPermissionInput,
   RunIndexItem,
   RunLiveSnapshot,
@@ -25,9 +21,6 @@ import type {
   RunTranscript,
   RunTriggerKind,
   StartRunInput,
-  SteerTaskInput,
-  TaskDetail,
-  UpdateQueuedMessageInput,
   UpdateRunPermissionModeInput,
   UpdateRunPermissionModeResult,
   VaelEvent,
@@ -55,14 +48,12 @@ import {
   decisions,
   events,
   nodeAgentConfigs,
-  nodes,
   portSlots,
   processGroups,
   providerSessions,
   repos,
   runJournal,
   runs,
-  taskQueuedMessages,
   taskRepos,
   tasks,
 } from "../db/index.js";
@@ -120,8 +111,6 @@ export class RunService extends ControlPlaneService {
   private readonly runContexts = new Map<string, RunIngestionContext>();
   private readonly runWaiters = new Map<string, Array<() => void>>();
 
-  private readonly autoResumedRunIds = new Set<string>();
-
   /** Releases waiters and drops in-memory run state (hub shutdown). */
   dispose(): void {
     for (const runId of [...this.runWaiters.keys()]) {
@@ -142,79 +131,11 @@ export class RunService extends ControlPlaneService {
   }
 
   /**
-   * Reconciles in-flight runs left behind by a prior crash or daemon restart:
-   * - In-process local runs cannot survive a daemon restart and are marked interrupted immediately.
-   * - External WS node runs (including standalone local vael-node.service) enter a grace window
-   *   so the node can reconnect and reattach seamlessly without interrupting active agents.
-   */
-  reconcileOrphanedRunsOnStartup(): void {
-    // Runs whose start was never accepted by a node are still owned by the outbox: it re-delivers
-    // them after restart, so they are not orphans.
-    const undelivered = this.services.outbox.runIdsWithUndeliveredStart();
-    const staleRuns = this.ctx.db
-      .select()
-      .from(runs)
-      .where(inArray(runs.status, [...LIVE_RUN_STATUSES]))
-      .all()
-      .filter((r) => !this.activeRunPromises.has(r.id) && !undelivered.has(r.id));
-
-    if (staleRuns.length === 0) return;
-
-    const externalNodeIds = new Set<string>();
-    const immediateInterruptRunIds: string[] = [];
-
-    for (const r of staleRuns) {
-      const nodeRow = this.ctx.db.select().from(nodes).where(eq(nodes.id, r.nodeId)).get();
-      const isEmbeddedLocal =
-        !this.ctx.disableLocalNode &&
-        (nodeRow?.transport === "in_process" || this.ctx.executors.has(r.nodeId));
-      if (isEmbeddedLocal) {
-        immediateInterruptRunIds.push(r.id);
-      } else {
-        externalNodeIds.add(r.nodeId);
-      }
-    }
-
-    for (const runId of immediateInterruptRunIds) {
-      this.markRunInterrupted(
-        runId,
-        "daemon_restart",
-        "Interrupted by daemon restart — click Resume to continue.",
-      );
-    }
-
-    for (const nodeId of externalNodeIds) {
-      this.services.nodes.scheduleNodeReattachGrace(nodeId, "daemon_restart");
-    }
-  }
-
-  markRunInterrupted(runId: string, reason: string, message: string): void {
-    if (!this.ctx.sqlite.open) return;
-    const row = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
-    if (!row || !isLiveRunStatus(row.status)) return;
-
-    const now = Date.now();
-    const transcriptJson = this.transcriptForSettlement(row);
-
-    this.ctx.uow.run((tx) => {
-      this.settleFailedRunInTx(row, {
-        message,
-        interruptedReason: reason,
-        transcriptJson,
-        payloadExtra: { recoveredOnStartup: true },
-        now,
-      });
-      tx.afterCommit(() => this.releaseRunResources(row));
-    });
-    this.ctx.runDetached(() => this.services.decisions.maybeWakeWaitingParents(row.taskId));
-  }
-
-  /**
    * Settles a run as `failed` inside the caller's transaction: applies the shared terminal patch,
    * the shared task-failure rule, and records `run.failed`. Callers emit the returned event and
    * call `releaseRunResources` after the transaction commits.
    */
-  private settleFailedRunInTx(
+  settleFailedRunInTx(
     row: typeof runs.$inferSelect,
     input: {
       message: string;
@@ -233,7 +154,7 @@ export class RunService extends ControlPlaneService {
       ...(input.lastNodeEventSeq !== undefined ? { lastNodeEventSeq: input.lastNodeEventSeq } : {}),
     });
     if (!row.parentRunId && !isSideRunTrigger(row.triggerKind)) {
-      this.pauseQueueIfNonEmptyInTx(row.taskId, "run_failed", input.now);
+      this.services.runQueue.pauseQueueIfNonEmptyInTx(row.taskId, "run_failed", input.now);
     }
 
     if (row.integrationTurnId) this.dismissPendingDecisionsInTx(row, input.now);
@@ -1083,6 +1004,7 @@ export class RunService extends ControlPlaneService {
         tokenUsageJson: null,
         createdAt: now,
         startedAt: now,
+        dispatchedAt: null,
         endedAt: null,
       })
       .run();
@@ -1247,6 +1169,9 @@ export class RunService extends ControlPlaneService {
       if (!task) {
         throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
       }
+      if (!input.parentRunId && this.services.tasks.hasAnchoredArtifacts(taskId)) {
+        await this.services.tasks.refreshTaskMountHeadShas(taskId);
+      }
       const prepared = this.prepareRunAdmission(task, input, internalOptions);
       return this.ctx.uow.run((tx) =>
         this.admitRunInTx(tx, task, prepared, input, internalOptions),
@@ -1259,7 +1184,7 @@ export class RunService extends ControlPlaneService {
     // Deliver now (the commit already kicked delivery; this waits for the first attempt) so
     // callers still see deterministic dispatch failures as errors. Transient failures (node
     // briefly unreachable) stay queued in the outbox and are retried until the dispatch deadline.
-    await this.services.outbox.flushNodeOutbox(admission.nodeId);
+    await this.services.outbox.flushNodeOutbox(admission.nodeId, { taskId });
     const dispatchError = this.takeDispatchError(admission.runId);
     if (dispatchError) {
       throw dispatchError;
@@ -1279,7 +1204,7 @@ export class RunService extends ControlPlaneService {
     this.dispatchErrors.set(runId, { error, at: now });
   }
 
-  private takeDispatchError(runId: string): unknown {
+  takeDispatchError(runId: string): unknown {
     const entry = this.dispatchErrors.get(runId);
     this.dispatchErrors.delete(runId);
     return entry?.error;
@@ -1449,11 +1374,19 @@ export class RunService extends ControlPlaneService {
       });
     }
 
+    // Re-check dispatch fence before running a potentially expensive remote Git checkpoint so a
+    // run cancelled during repo mounting or workspace setup never stalls checkpoint locks.
+    if (!this.isDispatchCurrent(runId, dispatchId)) {
+      return;
+    }
+
     // Capture a non-polluting pre-turn Git snapshot for every top-level run so the user
     // can time-travel ("Edit from here") and restore multi-repo workspace state later.
     if (!input.parentRunId && !this.services.rewind.hasPreRunCheckpoint(runId)) {
       try {
-        await this.services.rewind.captureTaskCheckpoint(taskId, runId, "pre_run");
+        await this.services.rewind.captureTaskCheckpoint(taskId, runId, "pre_run", {
+          shouldPersist: () => this.isDispatchCurrent(runId, dispatchId),
+        });
       } catch (err) {
         this.ctx.logger.warn(
           { err, taskId, runId },
@@ -1476,7 +1409,10 @@ export class RunService extends ControlPlaneService {
       ) {
         return false;
       }
-      const tokenPatch = { runTokenHash: hashRunToken(runToken) };
+      const tokenPatch = {
+        runTokenHash: hashRunToken(runToken),
+        dispatchedAt: fresh.dispatchedAt ?? Date.now(),
+      };
       if (fresh.status === "queued") {
         this.transitionRunAndBroadcastInTx(tx, fresh, "starting", tokenPatch);
       } else {
@@ -1755,7 +1691,7 @@ export class RunService extends ControlPlaneService {
     }
   }
 
-  private getOrRehydrateRunContext(
+  getOrRehydrateRunContext(
     row: typeof runs.$inferSelect,
     allowLegacyEvents = true,
   ): RunIngestionContext {
@@ -2217,16 +2153,33 @@ export class RunService extends ControlPlaneService {
                 this.services.titles.scheduleRefinementCheck(fresh.taskId, "turn_settled");
               });
             }
+            if (fresh.readOnly === 0) {
+              tx.afterCommit(() => {
+                this.ctx.runDetached(async () => {
+                  if (this.services.tasks.hasAnchoredArtifacts(fresh.taskId)) {
+                    await this.services.tasks.refreshTaskMountHeadShas(fresh.taskId);
+                  }
+                });
+              });
+            }
           } else if (!fresh.parentRunId && !isSideRunTrigger(fresh.triggerKind)) {
             if (nextStatus === "waiting_decision") {
-              this.pauseQueueIfNonEmptyInTx(fresh.taskId, "waiting_decision", now);
+              this.services.runQueue.pauseQueueIfNonEmptyInTx(
+                fresh.taskId,
+                "waiting_decision",
+                now,
+              );
               tx.afterCommit(() => {
                 this.services.titles.scheduleRefinementCheck(fresh.taskId, "turn_settled");
               });
             } else if (nextStatus === "waiting_children") {
-              this.pauseQueueIfNonEmptyInTx(fresh.taskId, "waiting_children", now);
+              this.services.runQueue.pauseQueueIfNonEmptyInTx(
+                fresh.taskId,
+                "waiting_children",
+                now,
+              );
             } else if (nextStatus === "failed") {
-              this.pauseQueueIfNonEmptyInTx(fresh.taskId, "run_failed", now);
+              this.services.runQueue.pauseQueueIfNonEmptyInTx(fresh.taskId, "run_failed", now);
             }
           }
 
@@ -2301,7 +2254,9 @@ export class RunService extends ControlPlaneService {
     }
     const taskToDispatchQueue: string | null = dispatchQueueTaskId;
     if (taskToDispatchQueue) {
-      this.ctx.runDetached(() => this.maybeDispatchNextQueuedMessage(taskToDispatchQueue));
+      this.ctx.runDetached(() =>
+        this.services.runQueue.maybeDispatchNextQueuedMessage(taskToDispatchQueue),
+      );
     }
   }
 
@@ -2391,162 +2346,6 @@ export class RunService extends ControlPlaneService {
     });
   }
 
-  /**
-   * Called after an external WS node connects/reconnects and reports its managed runs.
-   * Reattaches live or finished-unacked runs seamlessly, and marks runs absent from the
-   * node as interrupted (optionally auto-resuming via providerSessionId).
-   */
-  async reattachRunsForNode(
-    nodeId: string,
-    reportedRuns: NodeManagedRunSummary[],
-    options?: { draining?: boolean },
-  ): Promise<void> {
-    const executor = this.ctx.executors.get(nodeId);
-    if (!executor) return;
-
-    const reportedMap = new Map<string, NodeManagedRunSummary>();
-    for (const r of reportedRuns) {
-      reportedMap.set(r.runId, r);
-    }
-
-    // Runs the node never accepted (start still queued in the outbox) are delivered by the outbox
-    // after reconnect; they must not be mistaken for runs lost by a node restart.
-    const undelivered = this.services.outbox.runIdsWithUndeliveredStart();
-    const dbActiveRuns = this.ctx.db
-      .select()
-      .from(runs)
-      .where(and(eq(runs.nodeId, nodeId), inArray(runs.status, [...LIVE_RUN_STATUSES])))
-      .all()
-      .filter((r) => !undelivered.has(r.id) || reportedMap.has(r.id));
-
-    const interruptedRunIds: string[] = [];
-
-    for (const dbRun of dbActiveRuns) {
-      const reported = reportedMap.get(dbRun.id);
-      if (reported && dbRun.currentDispatchId && reported.dispatchId === dbRun.currentDispatchId) {
-        if (!executor.reattachRun) continue;
-        try {
-          const res = await executor.reattachRun({
-            runId: dbRun.id,
-            dispatchId: dbRun.currentDispatchId,
-            afterEventSeq: dbRun.lastNodeEventSeq,
-          });
-          if (!res.found) {
-            this.markRunInterrupted(
-              dbRun.id,
-              "node_restarted",
-              "Interrupted by execution node restart — click Resume to continue.",
-            );
-            interruptedRunIds.push(dbRun.id);
-            continue;
-          }
-
-          // Rehydrate run context before replaying buffered events
-          this.getOrRehydrateRunContext(dbRun);
-
-          for (const buffered of res.events) {
-            await this.handleNodeRunEvent(
-              nodeId,
-              dbRun.id,
-              dbRun.currentDispatchId,
-              buffered.event,
-              buffered.seq,
-            );
-          }
-
-          for (const perm of res.pendingPermissions) {
-            this.handleNodePermissionRequest(nodeId, dbRun.id, dbRun.currentDispatchId, perm);
-          }
-
-          // Re-send any lost ACK, capped at the committed cursor. Trailing text may still
-          // be buffered in memory and will be acknowledged by the journal flush.
-          if (executor.ackRunEvents && res.latestEventSeq > 0) {
-            const refreshed = this.ctx.db.select().from(runs).where(eq(runs.id, dbRun.id)).get();
-            if (!refreshed) continue;
-            const terminalAck = !isLiveRunStatus(refreshed.status);
-            if (!terminalAck && refreshed.currentDispatchId !== dbRun.currentDispatchId) continue;
-            const ackedSeq = Math.min(res.latestEventSeq, refreshed.lastNodeEventSeq);
-            if (!terminalAck && ackedSeq <= reported.ackedEventSeq) continue;
-            await executor
-              .ackRunEvents({
-                runId: dbRun.id,
-                dispatchId: dbRun.currentDispatchId,
-                ackedSeq,
-                terminalAck,
-              })
-              .catch(() => {});
-          }
-        } catch (err) {
-          this.ctx.logger.warn(
-            { err, nodeId, runId: dbRun.id },
-            "Failed to reattach run after node reconnect",
-          );
-        }
-      } else {
-        // Node reconnected without this run in memory -> node process itself restarted
-        this.markRunInterrupted(
-          dbRun.id,
-          "node_restarted",
-          "Interrupted by execution node restart — click Resume to continue.",
-        );
-        interruptedRunIds.push(dbRun.id);
-      }
-    }
-
-    // ACK any finished un-acked runs on the node that are already terminal in DB
-    if (executor.ackRunEvents) {
-      for (const reported of reportedRuns) {
-        if (reported.status !== "finished") continue;
-        const dbRun = this.ctx.db.select().from(runs).where(eq(runs.id, reported.runId)).get();
-        if (!dbRun || !isLiveRunStatus(dbRun.status)) {
-          await executor
-            .ackRunEvents({
-              runId: reported.runId,
-              dispatchId: reported.dispatchId,
-              ackedSeq: reported.latestEventSeq,
-              terminalAck: true,
-            })
-            .catch(() => {});
-        }
-      }
-    }
-
-    // Optional T3-style auto-resume of interrupted runs when setting is enabled
-    if (
-      !options?.draining &&
-      interruptedRunIds.length > 0 &&
-      this.services.agents.getSettings().autoResumeInterruptedRuns
-    ) {
-      for (const runId of interruptedRunIds) {
-        this.ctx.runDetached(() => this.maybeAutoResumeInterruptedRun(runId));
-      }
-    }
-  }
-
-  private async maybeAutoResumeInterruptedRun(runId: string): Promise<void> {
-    if (this.autoResumedRunIds.has(runId)) return;
-    this.autoResumedRunIds.add(runId);
-    const row = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
-    if (!row?.interruptedReason || row.integrationTurnId) return;
-    // Avoid infinite auto-resume loops: do not auto-resume a run that was itself already an auto-retry of an interrupted run
-    if (row.retriedFromRunId) {
-      const prev = this.ctx.db.select().from(runs).where(eq(runs.id, row.retriedFromRunId)).get();
-      if (prev?.interruptedReason) {
-        this.ctx.logger.warn(
-          { runId, prevRunId: prev.id },
-          "Skipping auto-resume to prevent retry loop on repeatedly interrupted run",
-        );
-        return;
-      }
-    }
-    try {
-      this.ctx.logger.info({ runId, taskId: row.taskId }, "Auto-resuming interrupted run");
-      await this.retryRun(runId);
-    } catch (err) {
-      this.ctx.logger.warn({ err, runId }, "Auto-resume of interrupted run failed");
-    }
-  }
-
   private async driveInProcessRunExecution(
     executor: NodeExecutor,
     params: import("@vael/shared").NodeExecuteRunRequest,
@@ -2584,7 +2383,7 @@ export class RunService extends ControlPlaneService {
 
   // The prompt and run.started are committed together. Never advance a session
   // over events that arrived during dispatch, execution or reattachment.
-  private admissionSeq(runId: string): number {
+  admissionSeq(runId: string): number {
     return (
       this.ctx.db
         .select({ seq: events.seq })
@@ -2794,7 +2593,7 @@ export class RunService extends ControlPlaneService {
       transcriptJson,
     });
     if (interruptedReason !== "steered" && !run.parentRunId && !isSideRunTrigger(run.triggerKind)) {
-      this.pauseQueueIfNonEmptyInTx(run.taskId, "run_cancelled", now);
+      this.services.runQueue.pauseQueueIfNonEmptyInTx(run.taskId, "run_cancelled", now);
     }
     if (!preserveDecisionResume) {
       if (run.integrationTurnId) this.dismissPendingDecisionsInTx(run, now);
@@ -2850,7 +2649,9 @@ export class RunService extends ControlPlaneService {
     if (cancelled) {
       // Wait (outside the task lock) for the first delivery attempt so callers such as rewind can
       // rely on the agent process being stopped when the node is reachable.
-      await this.services.outbox.flushNodeOutbox(cancelled.nodeId);
+      await this.services.outbox.flushNodeOutbox(cancelled.nodeId, {
+        commandTypes: ["cancel_run"],
+      });
       this.ctx.runDetached(() => this.services.decisions.maybeWakeWaitingParents(cancelled.taskId));
     }
     return this.getRun(runId);
@@ -2997,593 +2798,5 @@ export class RunService extends ControlPlaneService {
       startedAt: row.startedAt,
       endedAt: row.endedAt,
     };
-  }
-
-  // --- Queued Follow-Up Messages & Mid-Turn Steer ---
-
-  private mapQueuedMessageRow(row: typeof taskQueuedMessages.$inferSelect): QueuedMessageRecord {
-    const attachmentIds = parseJsonArray(row.attachmentIdsJson);
-    return {
-      id: row.id,
-      taskId: row.taskId,
-      position: row.position,
-      prompt: row.prompt,
-      attachments: this.services.attachments.getAttachmentsByIds(attachmentIds),
-      profileId: row.profileId ?? null,
-      agentId: row.agentId,
-      model: row.model,
-      cwdScope: row.cwdScope || ".",
-      permissionMode: (row.permissionMode as PermissionMode) || "auto_edits",
-      readOnly: row.readOnly === 1,
-      providerOptions: parseStringRecord(row.providerOptionsJson),
-      nodeId: row.nodeId ?? null,
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-    };
-  }
-
-  listQueuedMessages(taskId: string): QueuedMessageRecord[] {
-    const rows = this.ctx.db
-      .select()
-      .from(taskQueuedMessages)
-      .where(eq(taskQueuedMessages.taskId, taskId))
-      .orderBy(asc(taskQueuedMessages.position), asc(taskQueuedMessages.createdAt))
-      .all();
-    return rows.map((row) => this.mapQueuedMessageRow(row));
-  }
-
-  private findActiveLeadRunInTx(taskId: string): typeof runs.$inferSelect | null {
-    const rows = this.ctx.db
-      .select()
-      .from(runs)
-      .where(
-        and(
-          eq(runs.taskId, taskId),
-          isNull(runs.parentRunId),
-          isNull(runs.supersededByRewindId),
-          inArray(runs.status, [...LIVE_RUN_STATUSES, "waiting_decision", "waiting_children"]),
-        ),
-      )
-      .orderBy(desc(runs.createdAt), desc(runs.id))
-      .all();
-    return rows.find((r) => !isSideRunTrigger(r.triggerKind)) ?? null;
-  }
-
-  private pauseQueueIfNonEmptyInTx(taskId: string, reason: QueuePausedReason, now: number): void {
-    const hasQueued = Boolean(
-      this.ctx.db
-        .select({ id: taskQueuedMessages.id })
-        .from(taskQueuedMessages)
-        .where(eq(taskQueuedMessages.taskId, taskId))
-        .get(),
-    );
-    if (!hasQueued) return;
-    this.ctx.db
-      .update(tasks)
-      .set({ queuePausedReason: reason, updatedAt: now })
-      .where(eq(tasks.id, taskId))
-      .run();
-    this.ctx.insertEventInTx({
-      taskId,
-      type: "task.queue.updated",
-      payload: { taskId, pausedReason: reason },
-      now,
-    });
-  }
-
-  private resolveQueuedMessageConfig(
-    task: typeof tasks.$inferSelect,
-    input: Pick<
-      EnqueueMessageInput,
-      | "profileId"
-      | "agentId"
-      | "model"
-      | "permissionMode"
-      | "readOnly"
-      | "providerOptions"
-      | "nodeId"
-    >,
-  ): {
-    profileId: string | null;
-    agentId: string;
-    model: string;
-    permissionMode: PermissionMode;
-    readOnly: boolean;
-    providerOptions: Record<string, string>;
-  } {
-    const profile = input.profileId ? this.services.agents.getProfile(input.profileId) : null;
-    const settings = this.services.agents.getSettings();
-    const agentId =
-      input.agentId ?? profile?.agentId ?? task.defaultAgentId ?? settings.defaultLeadAgentId;
-    const model =
-      input.model ?? profile?.model ?? task.defaultModel ?? settings.defaultLeadModel ?? "default";
-    const targetNodeId = input.nodeId ?? task.preferredNodeId ?? null;
-    const agentCfg = targetNodeId
-      ? this.services.agents.getAgentConfigRow(targetNodeId, agentId)
-      : null;
-    const readOnly = input.readOnly ?? profile?.readOnly ?? false;
-    const permissionMode: PermissionMode = readOnly
-      ? "ask"
-      : (input.permissionMode ??
-        profile?.permissionMode ??
-        (agentCfg?.permissionMode as PermissionMode) ??
-        "auto_edits");
-    const providerOptions = {
-      ...(profile?.providerOptions ?? {}),
-      ...(input.providerOptions ?? {}),
-    };
-    return {
-      profileId: profile?.id ?? null,
-      agentId,
-      model,
-      permissionMode,
-      readOnly,
-      providerOptions,
-    };
-  }
-
-  async enqueueMessage(
-    taskId: string,
-    input: EnqueueMessageInput,
-  ): Promise<{
-    queuedMessage: QueuedMessageRecord | null;
-    run: RunRecord | null;
-    task: TaskDetail;
-  }> {
-    const outcome = await this.ctx.withTaskLock(taskId, async () => {
-      const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-      if (!task) {
-        throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-      }
-      if (task.status === "completed" || task.status === "killed") {
-        throw new VaelError("CONFLICT", `Cannot queue message on closed task '${taskId}'`);
-      }
-
-      const activeLead = this.findActiveLeadRunInTx(taskId);
-      const existingRows = this.ctx.db
-        .select({ position: taskQueuedMessages.position })
-        .from(taskQueuedMessages)
-        .where(eq(taskQueuedMessages.taskId, taskId))
-        .orderBy(desc(taskQueuedMessages.position))
-        .all();
-
-      // If the task is completely idle, unpaused, and has no backlog, start immediately.
-      if (!activeLead && existingRows.length === 0 && !task.queuePausedReason) {
-        return { startImmediately: true as const };
-      }
-
-      const cfg = this.resolveQueuedMessageConfig(task, input);
-      const id = createPrefixedId("qmsg");
-      const nextPos = (existingRows[0]?.position ?? 0) + 1;
-      const now = Date.now();
-      const attachmentIds = input.attachmentIds ?? [];
-
-      this.ctx.uow.run(() => {
-        this.ctx.db
-          .insert(taskQueuedMessages)
-          .values({
-            id,
-            taskId,
-            position: nextPos,
-            prompt: input.prompt,
-            attachmentIdsJson: JSON.stringify(attachmentIds),
-            profileId: cfg.profileId,
-            agentId: cfg.agentId,
-            model: cfg.model,
-            cwdScope: input.cwdScope ?? ".",
-            permissionMode: cfg.permissionMode,
-            readOnly: cfg.readOnly ? 1 : 0,
-            providerOptionsJson: JSON.stringify(cfg.providerOptions),
-            nodeId: input.nodeId ?? null,
-            createdAt: now,
-            updatedAt: now,
-          })
-          .run();
-        this.ctx.db.update(tasks).set({ updatedAt: now }).where(eq(tasks.id, taskId)).run();
-        this.ctx.insertEventInTx({
-          taskId,
-          type: "task.queue.updated",
-          payload: { taskId, queuedMessageId: id },
-          now,
-        });
-      });
-
-      const inserted = this.ctx.db
-        .select()
-        .from(taskQueuedMessages)
-        .where(eq(taskQueuedMessages.id, id))
-        .get();
-      return {
-        startImmediately: false as const,
-        queuedMessage: inserted ? this.mapQueuedMessageRow(inserted) : null,
-      };
-    });
-
-    if (outcome.startImmediately) {
-      const run = await this.startRun(taskId, {
-        prompt: input.prompt,
-        attachmentIds: input.attachmentIds,
-        profileId: input.profileId,
-        agentId: input.agentId,
-        model: input.model,
-        alias: input.profileId ?? "lead",
-        role: "lead",
-        cwdScope: input.cwdScope ?? ".",
-        nodeId: input.nodeId,
-        permissionMode: input.permissionMode,
-        readOnly: input.readOnly,
-        providerOptions: input.providerOptions ?? {},
-        reuseSession: true,
-      });
-      return { queuedMessage: null, run, task: this.services.tasks.getTask(taskId) };
-    }
-
-    return {
-      queuedMessage: outcome.queuedMessage,
-      run: null,
-      task: this.services.tasks.getTask(taskId),
-    };
-  }
-
-  async updateQueuedMessage(
-    taskId: string,
-    itemId: string,
-    input: UpdateQueuedMessageInput,
-  ): Promise<TaskDetail> {
-    await this.ctx.withTaskLock(taskId, async () => {
-      const existing = this.ctx.db
-        .select()
-        .from(taskQueuedMessages)
-        .where(and(eq(taskQueuedMessages.id, itemId), eq(taskQueuedMessages.taskId, taskId)))
-        .get();
-      if (!existing) {
-        throw new VaelError("NOT_FOUND", `Queued message '${itemId}' not found`);
-      }
-      const now = Date.now();
-      this.ctx.uow.run(() => {
-        this.ctx.db
-          .update(taskQueuedMessages)
-          .set({
-            ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
-            ...(input.attachmentIds !== undefined
-              ? { attachmentIdsJson: JSON.stringify(input.attachmentIds) }
-              : {}),
-            ...(input.profileId !== undefined ? { profileId: input.profileId } : {}),
-            ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
-            ...(input.model !== undefined ? { model: input.model } : {}),
-            ...(input.cwdScope !== undefined ? { cwdScope: input.cwdScope } : {}),
-            ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
-            ...(input.readOnly !== undefined ? { readOnly: input.readOnly ? 1 : 0 } : {}),
-            ...(input.providerOptions !== undefined
-              ? { providerOptionsJson: JSON.stringify(input.providerOptions) }
-              : {}),
-            updatedAt: now,
-          })
-          .where(eq(taskQueuedMessages.id, itemId))
-          .run();
-        this.ctx.db.update(tasks).set({ updatedAt: now }).where(eq(tasks.id, taskId)).run();
-        this.ctx.insertEventInTx({
-          taskId,
-          type: "task.queue.updated",
-          payload: { taskId, queuedMessageId: itemId },
-          now,
-        });
-      });
-    });
-    return this.services.tasks.getTask(taskId);
-  }
-
-  async deleteQueuedMessage(taskId: string, itemId: string): Promise<TaskDetail> {
-    await this.ctx.withTaskLock(taskId, async () => {
-      const existing = this.ctx.db
-        .select({ id: taskQueuedMessages.id })
-        .from(taskQueuedMessages)
-        .where(and(eq(taskQueuedMessages.id, itemId), eq(taskQueuedMessages.taskId, taskId)))
-        .get();
-      if (!existing) return;
-
-      const now = Date.now();
-      this.ctx.uow.run(() => {
-        this.ctx.db.delete(taskQueuedMessages).where(eq(taskQueuedMessages.id, itemId)).run();
-        const remaining = this.ctx.db
-          .select({ id: taskQueuedMessages.id })
-          .from(taskQueuedMessages)
-          .where(eq(taskQueuedMessages.taskId, taskId))
-          .get();
-        this.ctx.db
-          .update(tasks)
-          .set({
-            ...(remaining ? {} : { queuePausedReason: null }),
-            updatedAt: now,
-          })
-          .where(eq(tasks.id, taskId))
-          .run();
-        this.ctx.insertEventInTx({
-          taskId,
-          type: "task.queue.updated",
-          payload: { taskId, removedQueuedMessageId: itemId },
-          now,
-        });
-      });
-    });
-    return this.services.tasks.getTask(taskId);
-  }
-
-  async clearQueuedMessages(taskId: string): Promise<TaskDetail> {
-    await this.ctx.withTaskLock(taskId, async () => {
-      const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-      if (!task) {
-        throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-      }
-      const now = Date.now();
-      this.ctx.uow.run(() => {
-        this.ctx.db.delete(taskQueuedMessages).where(eq(taskQueuedMessages.taskId, taskId)).run();
-        this.ctx.db
-          .update(tasks)
-          .set({ queuePausedReason: null, updatedAt: now })
-          .where(eq(tasks.id, taskId))
-          .run();
-        this.ctx.insertEventInTx({
-          taskId,
-          type: "task.queue.updated",
-          payload: { taskId, cleared: true },
-          now,
-        });
-      });
-    });
-    return this.services.tasks.getTask(taskId);
-  }
-
-  async resumeQueuedMessages(taskId: string): Promise<{ run: RunRecord | null; task: TaskDetail }> {
-    await this.ctx.withTaskLock(taskId, async () => {
-      const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-      if (!task) {
-        throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-      }
-      if (task.queuePausedReason !== null) {
-        const now = Date.now();
-        this.ctx.uow.run(() => {
-          this.ctx.db
-            .update(tasks)
-            .set({ queuePausedReason: null, updatedAt: now })
-            .where(eq(tasks.id, taskId))
-            .run();
-          this.ctx.insertEventInTx({
-            taskId,
-            type: "task.queue.updated",
-            payload: { taskId, resumed: true },
-            now,
-          });
-        });
-      }
-    });
-
-    const run = await this.maybeDispatchNextQueuedMessage(taskId);
-    return { run, task: this.services.tasks.getTask(taskId) };
-  }
-
-  async maybeDispatchNextQueuedMessage(taskId: string): Promise<RunRecord | null> {
-    if (!this.ctx.sqlite.open) return null;
-
-    const popped = await this.ctx.withTaskLock(taskId, async () => {
-      const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-      if (!task || task.status === "completed" || task.status === "killed") return null;
-      if (task.queuePausedReason !== null) return null;
-      if (this.findActiveLeadRunInTx(taskId)) return null;
-
-      const nextRow = this.ctx.db
-        .select()
-        .from(taskQueuedMessages)
-        .where(eq(taskQueuedMessages.taskId, taskId))
-        .orderBy(asc(taskQueuedMessages.position), asc(taskQueuedMessages.createdAt))
-        .get();
-      if (!nextRow) return null;
-
-      const now = Date.now();
-      this.ctx.uow.run(() => {
-        this.ctx.db.delete(taskQueuedMessages).where(eq(taskQueuedMessages.id, nextRow.id)).run();
-        this.ctx.db.update(tasks).set({ updatedAt: now }).where(eq(tasks.id, taskId)).run();
-        this.ctx.insertEventInTx({
-          taskId,
-          type: "task.queue.updated",
-          payload: { taskId, dispatchedQueuedMessageId: nextRow.id },
-          now,
-        });
-      });
-      return nextRow;
-    });
-
-    if (!popped) return null;
-
-    const attachmentIds = parseJsonArray(popped.attachmentIdsJson);
-    try {
-      return await this.startRun(taskId, {
-        prompt: popped.prompt,
-        attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
-        profileId: popped.profileId ?? undefined,
-        agentId: popped.agentId,
-        model: popped.model,
-        alias: popped.profileId ?? "lead",
-        role: "lead",
-        cwdScope: popped.cwdScope || ".",
-        nodeId: popped.nodeId ?? undefined,
-        permissionMode: (popped.permissionMode as PermissionMode) || "auto_edits",
-        readOnly: popped.readOnly === 1,
-        providerOptions: parseStringRecord(popped.providerOptionsJson),
-        reuseSession: true,
-      });
-    } catch (err) {
-      this.ctx.logger.warn(
-        { err, taskId, queuedMessageId: popped.id },
-        "Failed to dispatch queued message; restoring to front of paused queue",
-      );
-      // Restore item to the front of the queue and pause so the user never loses their message.
-      await this.ctx.withTaskLock(taskId, async () => {
-        const now = Date.now();
-        this.ctx.uow.run(() => {
-          this.ctx.db.insert(taskQueuedMessages).values(popped).onConflictDoNothing().run();
-          this.ctx.db
-            .update(tasks)
-            .set({ queuePausedReason: "run_failed", updatedAt: now })
-            .where(eq(tasks.id, taskId))
-            .run();
-          this.ctx.insertEventInTx({
-            taskId,
-            type: "task.queue.updated",
-            payload: { taskId, pausedReason: "run_failed", restoredQueuedMessageId: popped.id },
-            now,
-          });
-        });
-      });
-      return null;
-    }
-  }
-
-  async steerFromQueuedMessage(
-    taskId: string,
-    itemId: string,
-  ): Promise<{ run: RunRecord; redirectedRunId: string | null; task: TaskDetail }> {
-    const existing = this.ctx.db
-      .select()
-      .from(taskQueuedMessages)
-      .where(and(eq(taskQueuedMessages.id, itemId), eq(taskQueuedMessages.taskId, taskId)))
-      .get();
-    if (!existing) {
-      throw new VaelError("NOT_FOUND", `Queued message '${itemId}' not found`);
-    }
-    const attachmentIds = parseJsonArray(existing.attachmentIdsJson);
-    const res = await this.steerTask(
-      taskId,
-      {
-        prompt: existing.prompt,
-        attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
-        profileId: existing.profileId ?? undefined,
-        agentId: existing.agentId,
-        model: existing.model,
-        cwdScope: existing.cwdScope || ".",
-        nodeId: existing.nodeId ?? undefined,
-        permissionMode: (existing.permissionMode as PermissionMode) || "auto_edits",
-        readOnly: existing.readOnly === 1,
-        providerOptions: parseStringRecord(existing.providerOptionsJson),
-      },
-      { removeQueuedId: itemId },
-    );
-    return { ...res, task: this.services.tasks.getTask(taskId) };
-  }
-
-  /**
-   * Immediately redirects the active Lead turn (if any) without rendering a failure state:
-   * cancels the active Lead turn (and any delegated children) with `interruptedReason = "steered"`,
-   * flushes cancellation to the node so the old turn stops cleanly, and starts the new Steer run
-   * reusing the provider session.
-   */
-  async steerTask(
-    taskId: string,
-    input: SteerTaskInput,
-    options?: { removeQueuedId?: string },
-  ): Promise<{ run: RunRecord; redirectedRunId: string | null }> {
-    const prep = await this.ctx.withTaskLock(taskId, async () => {
-      const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-      if (!task) {
-        throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
-      }
-      if (task.status === "completed" || task.status === "killed") {
-        throw new VaelError("CONFLICT", `Cannot steer closed task '${taskId}'`);
-      }
-
-      const activeLead = this.findActiveLeadRunInTx(taskId);
-      const activeChildren = activeLead
-        ? this.ctx.db
-            .select()
-            .from(runs)
-            .where(
-              and(
-                eq(runs.taskId, taskId),
-                eq(runs.parentRunId, activeLead.id),
-                isNull(runs.supersededByRewindId),
-                inArray(runs.status, [
-                  ...LIVE_RUN_STATUSES,
-                  "waiting_decision",
-                  "waiting_children",
-                ]),
-              ),
-            )
-            .all()
-        : [];
-
-      const runsToCancel = activeLead ? [activeLead, ...activeChildren] : [];
-      const now = Date.now();
-      const cancelNodeIds = new Set<string>();
-
-      this.ctx.uow.run(() => {
-        if (options?.removeQueuedId) {
-          this.ctx.db
-            .delete(taskQueuedMessages)
-            .where(
-              and(
-                eq(taskQueuedMessages.id, options.removeQueuedId),
-                eq(taskQueuedMessages.taskId, taskId),
-              ),
-            )
-            .run();
-        }
-        if (task.queuePausedReason !== null) {
-          this.ctx.db
-            .update(tasks)
-            .set({ queuePausedReason: null, updatedAt: now })
-            .where(eq(tasks.id, taskId))
-            .run();
-        }
-        if (options?.removeQueuedId || task.queuePausedReason !== null) {
-          this.ctx.insertEventInTx({
-            taskId,
-            type: "task.queue.updated",
-            payload: { taskId, steeredQueuedMessageId: options?.removeQueuedId ?? null },
-            now,
-          });
-        }
-
-        for (const runToCancel of runsToCancel) {
-          this.cancelInTx(runToCancel, { interruptedReason: "steered" }, now);
-          cancelNodeIds.add(runToCancel.nodeId);
-        }
-      });
-
-      return {
-        redirectedRunId: activeLead?.id ?? null,
-        cancelNodeIds: [...cancelNodeIds],
-      };
-    });
-
-    // Wait outside the task lock for the node to stop the redirected turn before launching the
-    // steered turn so tool writes never collide.
-    for (const nodeId of prep.cancelNodeIds) {
-      await this.services.outbox.flushNodeOutbox(nodeId);
-    }
-
-    const run = await this.startRun(
-      taskId,
-      {
-        prompt: input.prompt,
-        attachmentIds: input.attachmentIds,
-        profileId: input.profileId,
-        agentId: input.agentId,
-        model: input.model,
-        alias: input.profileId ?? "lead",
-        role: "lead",
-        cwdScope: input.cwdScope ?? ".",
-        nodeId: input.nodeId,
-        permissionMode: input.permissionMode,
-        readOnly: input.readOnly,
-        providerOptions: input.providerOptions ?? {},
-        reuseSession: true,
-        clientRequestId: input.clientRequestId,
-      },
-      {
-        steeredFromRunId: prep.redirectedRunId,
-      },
-    );
-
-    return { run, redirectedRunId: prep.redirectedRunId };
   }
 }

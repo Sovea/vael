@@ -29,8 +29,8 @@ import styles from "../../styles/bot-workspace.module.css";
 import common from "../../styles/bots.module.css";
 import ui from "../../styles/ui.module.css";
 import { Select } from "../../ui/index.js";
-import { DecisionCard } from "../DecisionCard.js";
 import { MarkdownView } from "../MarkdownView.js";
+import { DecisionCard } from "../task/DecisionCard.js";
 import type { ManageConnection } from "./BotChannels.js";
 import { BotModal } from "./BotElements.js";
 

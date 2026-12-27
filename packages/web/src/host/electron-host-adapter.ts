@@ -1,8 +1,10 @@
 import {
   DEFAULT_HOST_WINDOW_CHROME_STATE,
   type HostBridge,
+  type HostLifecycleEvent,
   type HostNavigationEvent,
   type HostNotificationInput,
+  type HostTitleBarThemeInput,
   type HostWindowChromeState,
 } from "@vael/shared";
 
@@ -144,6 +146,46 @@ export function createElectronHostAdapter(injected: HostBridge): HostBridge {
       ? {
           openHubSwitcher: () =>
             injected.openHubSwitcher ? injected.openHubSwitcher() : Promise.resolve(),
+        }
+      : {}),
+
+    ...(typeof injected.reauthenticate === "function"
+      ? {
+          reauthenticate: () =>
+            injected.reauthenticate ? injected.reauthenticate() : Promise.resolve(false),
+        }
+      : {}),
+
+    ...(typeof injected.setTitleBarTheme === "function"
+      ? {
+          setTitleBarTheme: async (input: HostTitleBarThemeInput) => {
+            try {
+              await injected.setTitleBarTheme?.(input);
+            } catch {
+              // Non-fatal window chrome theme sync failure
+            }
+          },
+        }
+      : {}),
+
+    ...(typeof injected.subscribeLifecycle === "function"
+      ? {
+          subscribeLifecycle: (listener: (event: HostLifecycleEvent) => void): (() => void) => {
+            try {
+              const unsub = injected.subscribeLifecycle?.((event) => {
+                if (
+                  event &&
+                  typeof event === "object" &&
+                  (event.type === "resume" || event.type === "suspend")
+                ) {
+                  listener({ type: event.type });
+                }
+              });
+              return typeof unsub === "function" ? unsub : () => {};
+            } catch {
+              return () => {};
+            }
+          },
         }
       : {}),
   };

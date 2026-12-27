@@ -43,8 +43,14 @@ import {
   Terminal,
   X,
 } from "lucide-react";
+import { AnimatePresence } from "motion/react";
+import * as m from "motion/react-m";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { seedAttachmentBlobUrl, vaelApi } from "../api/client.js";
+import {
+  type AutoCitedAttachmentState,
+  computeAttachmentCitationSync,
+} from "../lib/attachment-citation-sync.js";
 import {
   loadStickySelection,
   resolveComposerConfig,
@@ -107,7 +113,7 @@ import attStyles from "../styles/attachments.module.css";
 import styles from "../styles/composer.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
-import { toast } from "../ui/index.js";
+import { CollapsibleMotion, toast, VAEL_SPRING_SNAPPY } from "../ui/index.js";
 import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import { AddRepoDialog } from "./AddRepoDialog.js";
 import { AgentIcon } from "./AgentIcon.js";
@@ -903,6 +909,14 @@ export function ChatComposer({
    * premature pruning before `OnChangePlugin` fires.
    */
   const mentionStagedReposRef = useRef<Map<string, "pending_insert" | "synced">>(new Map());
+  /**
+   * Tracks `localId`s of attachments auto-cited on paste (1–2 pasted files) so deleting all inline
+   * citations removes the chip, while a short soft-delete grace buffer preserves Undo / Cut+Paste.
+   */
+  const autoCitedAttachmentsRef = useRef<Map<string, AutoCitedAttachmentState>>(new Map());
+  const softDeletedAttachmentsRef = useRef<
+    Map<string, { item: ComposerAttachmentItem; timerId: number }>
+  >(new Map());
   const promptRef = useRef(prompt);
   promptRef.current = prompt;
   const attachmentsRef = useRef<ComposerAttachmentItem[]>([]);
@@ -915,20 +929,88 @@ export function ChatComposer({
   const maxAttachmentBytes = maxAttachmentSizeMb * 1024 * 1024;
   const maxAttachmentsPerTurn = settings.maxAttachmentsPerTurn ?? 50;
 
-  // Revoke local object URLs on unmount only for ephemeral (non-persisted) composers
+  const finalizeSoftDeletedAttachment = useCallback((localId: string) => {
+    const entry = softDeletedAttachmentsRef.current.get(localId);
+    if (!entry) return;
+    window.clearTimeout(entry.timerId);
+    softDeletedAttachmentsRef.current.delete(localId);
+    autoCitedAttachmentsRef.current.delete(localId);
+
+    pendingUploadQueueRef.current = pendingUploadQueueRef.current.filter(
+      (job) => job.localId !== localId,
+    );
+    const controller = activeUploadControllersRef.current.get(localId);
+    if (controller) {
+      controller.abort();
+      activeUploadControllersRef.current.delete(localId);
+    }
+    if (entry.item.previewUrl) URL.revokeObjectURL(entry.item.previewUrl);
+    deleteComposerRetryFile(localId);
+    if (
+      entry.item.record &&
+      entry.item.record.taskId === null &&
+      entry.item.record.runId === null
+    ) {
+      void vaelApi.discardAttachment(entry.item.record.id).catch(() => {});
+    }
+    queueMicrotask(() => pumpUploadQueueRef.current());
+  }, []);
+
+  const flushSoftDeletedAttachments = useCallback(() => {
+    const entries = Array.from(softDeletedAttachmentsRef.current.values());
+    if (entries.length === 0) return;
+    const discardIds: string[] = [];
+    const removedIds = new Set<string>();
+    for (const entry of entries) {
+      window.clearTimeout(entry.timerId);
+      const { localId } = entry.item;
+      removedIds.add(localId);
+      autoCitedAttachmentsRef.current.delete(localId);
+      const controller = activeUploadControllersRef.current.get(localId);
+      if (controller) {
+        controller.abort();
+        activeUploadControllersRef.current.delete(localId);
+      }
+      if (entry.item.previewUrl) URL.revokeObjectURL(entry.item.previewUrl);
+      deleteComposerRetryFile(localId);
+      if (
+        entry.item.record &&
+        entry.item.record.taskId === null &&
+        entry.item.record.runId === null
+      ) {
+        discardIds.push(entry.item.record.id);
+      }
+    }
+    softDeletedAttachmentsRef.current.clear();
+    pendingUploadQueueRef.current = pendingUploadQueueRef.current.filter(
+      (job) => !removedIds.has(job.localId),
+    );
+    if (discardIds.length === 1 && discardIds[0]) {
+      void vaelApi.discardAttachment(discardIds[0]).catch(() => {});
+    } else if (discardIds.length > 1) {
+      void vaelApi.discardAttachmentsBatch(discardIds).catch(() => {});
+    }
+  }, []);
+
+  // Revoke local object URLs on unmount only for ephemeral (non-persisted) composers,
+  // and flush any pending soft-deleted paste attachments when switching drafts or unmounting.
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      autoCitedAttachmentsRef.current.clear();
+      flushSoftDeletedAttachments();
       if (!draftKey) {
         revokeComposerAttachmentResources(attachmentsRef.current);
       }
     };
-  }, [draftKey]);
+  }, [draftKey, flushSoftDeletedAttachments]);
 
   // Preload existing attachments when editing an earlier turn ("Edit from here")
   useEffect(() => {
     if (!prefillAttachments) return;
+    autoCitedAttachmentsRef.current.clear();
+    flushSoftDeletedAttachments();
     setAttachments((prev) => {
       revokeComposerAttachmentResources(prev);
       return prefillAttachments.map((rec) => ({
@@ -948,7 +1030,12 @@ export function ChatComposer({
       }));
     });
     onPrefillAttachmentsConsumed?.();
-  }, [prefillAttachments, onPrefillAttachmentsConsumed, setAttachments]);
+  }, [
+    prefillAttachments,
+    onPrefillAttachmentsConsumed,
+    setAttachments,
+    flushSoftDeletedAttachments,
+  ]);
 
   const applyAttachmentUpdate = useCallback(
     (updater: (prev: ComposerAttachmentItem[]) => ComposerAttachmentItem[]) => {
@@ -994,6 +1081,22 @@ export function ChatComposer({
         if (attachment.kind === "image" && attachment.mimeType !== "image/svg+xml") {
           seedAttachmentBlobUrl(attachment.id, file);
         }
+        const softEntry = softDeletedAttachmentsRef.current.get(localId);
+        if (softEntry) {
+          softEntry.item = {
+            ...softEntry.item,
+            name: attachment.name,
+            mimeType: attachment.mimeType,
+            sizeBytes: attachment.sizeBytes,
+            kind: attachment.kind,
+            lineCount: attachment.lineCount ?? softEntry.item.lineCount,
+            previewText: attachment.previewText ?? softEntry.item.previewText,
+            status: "ready",
+            progress: 100,
+            record: attachment,
+            error: null,
+          };
+        }
         applyAttachmentUpdate((prev) =>
           prev.map((item) =>
             item.localId === localId
@@ -1028,6 +1131,15 @@ export function ChatComposer({
           (err instanceof Error && err.name === "AbortError");
         if (!isAbort) {
           const message = err instanceof Error ? err.message : "Upload failed";
+          const softEntry = softDeletedAttachmentsRef.current.get(localId);
+          if (softEntry) {
+            softEntry.item = {
+              ...softEntry.item,
+              status: "error",
+              progress: 0,
+              error: message,
+            };
+          }
           applyAttachmentUpdate((prev) =>
             prev.map((item) =>
               item.localId === localId
@@ -1158,6 +1270,7 @@ export function ChatComposer({
       if (source === "paste" && newItems.length <= 2) {
         for (const item of newItems) {
           if (item.status === "error") continue;
+          autoCitedAttachmentsRef.current.set(item.localId, "pending_insert");
           editorRef.current?.insertReferenceAtCursor({
             kind: "attachment",
             raw: `@${item.localId}`,
@@ -1248,6 +1361,12 @@ export function ChatComposer({
       );
       const discardIds: string[] = [];
       for (const target of targets) {
+        autoCitedAttachmentsRef.current.delete(target.localId);
+        const softEntry = softDeletedAttachmentsRef.current.get(target.localId);
+        if (softEntry) {
+          window.clearTimeout(softEntry.timerId);
+          softDeletedAttachmentsRef.current.delete(target.localId);
+        }
         const controller = activeUploadControllersRef.current.get(target.localId);
         if (controller) {
           controller.abort();
@@ -1483,7 +1602,10 @@ export function ChatComposer({
       profiles: enabledProfiles,
       globalSkills,
       slashCommands: activeProvider?.commands ?? [],
-      attachments: attachments.map((a) => ({
+      attachments: [
+        ...attachments,
+        ...Array.from(softDeletedAttachmentsRef.current.values(), (entry) => entry.item),
+      ].map((a) => ({
         id: a.record?.id ?? null,
         localId: a.localId,
         name: a.name,
@@ -1887,6 +2009,93 @@ export function ChatComposer({
       return changed ? next : prev;
     });
   }, [mode, prompt, promptCatalog, setSelectedRepos, setSelectedRepoBases]);
+
+  // Bidirectional cleanup for paste auto-cited attachments: deleting all inline citations removes
+  // the staged chip immediately while keeping a 5s soft-delete buffer so Undo / Cut+Paste restores it.
+  useEffect(() => {
+    const autoCitedMap = autoCitedAttachmentsRef.current;
+    const softDeletedMap = softDeletedAttachmentsRef.current;
+    if (autoCitedMap.size === 0 && softDeletedMap.size === 0) return;
+
+    const plan = computeAttachmentCitationSync({
+      prompt,
+      activeAttachments: attachments.map((a) => ({
+        localId: a.localId,
+        recordId: a.record?.id ?? null,
+      })),
+      autoCitedMap,
+      softDeletedAttachments: Array.from(softDeletedMap.values()).map(({ item }) => ({
+        localId: item.localId,
+        recordId: item.record?.id ?? null,
+      })),
+    });
+
+    for (const localId of plan.pruneTrackedLocalIds) {
+      autoCitedMap.delete(localId);
+    }
+    for (const localId of plan.markSynced) {
+      autoCitedMap.set(localId, "synced");
+    }
+
+    if (plan.softDeleteLocalIds.length > 0) {
+      const toSoftDelete = new Set(plan.softDeleteLocalIds);
+      const matched = attachmentsRef.current.filter((a) => toSoftDelete.has(a.localId));
+      if (matched.length > 0) {
+        for (const item of matched) {
+          autoCitedMap.delete(item.localId);
+          const existing = softDeletedMap.get(item.localId);
+          if (existing) window.clearTimeout(existing.timerId);
+          const timerId = window.setTimeout(() => {
+            finalizeSoftDeletedAttachment(item.localId);
+          }, 5_000);
+          softDeletedMap.set(item.localId, { item, timerId });
+        }
+        setAttachments((prev) => prev.filter((a) => !toSoftDelete.has(a.localId)));
+      }
+    }
+
+    if (plan.restoreLocalIds.length > 0) {
+      const restoredItems: ComposerAttachmentItem[] = [];
+      for (const localId of plan.restoreLocalIds) {
+        const entry = softDeletedMap.get(localId);
+        if (!entry) continue;
+        window.clearTimeout(entry.timerId);
+        softDeletedMap.delete(localId);
+        autoCitedMap.set(localId, "synced");
+        restoredItems.push(entry.item);
+      }
+      if (restoredItems.length > 0) {
+        setAttachments((prev) => {
+          const existingIds = new Set(prev.map((a) => a.localId));
+          const toAdd = restoredItems.filter((item) => !existingIds.has(item.localId));
+          return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
+        });
+        for (const item of restoredItems) {
+          if (item.record && mountedRef.current) {
+            editorRef.current?.replaceReferenceRaw(
+              `@${item.localId}`,
+              `@${item.record.id}`,
+              item.record.name,
+            );
+          } else if (
+            item.status === "queued" &&
+            !activeUploadControllersRef.current.has(item.localId) &&
+            !pendingUploadQueueRef.current.some((job) => job.localId === item.localId)
+          ) {
+            const saved = getComposerRetryFile(item.localId);
+            if (saved) {
+              pendingUploadQueueRef.current.push({
+                localId: item.localId,
+                file: saved.file,
+                source: saved.source,
+              });
+            }
+          }
+        }
+        queueMicrotask(() => pumpUploadQueueRef.current());
+      }
+    }
+  }, [prompt, attachments, setAttachments, finalizeSoftDeletedAttachment]);
 
   const draftRelatedSuggestions = useMemo(() => {
     if (mode !== "draft") return [];
@@ -2375,6 +2584,8 @@ export function ChatComposer({
     const dismissKeyboard = shouldDismissKeyboardOnSubmit(source);
     const clearOptions = { preserveFocus: !dismissKeyboard };
     setTriggerState(null);
+    autoCitedAttachmentsRef.current.clear();
+    flushSoftDeletedAttachments();
 
     if (optimisticClear && draftKey) {
       const targetDraftKey = draftKey;
@@ -2731,7 +2942,7 @@ export function ChatComposer({
         </div>
       )}
 
-      {showQueuedTray && (
+      <CollapsibleMotion open={showQueuedTray}>
         <section
           className={styles.queuedTray}
           data-paused={queuePausedReason ? "true" : "false"}
@@ -2787,122 +2998,132 @@ export function ChatComposer({
           </div>
 
           <div className={styles.queuedTrayList}>
-            {queuedMessages.map((item, idx) => {
-              const rowBusy = queueActionBusyId === item.id;
-              const showModelDiff = Boolean(
-                item.model &&
-                  item.model !== "default" &&
-                  activeRunModel &&
-                  item.model !== activeRunModel,
-              );
-              const attachmentCount = item.attachments?.length ?? 0;
-              const displayPrompt =
-                item.prompt.trim().length > 0
-                  ? item.prompt.trim().replace(/\s+/g, " ")
-                  : attachmentCount > 0
-                    ? `${attachmentCount} attached ${attachmentCount === 1 ? "file" : "files"}`
-                    : "(empty message)";
-              return (
-                <div key={item.id} className={styles.queuedRow}>
-                  <div className={styles.queuedRowMain}>
-                    {queuedMessages.length >= 2 && (
-                      <span className={styles.queuedIndex}>{idx + 1}</span>
-                    )}
-                    <span className={styles.queuedPromptText} title={item.prompt}>
-                      {displayPrompt}
-                    </span>
-                    {attachmentCount > 0 && item.prompt.trim().length > 0 && (
-                      <span className={styles.queuedMetaChip}>
-                        <Paperclip size={10} />
-                        <span>{attachmentCount}</span>
+            <AnimatePresence initial={false}>
+              {queuedMessages.map((item, idx) => {
+                const rowBusy = queueActionBusyId === item.id;
+                const showModelDiff = Boolean(
+                  item.model &&
+                    item.model !== "default" &&
+                    activeRunModel &&
+                    item.model !== activeRunModel,
+                );
+                const attachmentCount = item.attachments?.length ?? 0;
+                const displayPrompt =
+                  item.prompt.trim().length > 0
+                    ? item.prompt.trim().replace(/\s+/g, " ")
+                    : attachmentCount > 0
+                      ? `${attachmentCount} attached ${attachmentCount === 1 ? "file" : "files"}`
+                      : "(empty message)";
+                return (
+                  <m.div
+                    key={item.id}
+                    layout="position"
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -4 }}
+                    transition={VAEL_SPRING_SNAPPY}
+                    className={styles.queuedRow}
+                  >
+                    <div className={styles.queuedRowMain}>
+                      {queuedMessages.length >= 2 && (
+                        <span className={styles.queuedIndex}>{idx + 1}</span>
+                      )}
+                      <span className={styles.queuedPromptText} title={item.prompt}>
+                        {displayPrompt}
                       </span>
-                    )}
-                    {showModelDiff && (
-                      <span className={styles.queuedMetaChip} title={`Model: ${item.model}`}>
-                        {item.profileId ?? item.model}
-                      </span>
-                    )}
-                  </div>
+                      {attachmentCount > 0 && item.prompt.trim().length > 0 && (
+                        <span className={styles.queuedMetaChip}>
+                          <Paperclip size={10} />
+                          <span>{attachmentCount}</span>
+                        </span>
+                      )}
+                      {showModelDiff && (
+                        <span className={styles.queuedMetaChip} title={`Model: ${item.model}`}>
+                          {item.profileId ?? item.model}
+                        </span>
+                      )}
+                    </div>
 
-                  <div className={styles.queuedRowActions}>
-                    {onPromoteQueuedToSteer && (
-                      <button
-                        type="button"
-                        className={styles.queuedActionBtn}
-                        data-kind="steer"
-                        disabled={queueActionBusyId !== null || isOptimisticActiveRun}
-                        title={
-                          isLiveRemoteRun
-                            ? "Redirect current turn and run this immediately"
-                            : "Send this message immediately"
-                        }
-                        onClick={async () => {
-                          setQueueActionBusyId(item.id);
-                          try {
-                            await onPromoteQueuedToSteer(item.id);
-                          } catch (err) {
-                            setError(err instanceof Error ? err.message : String(err));
-                          } finally {
-                            setQueueActionBusyId(null);
+                    <div className={styles.queuedRowActions}>
+                      {onPromoteQueuedToSteer && (
+                        <button
+                          type="button"
+                          className={styles.queuedActionBtn}
+                          data-kind="steer"
+                          disabled={queueActionBusyId !== null || isOptimisticActiveRun}
+                          title={
+                            isLiveRemoteRun
+                              ? "Redirect current turn and run this immediately"
+                              : "Send this message immediately"
                           }
-                        }}
-                      >
-                        <CornerDownRight size={11} />
-                        <span>{rowBusy ? "…" : isLiveRemoteRun ? "Steer" : "Send"}</span>
-                      </button>
-                    )}
-                    {onEditQueuedMessage && (
-                      <button
-                        type="button"
-                        className={styles.queuedActionBtn}
-                        data-kind="icon"
-                        disabled={queueActionBusyId !== null}
-                        aria-label="Edit queued message"
-                        title="Edit in composer"
-                        onClick={async () => {
-                          setQueueActionBusyId(item.id);
-                          try {
-                            await onEditQueuedMessage(item);
-                            focusIfFinePointer(editorRef.current);
-                          } catch (err) {
-                            setError(err instanceof Error ? err.message : String(err));
-                          } finally {
-                            setQueueActionBusyId(null);
-                          }
-                        }}
-                      >
-                        <Pencil size={12} />
-                      </button>
-                    )}
-                    {onDeleteQueuedMessage && (
-                      <button
-                        type="button"
-                        className={styles.queuedActionBtn}
-                        data-kind="icon"
-                        disabled={queueActionBusyId !== null}
-                        aria-label="Remove queued message"
-                        title="Remove from queue"
-                        onClick={async () => {
-                          setQueueActionBusyId(item.id);
-                          try {
-                            await onDeleteQueuedMessage(item.id);
-                          } catch (err) {
-                            setError(err instanceof Error ? err.message : String(err));
-                          } finally {
-                            setQueueActionBusyId(null);
-                          }
-                        }}
-                      >
-                        <X size={13} />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
+                          onClick={async () => {
+                            setQueueActionBusyId(item.id);
+                            try {
+                              await onPromoteQueuedToSteer(item.id);
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setQueueActionBusyId(null);
+                            }
+                          }}
+                        >
+                          <CornerDownRight size={11} />
+                          <span>{rowBusy ? "…" : isLiveRemoteRun ? "Steer" : "Send"}</span>
+                        </button>
+                      )}
+                      {onEditQueuedMessage && (
+                        <button
+                          type="button"
+                          className={styles.queuedActionBtn}
+                          data-kind="icon"
+                          disabled={queueActionBusyId !== null}
+                          aria-label="Edit queued message"
+                          title="Edit in composer"
+                          onClick={async () => {
+                            setQueueActionBusyId(item.id);
+                            try {
+                              await onEditQueuedMessage(item);
+                              focusIfFinePointer(editorRef.current);
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setQueueActionBusyId(null);
+                            }
+                          }}
+                        >
+                          <Pencil size={12} />
+                        </button>
+                      )}
+                      {onDeleteQueuedMessage && (
+                        <button
+                          type="button"
+                          className={styles.queuedActionBtn}
+                          data-kind="icon"
+                          disabled={queueActionBusyId !== null}
+                          aria-label="Remove queued message"
+                          title="Remove from queue"
+                          onClick={async () => {
+                            setQueueActionBusyId(item.id);
+                            try {
+                              await onDeleteQueuedMessage(item.id);
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setQueueActionBusyId(null);
+                            }
+                          }}
+                        >
+                          <X size={13} />
+                        </button>
+                      )}
+                    </div>
+                  </m.div>
+                );
+              })}
+            </AnimatePresence>
           </div>
         </section>
-      )}
+      </CollapsibleMotion>
 
       <section
         className={`${styles.composerSurface} ${attStyles.composerDropHost}`}
@@ -4282,59 +4503,124 @@ export function ChatComposer({
           </div>
 
           <div className={styles.composerActions}>
-            {showLiveDraftActions ? (
-              <>
-                {onCancelRun && (
-                  <>
-                    <button
-                      type="button"
-                      className={styles.stopIconBtn}
-                      aria-label="Stop current run"
-                      title="Stop current run"
-                      disabled={stoppingRun}
-                      onClick={async () => {
-                        if (!activeRunId) return;
-                        setStoppingRun(true);
-                        try {
-                          await onCancelRun(activeRunId);
-                        } finally {
-                          setStoppingRun(false);
-                        }
-                      }}
-                    >
-                      <Square
-                        size={10}
-                        fill="currentColor"
-                        strokeWidth={1.5}
-                        className={styles.stopGlyph}
-                        aria-hidden="true"
-                      />
-                      <span className={styles.stopLiveLabel}>
-                        {stoppingRun ? "Stopping…" : "Stop"}
-                      </span>
-                    </button>
-                    <span className={styles.composerActionsDivider} aria-hidden="true" />
-                  </>
-                )}
-                <button
-                  type="button"
-                  className={styles.steerBtn}
-                  aria-label="Steer current run immediately"
-                  title={`Redirect current turn now (${shortcutLabels.steerTitle})`}
-                  disabled={!canQueueOrSteer}
-                  onClick={() => void submitMessage("steer", "pointer")}
+            <AnimatePresence mode="popLayout" initial={false}>
+              {showLiveDraftActions ? (
+                <m.div
+                  key="actions-live-draft"
+                  initial={{ opacity: 0, x: 8, scale: 0.96 }}
+                  animate={{ opacity: 1, x: 0, scale: 1 }}
+                  exit={{ opacity: 0, x: 6, scale: 0.96 }}
+                  transition={VAEL_SPRING_SNAPPY}
+                  style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
                 >
-                  <CornerDownRight size={13} strokeWidth={2.15} aria-hidden="true" />
-                  <span>Steer</span>
-                  <span className={styles.actionKbd}>{shortcutLabels.steerKey}</span>
-                </button>
-                <button
+                  {onCancelRun && (
+                    <>
+                      <button
+                        type="button"
+                        className={styles.stopIconBtn}
+                        aria-label="Stop current run"
+                        title="Stop current run"
+                        disabled={stoppingRun}
+                        onClick={async () => {
+                          if (!activeRunId) return;
+                          setStoppingRun(true);
+                          try {
+                            await onCancelRun(activeRunId);
+                          } finally {
+                            setStoppingRun(false);
+                          }
+                        }}
+                      >
+                        <Square
+                          size={10}
+                          fill="currentColor"
+                          strokeWidth={1.5}
+                          className={styles.stopGlyph}
+                          aria-hidden="true"
+                        />
+                        <span className={styles.stopLiveLabel}>
+                          {stoppingRun ? "Stopping…" : "Stop"}
+                        </span>
+                      </button>
+                      <span className={styles.composerActionsDivider} aria-hidden="true" />
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className={styles.steerBtn}
+                    aria-label="Steer current run immediately"
+                    title={`Redirect current turn now (${shortcutLabels.steerTitle})`}
+                    disabled={!canQueueOrSteer}
+                    onClick={() => void submitMessage("steer", "pointer")}
+                  >
+                    <CornerDownRight size={13} strokeWidth={2.15} aria-hidden="true" />
+                    <span>Steer</span>
+                    <span className={styles.actionKbd}>{shortcutLabels.steerKey}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.sendBtn}
+                    aria-label="Queue follow-up message"
+                    title={`Send automatically when the current turn finishes (${shortcutLabels.sendTitle})`}
+                    disabled={!canQueueOrSteer}
+                    onClick={() => void submitMessage("queue", "pointer")}
+                  >
+                    <ArrowUp
+                      size={15}
+                      strokeWidth={2.25}
+                      className={styles.sendGlyph}
+                      aria-hidden="true"
+                    />
+                    <span className={styles.sendBtnLabel}>Queue</span>
+                    <span className={styles.actionKbd}>{shortcutLabels.sendKey}</span>
+                  </button>
+                </m.div>
+              ) : activeRunId && onCancelRun ? (
+                <m.button
+                  key="actions-stop"
+                  type="button"
+                  className={styles.stopBtn}
+                  initial={{ opacity: 0, scale: 0.94 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.94 }}
+                  transition={VAEL_SPRING_SNAPPY}
+                  aria-label={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
+                  title={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
+                  disabled={stoppingRun || isOptimisticActiveRun}
+                  onClick={async () => {
+                    if (isOptimisticActiveRun) return;
+                    setStoppingRun(true);
+                    try {
+                      await onCancelRun(activeRunId);
+                    } finally {
+                      setStoppingRun(false);
+                    }
+                  }}
+                >
+                  <Square
+                    size={10}
+                    fill="currentColor"
+                    strokeWidth={1.5}
+                    className={styles.stopGlyph}
+                    aria-hidden="true"
+                  />
+                  <span className={styles.sendBtnLabel}>
+                    {isOptimisticActiveRun ? "Sending…" : stoppingRun ? "Stopping…" : "Stop"}
+                  </span>
+                </m.button>
+              ) : (
+                <m.button
+                  key="actions-send"
                   type="button"
                   className={styles.sendBtn}
-                  aria-label="Queue follow-up message"
-                  title={`Send automatically when the current turn finishes (${shortcutLabels.sendTitle})`}
-                  disabled={!canQueueOrSteer}
-                  onClick={() => void submitMessage("queue", "pointer")}
+                  initial={{ opacity: 0, scale: 0.94 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.94 }}
+                  transition={VAEL_SPRING_SNAPPY}
+                  aria-label={mode === "draft" ? "Start task" : "Send message"}
+                  title={`${mode === "draft" ? "Start task" : "Send message"} (${shortcutLabels.sendTitle})`}
+                  disabled={!canSend}
+                  onClick={() => void submitMessage("default", "pointer")}
                 >
                   <ArrowUp
                     size={15}
@@ -4342,59 +4628,15 @@ export function ChatComposer({
                     className={styles.sendGlyph}
                     aria-hidden="true"
                   />
-                  <span className={styles.sendBtnLabel}>Queue</span>
-                  <span className={styles.actionKbd}>{shortcutLabels.sendKey}</span>
-                </button>
-              </>
-            ) : activeRunId && onCancelRun ? (
-              <button
-                type="button"
-                className={styles.stopBtn}
-                aria-label={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
-                title={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
-                disabled={stoppingRun || isOptimisticActiveRun}
-                onClick={async () => {
-                  if (isOptimisticActiveRun) return;
-                  setStoppingRun(true);
-                  try {
-                    await onCancelRun(activeRunId);
-                  } finally {
-                    setStoppingRun(false);
-                  }
-                }}
-              >
-                <Square
-                  size={10}
-                  fill="currentColor"
-                  strokeWidth={1.5}
-                  className={styles.stopGlyph}
-                  aria-hidden="true"
-                />
-                <span className={styles.sendBtnLabel}>
-                  {isOptimisticActiveRun ? "Sending…" : stoppingRun ? "Stopping…" : "Stop"}
-                </span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                className={styles.sendBtn}
-                aria-label={mode === "draft" ? "Start task" : "Send message"}
-                title={`${mode === "draft" ? "Start task" : "Send message"} (${shortcutLabels.sendTitle})`}
-                disabled={!canSend}
-                onClick={() => void submitMessage("default", "pointer")}
-              >
-                <ArrowUp
-                  size={15}
-                  strokeWidth={2.25}
-                  className={styles.sendGlyph}
-                  aria-hidden="true"
-                />
-                <span className={styles.sendBtnLabel}>
-                  {submitting ? "Sending..." : mode === "draft" ? "Start" : "Send"}
-                </span>
-                {!submitting && <span className={styles.actionKbd}>{shortcutLabels.sendKey}</span>}
-              </button>
-            )}
+                  <span className={styles.sendBtnLabel}>
+                    {submitting ? "Sending..." : mode === "draft" ? "Start" : "Send"}
+                  </span>
+                  {!submitting && (
+                    <span className={styles.actionKbd}>{shortcutLabels.sendKey}</span>
+                  )}
+                </m.button>
+              )}
+            </AnimatePresence>
           </div>
         </div>
       </section>

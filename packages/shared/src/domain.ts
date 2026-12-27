@@ -98,7 +98,7 @@ export const RunStatusSchema = z.enum([
 ]);
 export type RunStatus = z.infer<typeof RunStatusSchema>;
 
-export const DecisionStatusSchema = z.enum(["pending", "answered", "dismissed"]);
+export const DecisionStatusSchema = z.enum(["pending", "answered", "dismissed", "superseded"]);
 export type DecisionStatus = z.infer<typeof DecisionStatusSchema>;
 
 export const ArtifactKindSchema = z.enum([
@@ -115,6 +115,9 @@ export type ArtifactKind = z.infer<typeof ArtifactKindSchema>;
 
 export const ArtifactStatusSchema = z.enum(["pass", "fail", "info"]);
 export type ArtifactStatus = z.infer<typeof ArtifactStatusSchema>;
+
+export const ArtifactFreshnessSchema = z.enum(["fresh", "stale", "unanchored"]);
+export type ArtifactFreshness = z.infer<typeof ArtifactFreshnessSchema>;
 
 export const OutboxCommandTypeSchema = z.enum([
   "mount_repo",
@@ -217,6 +220,7 @@ export const TaskRepoRecordSchema = z.object({
   status: TaskRepoStatusSchema,
   discoveredInstructions: z.array(z.string()).default([]),
   discoveredSkills: z.array(DiscoveredSkillSchema).default([]),
+  lastHeadSha: z.string().nullable().default(null),
   mountedAt: z.number().int(),
   unmountedAt: z.number().int().nullable(),
 });
@@ -394,6 +398,8 @@ export const DecisionRecordSchema = z.object({
   answerText: z.string().nullable(),
   createdAt: z.number().int(),
   answeredAt: z.number().int().nullable(),
+  supersededReason: z.string().nullable().default(null),
+  supersededAt: z.number().int().nullable().default(null),
 });
 export type DecisionRecord = z.infer<typeof DecisionRecordSchema>;
 
@@ -407,6 +413,9 @@ export const ArtifactRecordSchema = z.object({
   status: ArtifactStatusSchema.nullable(),
   pathOrUrl: z.string().nullable(),
   metadata: z.record(z.string(), z.unknown()),
+  repoHeadShas: z.record(z.string(), z.string()).default({}),
+  freshness: ArtifactFreshnessSchema.default("unanchored"),
+  staleRepos: z.array(z.string()).default([]),
   createdAt: z.number().int(),
 });
 export type ArtifactRecord = z.infer<typeof ArtifactRecordSchema>;
@@ -517,7 +526,7 @@ export const RunCheckpointRecordSchema = z.object({
 });
 export type RunCheckpointRecord = z.infer<typeof RunCheckpointRecordSchema>;
 
-export const TaskRewindSessionModeSchema = z.enum(["acp_fork", "context_replay"]);
+export const TaskRewindSessionModeSchema = z.enum(["acp_fork", "session_reuse", "context_replay"]);
 export type TaskRewindSessionMode = z.infer<typeof TaskRewindSessionModeSchema>;
 
 export const TaskRewindRecordSchema = z.object({
@@ -690,6 +699,7 @@ export const TaskDetailSchema = TaskRecordSchema.extend({
   reviews: z.array(ReviewRecordSchema).default([]),
   counsels: z.array(CounselRecordSchema).default([]),
   queuedMessages: z.array(QueuedMessageRecordSchema).default([]),
+  consecutiveFailures: z.number().int().nonnegative().optional(),
   totalRuns: z.number().int().optional(),
   hasMoreRuns: z.boolean().optional(),
   runIndex: z.array(RunIndexItemSchema).optional(),

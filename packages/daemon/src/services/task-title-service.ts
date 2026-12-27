@@ -6,7 +6,8 @@ import {
   parseTaskTitleResponse,
   pickLowestReasoningOptions,
   type RunTranscript,
-  selectUtilityModelCandidate,
+  rankUtilityModelCandidates,
+  type SelectedUtilityModel,
   type TaskDetail,
   type TaskTitleSource,
   VaelError,
@@ -77,6 +78,14 @@ function parseTranscript(raw: string | null): RunTranscript | null {
   }
 }
 
+const DEFAULT_UTILITY_TIMEOUT_MS = 28_000;
+const UTILITY_FAILURE_COOLDOWN_MS = 2 * 60_000;
+const MAX_AUTO_UTILITY_ATTEMPTS = 3;
+
+function utilityCandidateKey(nodeId: string, agentId: string): string {
+  return `${nodeId}\0${agentId}`;
+}
+
 /**
  * Owns stateless utility text inference (via `NodeExecutor.completeText`) and the converged
  * two-phase dynamic task title lifecycle:
@@ -88,6 +97,7 @@ function parseTranscript(raw: string | null): RunTranscript | null {
 export class TaskTitleService extends ControlPlaneService {
   private readonly taskTitleLock = new KeyedAsyncLock();
   private readonly activeControllers = new Set<AbortController>();
+  private readonly utilityCooldownUntil = new Map<string, number>();
   private disposed = false;
 
   dispose(): void {
@@ -96,11 +106,35 @@ export class TaskTitleService extends ControlPlaneService {
       controller.abort();
     }
     this.activeControllers.clear();
+    this.utilityCooldownUntil.clear();
+  }
+
+  private orderCandidatesByHealth(
+    candidates: readonly SelectedUtilityModel[],
+    now: number,
+  ): SelectedUtilityModel[] {
+    const healthy: SelectedUtilityModel[] = [];
+    const coolingDown: SelectedUtilityModel[] = [];
+    for (const candidate of candidates) {
+      const key = utilityCandidateKey(candidate.nodeId, candidate.agentId);
+      const until = this.utilityCooldownUntil.get(key);
+      if (until !== undefined && until > now) {
+        coolingDown.push(candidate);
+      } else {
+        if (until !== undefined) {
+          this.utilityCooldownUntil.delete(key);
+        }
+        healthy.push(candidate);
+      }
+    }
+    return [...healthy, ...coolingDown];
   }
 
   /**
    * General control-plane gateway for stateless, tool-less utility text completion across any
    * online node using the configured `utilityModel` policy (`auto` / `custom` / `off`).
+   * In `auto` mode, automatically fails over across ranked providers and temporarily deprioritizes
+   * recently failed/timed-out providers.
    */
   async completeUtilityText(
     prompt: string,
@@ -109,6 +143,7 @@ export class TaskTitleService extends ControlPlaneService {
       timeoutMs?: number;
       maxOutputChars?: number;
       signal?: AbortSignal;
+      validate?: (text: string) => boolean;
     },
   ): Promise<UtilityTextCompletionResult | null> {
     if (this.disposed || options?.signal?.aborted) return null;
@@ -117,68 +152,130 @@ export class TaskTitleService extends ControlPlaneService {
     if (settings.utilityModel.mode === "off") return null;
 
     const caps = await this.services.agents.listOrchestrationCapabilities();
-    const candidate = selectUtilityModelCandidate(
+    const ranked = rankUtilityModelCandidates(
       caps.readyAgents,
       settings.utilityModel,
       options?.preferredNodeId,
-    );
-    if (!candidate) return null;
+    ).filter((candidate) => Boolean(this.ctx.executors.get(candidate.nodeId)?.completeText));
+    if (ranked.length === 0) return null;
 
-    const executor = this.ctx.executors.get(candidate.nodeId);
-    if (!executor?.completeText) return null;
+    const ordered =
+      settings.utilityModel.mode === "auto"
+        ? this.orderCandidatesByHealth(ranked, Date.now())
+        : ranked;
+    const maxAttempts =
+      settings.utilityModel.mode === "auto"
+        ? Math.min(ordered.length, MAX_AUTO_UTILITY_ATTEMPTS)
+        : 1;
 
-    const cfg = this.services.agents.getAgentConfigRow(candidate.nodeId, candidate.agentId);
-    const hostEnv: Record<string, string> = {
-      ...this.services.nodes.getNodeProxyChildEnv(candidate.nodeId),
-    };
-    if (cfg) {
-      for (const [k, v] of Object.entries(parseJsonRecord(cfg.envJson))) {
-        if (typeof v === "string") hostEnv[k] = v;
-      }
-    }
+    let lastError: unknown = null;
+    let lastInvalidResult: UtilityTextCompletionResult | null = null;
 
-    const commandOverride = cfg?.commandOverride ?? null;
-    const argsOverride = cfg?.argsOverrideJson ? parseJsonArray(cfg.argsOverrideJson) : null;
-    const providerOptions = pickLowestReasoningOptions(candidate.configOptions);
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (this.disposed || options?.signal?.aborted) return null;
+      const candidate = ordered[attempt];
+      if (!candidate) break;
 
-    const controller = new AbortController();
-    this.activeControllers.add(controller);
-    const onExternalAbort = () => controller.abort();
-    if (options?.signal) {
-      if (options.signal.aborted) {
-        controller.abort();
-      } else {
-        options.signal.addEventListener("abort", onExternalAbort, { once: true });
-      }
-    }
+      const executor = this.ctx.executors.get(candidate.nodeId);
+      if (!executor?.completeText) continue;
 
-    try {
-      const res = await executor.completeText(
-        {
-          agentId: candidate.agentId,
-          model: candidate.model,
-          prompt,
-          providerOptions,
-          commandOverride,
-          argsOverride,
-          hostEnv,
-          timeoutMs: options?.timeoutMs ?? 20_000,
-          maxOutputChars: options?.maxOutputChars ?? 512,
-        },
-        { signal: controller.signal },
-      );
-      return {
-        text: res.text,
-        nodeId: candidate.nodeId,
-        agentId: res.agentId,
-        model: res.model,
+      const cfg = this.services.agents.getAgentConfigRow(candidate.nodeId, candidate.agentId);
+      const hostEnv: Record<string, string> = {
+        ...this.services.nodes.getNodeProxyChildEnv(candidate.nodeId),
       };
-    } finally {
-      this.activeControllers.delete(controller);
+      if (cfg) {
+        for (const [k, v] of Object.entries(parseJsonRecord(cfg.envJson))) {
+          if (typeof v === "string") hostEnv[k] = v;
+        }
+      }
+
+      const commandOverride = cfg?.commandOverride ?? null;
+      const argsOverride = cfg?.argsOverrideJson ? parseJsonArray(cfg.argsOverrideJson) : null;
+      const providerOptions = pickLowestReasoningOptions(candidate.configOptions);
+
+      const controller = new AbortController();
+      this.activeControllers.add(controller);
+      const onExternalAbort = () => controller.abort();
       if (options?.signal) {
-        options.signal.removeEventListener("abort", onExternalAbort);
+        if (options.signal.aborted) {
+          controller.abort();
+        } else {
+          options.signal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+      }
+
+      const candidateKey = utilityCandidateKey(candidate.nodeId, candidate.agentId);
+      try {
+        const res = await executor.completeText(
+          {
+            agentId: candidate.agentId,
+            model: candidate.model,
+            prompt,
+            providerOptions,
+            commandOverride,
+            argsOverride,
+            hostEnv,
+            timeoutMs: options?.timeoutMs ?? DEFAULT_UTILITY_TIMEOUT_MS,
+            maxOutputChars: options?.maxOutputChars ?? 512,
+          },
+          { signal: controller.signal },
+        );
+        const result: UtilityTextCompletionResult = {
+          text: res.text,
+          nodeId: candidate.nodeId,
+          agentId: res.agentId,
+          model: res.model,
+        };
+        if (options?.validate && !options.validate(result.text)) {
+          lastInvalidResult = result;
+          this.utilityCooldownUntil.set(candidateKey, Date.now() + UTILITY_FAILURE_COOLDOWN_MS);
+          if (attempt + 1 < maxAttempts) {
+            this.ctx.logger.warn(
+              {
+                nodeId: candidate.nodeId,
+                agentId: candidate.agentId,
+                model: candidate.model,
+                attempt: attempt + 1,
+                maxAttempts,
+              },
+              "Utility completion returned unusable output; falling back to next candidate",
+            );
+            continue;
+          }
+          return result;
+        }
+        this.utilityCooldownUntil.delete(candidateKey);
+        return result;
+      } catch (err) {
+        if (this.disposed || options?.signal?.aborted) {
+          throw err;
+        }
+        lastError = err;
+        this.utilityCooldownUntil.set(candidateKey, Date.now() + UTILITY_FAILURE_COOLDOWN_MS);
+        if (attempt + 1 < maxAttempts) {
+          this.ctx.logger.warn(
+            {
+              err,
+              nodeId: candidate.nodeId,
+              agentId: candidate.agentId,
+              model: candidate.model,
+              attempt: attempt + 1,
+              maxAttempts,
+            },
+            "Utility completion candidate failed; falling back to next candidate",
+          );
+        }
+      } finally {
+        this.activeControllers.delete(controller);
+        if (options?.signal) {
+          options.signal.removeEventListener("abort", onExternalAbort);
+        }
       }
     }
+
+    if (lastInvalidResult) return lastInvalidResult;
+    if (lastError !== null) throw lastError;
+    return null;
   }
 
   /**
@@ -240,6 +337,7 @@ export class TaskTitleService extends ControlPlaneService {
 
       const completion = await this.completeUtilityText(prompt, {
         preferredNodeId: task.preferredNodeId,
+        validate: (text) => parseTaskTitleResponse(text, "initial").action !== "invalid",
       });
       if (!completion) {
         throw new VaelError(
@@ -415,6 +513,13 @@ export class TaskTitleService extends ControlPlaneService {
           const postFirstTurnUpgrade = prevSettled === 0 && snapshot.settledTurnCount >= 1;
           const multiTurnMilestone = snapshot.settledTurnCount >= prevSettled + 2;
           if (!postFirstTurnUpgrade && !multiTurnMilestone) return;
+        } else if (trigger === "rewind") {
+          // Only refine an already-named task immediately on rewind when settled conversation
+          // history actually changed. Rewinding an unsettled cancelled/failed turn defers
+          // refinement until its replacement turn settles.
+          if (prevFp && currentFp && prevFp.settledTurns === currentFp.settledTurns) {
+            return;
+          }
         }
         promptMode = "refine";
       }
@@ -431,6 +536,7 @@ export class TaskTitleService extends ControlPlaneService {
       try {
         completion = await this.completeUtilityText(prompt, {
           preferredNodeId: task.preferredNodeId,
+          validate: (text) => parseTaskTitleResponse(text, promptMode).action !== "invalid",
         });
       } catch (err) {
         this.ctx.logger.warn(

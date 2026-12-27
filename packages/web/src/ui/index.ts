@@ -11,6 +11,7 @@ export { Checkbox, type CheckboxProps } from "./Checkbox.js";
 export { Dialog, type DialogProps } from "./Dialog.js";
 export { Input, type InputProps, Textarea, type TextareaProps } from "./Input.js";
 export {
+  CollapsibleMotion,
   VAEL_SPRING_GENTLE,
   VAEL_SPRING_SNAPPY,
   VaelMotionProvider,

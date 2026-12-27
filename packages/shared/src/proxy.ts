@@ -370,3 +370,83 @@ export function buildNodeProxyChildEnv(config: NodeProxyConfig): Record<string, 
   }
   return {};
 }
+
+const VALID_HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const BLOCKED_PROXY_HEADER_NAMES = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "upgrade",
+  "sec-websocket-key",
+  "sec-websocket-version",
+  "sec-websocket-extensions",
+]);
+
+/**
+ * Validates and normalizes custom HTTP headers used to traverse authenticating reverse proxies
+ * (e.g., Cloudflare Access Service Tokens, HTTP Basic Auth, or custom gateway secrets).
+ */
+export function sanitizeCustomHttpHeaders(
+  input: Record<string, unknown> | null | undefined,
+): Record<string, string> {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return {};
+  }
+  const clean: Record<string, string> = {};
+  const seenLower = new Map<string, string>();
+  for (const [rawKey, rawValue] of Object.entries(input)) {
+    if (typeof rawValue !== "string") continue;
+    const key = rawKey.trim();
+    const value = rawValue.trim();
+    if (!key || !value) continue;
+    if (!VALID_HTTP_HEADER_NAME_RE.test(key)) continue;
+    if (/[\r\n\0]/.test(value)) continue;
+    const lower = key.toLowerCase();
+    if (BLOCKED_PROXY_HEADER_NAMES.has(lower)) continue;
+    const prevKey = seenLower.get(lower);
+    if (prevKey && prevKey !== key) {
+      delete clean[prevKey];
+    }
+    seenLower.set(lower, key);
+    clean[key] = value;
+  }
+  return clean;
+}
+
+/**
+ * Parses a single CLI `"Name: Value"` header flag into `[name, value]`.
+ */
+export function parseHttpHeaderEntry(raw: string): [string, string] {
+  const colonIdx = raw.indexOf(":");
+  if (colonIdx <= 0) {
+    throw new Error(`Invalid header '${raw}'. Expected 'Name: Value' format.`);
+  }
+  const name = raw.slice(0, colonIdx).trim();
+  const value = raw.slice(colonIdx + 1).trim();
+  if (!name || !VALID_HTTP_HEADER_NAME_RE.test(name)) {
+    throw new Error(`Invalid HTTP header name '${name}'.`);
+  }
+  if (!value || /[\r\n\0]/.test(value)) {
+    throw new Error(`Invalid HTTP header value for '${name}'.`);
+  }
+  if (BLOCKED_PROXY_HEADER_NAMES.has(name.toLowerCase())) {
+    throw new Error(`HTTP header '${name}' cannot be overridden.`);
+  }
+  return [name, value];
+}
+
+/**
+ * Parses a JSON object of custom HTTP headers (e.g. from `VAEL_PROXY_HEADERS`).
+ */
+export function parseCustomHttpHeadersJson(raw: string | null | undefined): Record<string, string> {
+  const trimmed = raw?.trim();
+  if (!trimmed) return {};
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return sanitizeCustomHttpHeaders(parsed as Record<string, unknown>);
+  } catch {
+    return {};
+  }
+}

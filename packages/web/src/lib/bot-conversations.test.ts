@@ -80,6 +80,8 @@ function decision(id: string, status: DecisionRecord["status"] = "pending"): Dec
     answeredAt: null,
     answerText: null,
     selectedOption: null,
+    supersededReason: null,
+    supersededAt: null,
   };
 }
 
@@ -109,7 +111,12 @@ describe("Bot conversations", () => {
   it("locates pending requests in earlier topics and never counts retries, dismissed requests, failures or personal work", () => {
     const old = task("old", 1, {
       status: "needs_decision",
-      decisions: [decision("d"), decision("done", "answered"), decision("closed", "dismissed")],
+      decisions: [
+        decision("d"),
+        decision("done", "answered"),
+        decision("closed", "dismissed"),
+        decision("old-choice", "superseded"),
+      ],
     });
     const recent = task("latest", 3, { status: "failed" });
     const unrelated = task("web", 6, { botOrigin: undefined, status: "needs_decision" });

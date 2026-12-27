@@ -153,7 +153,7 @@ export function ReferenceToken({
     const inner = (
       <>
         <AttachmentInlineGlyph attachmentKind={attachmentKind} mimeType={attachmentMimeType} />
-        <span>{name}</span>
+        <span className={styles.vrefAttachmentLabel}>{name}</span>
       </>
     );
     if (onClick) {

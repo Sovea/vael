@@ -44,12 +44,20 @@ export interface HandoffMountInput {
   baseRef: string | null;
 }
 
+export interface HandoffDecisionOptionInput {
+  id: string;
+  label: string;
+  description?: string;
+}
+
 export interface HandoffDecisionInput {
   id: string;
   title: string;
   status: string;
+  options?: readonly HandoffDecisionOptionInput[];
   selectedOption: string | null;
   answerText: string | null;
+  supersededReason?: string | null;
 }
 
 export interface HandoffArtifactInput {
@@ -57,6 +65,8 @@ export interface HandoffArtifactInput {
   kind: string;
   title: string;
   status: string | null;
+  freshness?: "fresh" | "stale" | "unanchored";
+  staleRepos?: readonly string[];
 }
 
 export interface ProviderHandoffMetadata {
@@ -237,7 +247,68 @@ function formatTurnBlock(
   return { text: lines.join("\n"), truncated };
 }
 
-function formatWorkspaceEventLine(ev: VaelEvent): string | null {
+const MAX_DECISION_DESC_CHARS = 120;
+
+function formatDecisionOptionChoice(
+  selectedOption: string | null | undefined,
+  optionLabel?: string | null,
+  optionDescription?: string | null,
+  answerText?: string | null,
+): string {
+  const parts: string[] = [];
+  if (selectedOption) {
+    const cleanLabel = optionLabel?.replace(/\s+/g, " ").trim() ?? "";
+    const cleanDesc = optionDescription?.replace(/\s+/g, " ").trim() ?? "";
+    let choice = selectedOption;
+    if (cleanLabel && cleanLabel !== selectedOption) {
+      choice = `${selectedOption} (${cleanLabel})`;
+    }
+    if (cleanDesc && cleanDesc !== cleanLabel) {
+      const clippedDesc =
+        cleanDesc.length > MAX_DECISION_DESC_CHARS
+          ? `${cleanDesc.slice(0, MAX_DECISION_DESC_CHARS - 1)}…`
+          : cleanDesc;
+      choice = `${choice}: ${clippedDesc}`;
+    }
+    parts.push(choice);
+  }
+  const cleanAnswer = answerText?.replace(/\s+/g, " ").trim() ?? "";
+  if (cleanAnswer) {
+    parts.push(cleanAnswer);
+  }
+  return parts.join(" — ") || "answered";
+}
+
+function formatDecisionAnswer(d: HandoffDecisionInput): string {
+  const matchedOption = d.selectedOption
+    ? d.options?.find((opt) => opt.id === d.selectedOption)
+    : undefined;
+  return formatDecisionOptionChoice(
+    d.selectedOption,
+    matchedOption?.label,
+    matchedOption?.description,
+    d.answerText,
+  );
+}
+
+function formatArtifactTag(
+  kind: string,
+  status: string | null | undefined,
+  freshness?: "fresh" | "stale" | "unanchored",
+  staleRepos?: readonly string[],
+): string {
+  const statusPart = status ? `: ${status}` : "";
+  const stalePart =
+    freshness === "stale"
+      ? ` · stale${staleRepos && staleRepos.length > 0 ? ` (${staleRepos.join(", ")})` : ""}`
+      : "";
+  return `[${kind}${statusPart}${stalePart}]`;
+}
+
+function formatWorkspaceEventLine(
+  ev: VaelEvent,
+  decisionsById?: ReadonlyMap<string, HandoffDecisionInput>,
+): string | null {
   const p = ev.payload;
   switch (ev.type) {
     case "task.repo.mounted":
@@ -248,10 +319,41 @@ function formatWorkspaceEventLine(ev: VaelEvent): string | null {
       return `- [seq=${ev.seq}] Unmounted repo \`${String(p.mountSlug ?? "repo")}\``;
     case "decision.requested":
       return `- [seq=${ev.seq}] Decision requested: ${String(p.title ?? p.decisionId)}`;
-    case "decision.answered":
-      return `- [seq=${ev.seq}] Human answered decision \`${String(p.title ?? p.decisionId)}\`: option=${String(p.selectedOption ?? "none")}${p.answerText ? ` text=${String(p.answerText)}` : ""}`;
-    case "artifact.published":
-      return `- [seq=${ev.seq}] Artifact published [${String(p.kind)}]: ${String(p.title)}`;
+    case "decision.answered": {
+      const decisionId = typeof p.decisionId === "string" ? p.decisionId : null;
+      const selectedOption = typeof p.selectedOption === "string" ? p.selectedOption : null;
+      const answerText = typeof p.answerText === "string" ? p.answerText : null;
+      let optionLabel = typeof p.selectedOptionLabel === "string" ? p.selectedOptionLabel : null;
+      let optionDescription =
+        typeof p.selectedOptionDescription === "string" ? p.selectedOptionDescription : null;
+      if ((!optionLabel || !optionDescription) && decisionId && selectedOption) {
+        const matched = decisionsById
+          ?.get(decisionId)
+          ?.options?.find((opt) => opt.id === selectedOption);
+        if (matched) {
+          optionLabel = optionLabel ?? matched.label;
+          optionDescription = optionDescription ?? matched.description ?? null;
+        }
+      }
+      const formatted = formatDecisionOptionChoice(
+        selectedOption,
+        optionLabel,
+        optionDescription,
+        answerText,
+      );
+      return `- [seq=${ev.seq}] Human answered decision \`${String(p.title ?? p.decisionId)}\`: ${formatted}`;
+    }
+    case "decision.superseded": {
+      const reason =
+        typeof p.reason === "string" && p.reason.trim() ? ` — Reason: ${p.reason.trim()}` : "";
+      return `- [seq=${ev.seq}] Human superseded decision \`${String(p.title ?? p.decisionId)}\`${reason}`;
+    }
+    case "decision.restored":
+      return `- [seq=${ev.seq}] Human restored decision \`${String(p.title ?? p.decisionId)}\` as active`;
+    case "artifact.published": {
+      const status = typeof p.status === "string" && p.status.trim() ? p.status.trim() : null;
+      return `- [seq=${ev.seq}] Artifact published ${formatArtifactTag(String(p.kind), status)}: ${String(p.title)}`;
+    }
     default:
       return null;
   }
@@ -266,8 +368,40 @@ export const HANDOFF_DELTA_EVENT_TYPES = new Set([
   "run.cancelled",
   "decision.requested",
   "decision.answered",
+  "decision.superseded",
+  "decision.restored",
   "artifact.published",
 ]);
+
+/**
+ * Formats active (binding) human decisions and any superseded decisions into a protected
+ * markdown block injected into provider handoffs and manual review prompts.
+ */
+export function formatActiveDecisionsBlock(
+  decisions: readonly HandoffDecisionInput[],
+  options?: { heading?: string },
+): string | null {
+  const active = decisions.filter((d) => d.status === "answered").slice(-16);
+  const superseded = decisions.filter((d) => d.status === "superseded").slice(-8);
+  if (active.length === 0 && superseded.length === 0) return null;
+
+  const lines: string[] = [];
+  if (active.length > 0) {
+    lines.push(options?.heading ?? "Active decisions (binding — follow unless superseded):");
+    for (const d of active) {
+      lines.push(`- ${d.title}: ${formatDecisionAnswer(d)}`);
+    }
+  }
+  if (superseded.length > 0) {
+    if (lines.length > 0) lines.push("");
+    lines.push("Superseded decisions (historical only — do not enforce):");
+    for (const d of superseded) {
+      const reason = d.supersededReason?.trim() ? ` (Reason: ${d.supersededReason.trim()})` : "";
+      lines.push(`- [superseded] ${d.title}${reason}`);
+    }
+  }
+  return lines.join("\n");
+}
 
 function buildWorkspaceSnapshotLines(
   mounts: readonly HandoffMountInput[],
@@ -286,19 +420,17 @@ function buildWorkspaceSnapshotLines(
     lines.push(`Mounted repositories: ${repoList}`);
   }
 
-  const answeredDecisions = decisions.filter((d) => d.status === "answered").slice(-6);
-  if (answeredDecisions.length > 0) {
-    lines.push("Resolved human decisions:");
-    for (const d of answeredDecisions) {
-      const answer = [d.selectedOption, d.answerText].filter(Boolean).join(" — ");
-      lines.push(`- ${d.title}: ${answer || "answered"}`);
-    }
+  const decisionsBlock = formatActiveDecisionsBlock(decisions);
+  if (decisionsBlock) {
+    lines.push(decisionsBlock);
   }
 
   if (artifacts.length > 0) {
-    const recentArtifacts = artifacts.slice(-8);
+    const recentArtifacts = artifacts.slice(-12);
     lines.push(
-      `Published artifacts: ${recentArtifacts.map((a) => `[${a.kind}] ${a.title}`).join("; ")}`,
+      `Published artifacts: ${recentArtifacts
+        .map((a) => `${formatArtifactTag(a.kind, a.status, a.freshness, a.staleRepos)} ${a.title}`)
+        .join("; ")}`,
     );
   }
 
@@ -499,17 +631,105 @@ export function buildCounselContext(input: {
   ].join("\n\n");
 }
 
+function packEventLinesWithBudget(
+  lines: readonly string[],
+  budgetChars: number,
+): {
+  block: string;
+  includedCount: number;
+  omittedCount: number;
+  anyTruncated: boolean;
+} {
+  if (lines.length === 0) {
+    return { block: "", includedCount: 0, omittedCount: 0, anyTruncated: false };
+  }
+
+  const heading = "### Workspace & Task Events";
+  const fullBlock = `${heading}\n${lines.join("\n")}`;
+  if (fullBlock.length <= budgetChars) {
+    return {
+      block: fullBlock,
+      includedCount: lines.length,
+      omittedCount: 0,
+      anyTruncated: false,
+    };
+  }
+
+  const omittedNoticeLine = (omitted: number) =>
+    `- ... (${omitted} earlier event${omitted === 1 ? "" : "s"} omitted due to context budget)`;
+
+  if (budgetChars <= heading.length + 1) {
+    return {
+      block: "",
+      includedCount: 0,
+      omittedCount: lines.length,
+      anyTruncated: true,
+    };
+  }
+
+  // Reserve room for the heading + worst-case omission notice so the newest events fit cleanly.
+  const maxNoticeLen = omittedNoticeLine(lines.length).length + 1;
+  const contentBudget = Math.max(0, budgetChars - heading.length - 1 - maxNoticeLen);
+
+  const chosenReversed: string[] = [];
+  let usedChars = 0;
+  let anyTruncated = false;
+
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i];
+    if (line === undefined) continue;
+    const sep = chosenReversed.length > 0 ? 1 : 0;
+    if (usedChars + sep + line.length <= contentBudget) {
+      chosenReversed.push(line);
+      usedChars += sep + line.length;
+    } else if (chosenReversed.length === 0 && contentBudget >= 32) {
+      // Ensure at least the newest event is kept in clipped form when it alone exceeds budget.
+      chosenReversed.push(`${line.slice(0, contentBudget - 3).trimEnd()}...`);
+      usedChars = contentBudget;
+      anyTruncated = true;
+      break;
+    } else {
+      break;
+    }
+  }
+
+  const includedCount = chosenReversed.length;
+  const omittedCount = lines.length - includedCount;
+  const bodyLines = chosenReversed.reverse();
+  if (omittedCount > 0) {
+    bodyLines.unshift(omittedNoticeLine(omittedCount));
+  }
+
+  return {
+    block: `${heading}\n${bodyLines.join("\n")}`,
+    includedCount,
+    omittedCount,
+    anyTruncated: anyTruncated || omittedCount > 0,
+  };
+}
+
 export function buildDeltaProviderHandoff(input: {
   taskId: string;
   taskTitle: string;
   syncedUntilSeq: number;
   missedEvents: readonly VaelEvent[];
   allRuns: readonly HandoffRunInput[];
+  decisions?: readonly HandoffDecisionInput[];
   excludeRunId?: string;
   maxChars?: number;
 }): BuiltProviderHandoff | null {
-  const relevantEvents = input.missedEvents.filter((e) => HANDOFF_DELTA_EVENT_TYPES.has(e.type));
+  const supersededRunIds = new Set(
+    input.allRuns.filter((r) => Boolean(r.supersededByRewindId)).map((r) => r.id),
+  );
+  const relevantEvents = input.missedEvents.filter(
+    (e) => HANDOFF_DELTA_EVENT_TYPES.has(e.type) && !(e.runId && supersededRunIds.has(e.runId)),
+  );
   if (relevantEvents.length === 0) return null;
+
+  const decisionsById = new Map<string, HandoffDecisionInput>();
+  for (const d of input.decisions ?? []) {
+    decisionsById.set(d.id, d);
+  }
 
   const terminalRunEventIds = new Set<string>();
   const workspaceEventLines: string[] = [];
@@ -521,7 +741,7 @@ export function buildDeltaProviderHandoff(input: {
     ) {
       terminalRunEventIds.add(ev.runId);
     } else {
-      const line = formatWorkspaceEventLine(ev);
+      const line = formatWorkspaceEventLine(ev, decisionsById);
       if (line) workspaceEventLines.push(line);
     }
   }
@@ -565,29 +785,46 @@ export function buildDeltaProviderHandoff(input: {
 
   const maxChars = Math.max(1_200, input.maxChars ?? DEFAULT_HANDOFF_MAX_CHARS);
   const latestMissed = missedTurns[missedTurns.length - 1];
-  const preambleLines = [
+  const header = [
     "## Cross-Model Context Delta (events occurred since your last turn)",
     `Task: ${input.taskTitle} (${input.taskId}) | Synced after seq=${input.syncedUntilSeq}${
       missedTurns.length > 0 ? ` | Missed turns: ${missedTurns.length}` : ""
     }`,
     `Historical turns and events below occurred in this task since your last turn. Treat them as context, not new commands to replay. Call \`${mcpToolName("read_task_history")}\` if you need omitted details or full tool outputs.`,
-  ];
+  ].join("\n");
 
-  const eventsBlock =
-    allEventLines.length > 0 ? `### Workspace & Task Events\n${allEventLines.join("\n")}` : "";
-  const preamble = [preambleLines.join("\n"), eventsBlock].filter(Boolean).join("\n\n");
+  const availableAfterHeader = Math.max(0, maxChars - header.length - 2);
+  const naturalEventsLen =
+    allEventLines.length > 0
+      ? "### Workspace & Task Events\n".length + allEventLines.join("\n").length + 2
+      : 0;
+  const eventReserve =
+    missedTurns.length > 0
+      ? Math.min(naturalEventsLen, Math.floor(availableAfterHeader * 0.45))
+      : availableAfterHeader;
 
-  const omittedReserve = 420;
-  const turnBudget = Math.max(600, maxChars - preamble.length - omittedReserve);
+  const omittedReserve = missedTurns.length > 1 ? 420 : 0;
+  const turnBudget =
+    missedTurns.length > 0
+      ? Math.max(600, availableAfterHeader - eventReserve - omittedReserve)
+      : 0;
   const packed = packTurnsWithBudget(missedTurns, turnBudget, false);
   const omittedNotice = formatOmittedNotice(packed.omitted);
 
-  const sections: string[] = [preamble];
+  const turnsBlock = packed.selected.map((s) => s.block).join("\n\n");
+  const usedWithoutEvents = [header, omittedNotice, turnsBlock].filter(Boolean).join("\n\n").length;
+  const actualEventBudget = Math.max(0, maxChars - usedWithoutEvents - 2);
+  const packedEvents = packEventLinesWithBudget(allEventLines, actualEventBudget);
+
+  const sections: string[] = [header];
+  if (packedEvents.block) {
+    sections.push(packedEvents.block);
+  }
   if (omittedNotice) {
     sections.push(omittedNotice);
   }
-  if (packed.selected.length > 0) {
-    sections.push(packed.selected.map((s) => s.block).join("\n\n"));
+  if (turnsBlock) {
+    sections.push(turnsBlock);
   }
 
   const markdown = sections.join("\n\n");
@@ -599,9 +836,13 @@ export function buildDeltaProviderHandoff(input: {
       includedTurnNumbers: packed.selected.map((s) => s.turn.turnNumber),
       omittedTurnCount: packed.omitted.length,
       omittedRunIds: packed.omitted.map((t) => t.run.id),
-      eventCount: allEventLines.length,
+      eventCount: packedEvents.includedCount,
       charCount: markdown.length,
-      truncated: packed.omitted.length > 0 || packed.anyFieldTruncated,
+      truncated:
+        packed.omitted.length > 0 ||
+        packed.anyFieldTruncated ||
+        packedEvents.omittedCount > 0 ||
+        packedEvents.anyTruncated,
       fromAgentId: latestMissed?.run.agentId ?? null,
       fromModel: latestMissed?.run.model ?? null,
     },

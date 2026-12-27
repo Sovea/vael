@@ -1,8 +1,11 @@
+import { AnimatePresence } from "motion/react";
+import * as m from "motion/react-m";
 import {
   type CSSProperties,
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -19,6 +22,7 @@ import {
 } from "../lib/pane-sizing.js";
 import { useViewport } from "../lib/viewport.js";
 import layout from "../styles/layout.module.css";
+import { VAEL_SPRING_GENTLE } from "../ui/index.js";
 import { SplitSash } from "./SplitSash.js";
 
 export interface WorkspaceShellProps {
@@ -35,10 +39,8 @@ export interface WorkspaceShellProps {
   /** Persisted inspector width (px or null for auto) for Desktop shell. */
   inspectorWidth: number | null;
   onInspectorWidthChange: (nextWidth: number | null) => void;
-  /** Top banners rendered above the stage (errors, update notice, attention bar). */
+  /** Floating workspace notifications rendered below the integrated titlebar band. */
   banners?: ReactNode;
-  /** Whether a visible top banner currently occupies the window top edge. */
-  hasTopBanner?: boolean;
   /** Full-page mode (e.g. Settings view) bypasses the task/inspector split stage grid. */
   fullPage?: ReactNode;
   /** Primary task or draft stage rendered in the main column. */
@@ -71,7 +73,6 @@ export function WorkspaceShell({
   inspectorWidth,
   onInspectorWidthChange,
   banners,
-  hasTopBanner = false,
   fullPage,
   stage,
   bottomTerminal,
@@ -85,9 +86,43 @@ export function WorkspaceShell({
   const stageGridRef = useRef<HTMLDivElement>(null);
   const inspectorSlotRef = useRef<HTMLDivElement>(null);
   const [sidebarResizing, setSidebarResizing] = useState(false);
+  const [inspectorResizing, setInspectorResizing] = useState(false);
 
   const hasInspector = Boolean(inspector);
   const desktopInspectorShowing = hasInspector && !isCompact;
+
+  // When toggling the right inspector simultaneously auto-collapses or restores the
+  // left sidebar (on <1280px desktop viewports), snap the sidebar track in the same
+  // frame so the center conversation column reflows once instead of oscillating between
+  // an 180ms sidebar transition and an instant inspector layout change.
+  const prevPaneStateRef = useRef({
+    inspector: desktopInspectorShowing,
+    sidebarCollapsed: desktopSidebarCollapsed,
+  });
+  useLayoutEffect(() => {
+    const prev = prevPaneStateRef.current;
+    prevPaneStateRef.current = {
+      inspector: desktopInspectorShowing,
+      sidebarCollapsed: desktopSidebarCollapsed,
+    };
+    if (
+      isCompact ||
+      prev.inspector === desktopInspectorShowing ||
+      prev.sidebarCollapsed === desktopSidebarCollapsed
+    ) {
+      return;
+    }
+    const shell = shellRef.current;
+    if (!shell) return;
+    shell.style.transition = "none";
+    const rafId = window.requestAnimationFrame(() => {
+      shell.style.transition = "";
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      shell.style.transition = "";
+    };
+  }, [isCompact, desktopInspectorShowing, desktopSidebarCollapsed]);
 
   useEffect(() => {
     if (!isCompact || !mobileDrawerOpen) return;
@@ -240,8 +275,8 @@ export function WorkspaceShell({
         )}
       </aside>
 
-      <main className={layout.main} data-has-top-banner={hasTopBanner ? "true" : "false"}>
-        {banners}
+      <main className={layout.main}>
+        {banners && <div className={layout.bannerDock}>{banners}</div>}
         {fullPage ? (
           fullPage
         ) : (
@@ -250,42 +285,57 @@ export function WorkspaceShell({
             className={layout.stageGrid}
             style={stageGridStyle}
             data-inspector-open={hasInspector}
+            data-resizing={!isCompact && inspectorResizing ? "true" : "false"}
           >
             <section className={layout.detailCol}>
               {stage}
-              {bottomTerminal && (
-                <div
-                  style={{
-                    height: isCompact ? "min(44vh, 320px)" : terminalBottomHeight,
-                    flexShrink: 0,
-                    display: "flex",
-                    flexDirection: "column",
-                  }}
-                >
-                  {bottomTerminal}
-                </div>
-              )}
+              <AnimatePresence initial={false}>
+                {bottomTerminal && (
+                  <m.div
+                    key="bottom-terminal-dock"
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{
+                      height: isCompact ? "min(44vh, 320px)" : terminalBottomHeight,
+                      opacity: 1,
+                    }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={VAEL_SPRING_GENTLE}
+                    style={{
+                      flexShrink: 0,
+                      display: "flex",
+                      flexDirection: "column",
+                      overflow: "hidden",
+                    }}
+                  >
+                    {bottomTerminal}
+                  </m.div>
+                )}
+              </AnimatePresence>
             </section>
 
-            {hasInspector && (
-              <div ref={inspectorSlotRef} className={layout.inspectorSlot}>
-                {!isCompact && (
-                  <SplitSash
-                    edge="left"
-                    ariaLabel="Resize inspector panel"
-                    valueNow={inspectorWidth ?? 480}
-                    valueMin={INSPECTOR_MIN_WIDTH}
-                    valueMax={INSPECTOR_STORED_MAX_WIDTH}
-                    onDragStart={handleInspectorDragStart}
-                    onDrag={handleInspectorDrag}
-                    onDragEnd={handleInspectorDragEnd}
-                    onStep={handleInspectorStep}
-                    onReset={handleInspectorReset}
-                  />
-                )}
-                {inspector}
-              </div>
-            )}
+            <div
+              ref={inspectorSlotRef}
+              className={layout.inspectorSlot}
+              data-open={hasInspector ? "true" : "false"}
+              aria-hidden={!hasInspector}
+            >
+              {hasInspector && !isCompact && (
+                <SplitSash
+                  edge="left"
+                  ariaLabel="Resize inspector panel"
+                  valueNow={inspectorWidth ?? 480}
+                  valueMin={INSPECTOR_MIN_WIDTH}
+                  valueMax={INSPECTOR_STORED_MAX_WIDTH}
+                  onDragStart={handleInspectorDragStart}
+                  onDrag={handleInspectorDrag}
+                  onDragEnd={handleInspectorDragEnd}
+                  onDraggingChange={setInspectorResizing}
+                  onStep={handleInspectorStep}
+                  onReset={handleInspectorReset}
+                />
+              )}
+              {hasInspector && inspector}
+            </div>
           </div>
         )}
       </main>

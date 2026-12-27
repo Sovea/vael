@@ -2,6 +2,7 @@ import {
   HOST_BRIDGE_GLOBAL_KEY,
   HOST_BRIDGE_PROTOCOL_VERSION,
   type HostBridge,
+  type HostLifecycleEvent,
   type HostNavigationEvent,
   type HostWindowChromeState,
 } from "@vael/shared";
@@ -122,7 +123,8 @@ describe("web host bridge", () => {
     const listeners: {
       chrome: ((state: HostWindowChromeState) => void) | null;
       nav: ((event: HostNavigationEvent) => void) | null;
-    } = { chrome: null, nav: null };
+      lifecycle: ((event: HostLifecycleEvent) => void) | null;
+    } = { chrome: null, nav: null, lifecycle: null };
     const notifySpy = vi.fn(async () => {});
     const badgeSpy = vi.fn(async () => {});
     const openExternalSpy = vi.fn(async () => {});
@@ -159,6 +161,12 @@ describe("web host bridge", () => {
         listeners.nav = listener;
         return () => {
           listeners.nav = null;
+        };
+      },
+      subscribeLifecycle: (listener) => {
+        listeners.lifecycle = listener;
+        return () => {
+          listeners.lifecycle = null;
         };
       },
       openExternalUrl: openExternalSpy,
@@ -205,6 +213,13 @@ describe("web host bridge", () => {
     listeners.nav?.({ type: "open-task", taskId: "tsk_20261226_demo" });
     expect(receivedNav).toEqual([{ type: "open-task", taskId: "tsk_20261226_demo" }]);
     stopNav();
+
+    const receivedLifecycle: HostLifecycleEvent[] = [];
+    const stopLifecycle = bridge.subscribeLifecycle?.((ev) => receivedLifecycle.push(ev));
+    listeners.lifecycle?.({ type: "suspend" });
+    listeners.lifecycle?.({ type: "resume" });
+    expect(receivedLifecycle).toEqual([{ type: "suspend" }, { type: "resume" }]);
+    stopLifecycle?.();
 
     await bridge.notify({ title: "Decision Needed", body: "Approve deploy", taskId: "tsk_1" });
     expect(notifySpy).toHaveBeenCalledWith({

@@ -1,4 +1,5 @@
-import { access, readFile, realpath } from "node:fs/promises";
+import { access, chmod, readFile, realpath, stat } from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
 import {
   BOT_SECRET_ENV_SUFFIXES,
@@ -79,8 +80,41 @@ export function shouldStripTerminalEnvKey(key: string, brand: BrandConfig = BRAN
   return false;
 }
 
+let checkedDarwinSpawnHelper = false;
+
+/**
+ * `node-pty@1.1.0` ships `prebuilds/darwin-{arm64,x64}/spawn-helper` without the
+ * executable bit set, causing `posix_spawnp failed` on macOS. Ensure `+x` once
+ * best-effort before spawning any PTY.
+ */
+async function ensureDarwinSpawnHelperExecutable(): Promise<void> {
+  if (checkedDarwinSpawnHelper || process.platform !== "darwin") return;
+  checkedDarwinSpawnHelper = true;
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgDir = path.dirname(req.resolve("node-pty/package.json"));
+    const candidates = [
+      path.join(pkgDir, "prebuilds", `darwin-${process.arch}`, "spawn-helper"),
+      path.join(pkgDir, "build", "Release", "spawn-helper"),
+    ];
+    for (const helperPath of candidates) {
+      try {
+        const info = await stat(helperPath);
+        if ((info.mode & 0o111) === 0) {
+          await chmod(helperPath, info.mode | 0o755);
+        }
+      } catch {
+        // Ignore missing candidates or read-only global installs
+      }
+    }
+  } catch {
+    // Ignore if node-pty package.json cannot be resolved
+  }
+}
+
 async function loadNodePty(): Promise<NodePtyModuleLike> {
   try {
+    await ensureDarwinSpawnHelperExecutable();
     const mod = (await import("node-pty")) as unknown as {
       default?: NodePtyModuleLike;
       spawn?: NodePtyModuleLike["spawn"];

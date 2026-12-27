@@ -151,4 +151,36 @@ describe("ClientEventSync (gap-free hello replay)", () => {
     sync.deliver(scoped as unknown as WebSocket, detail(9, "a"));
     expect(scoped.seqs().at(-1)).toBe(9);
   });
+
+  it("tracks per-socket lastDeliveredSeq without bumping on filtered-out detail events", () => {
+    const detail = (seq: number, taskId: string): VaelEvent => ({
+      ...makeEvent(seq),
+      taskId,
+      runId: `run_${taskId}`,
+      type: "run.delta",
+    });
+    const summary = (seq: number, taskId: string): VaelEvent => ({
+      ...makeEvent(seq),
+      taskId,
+      type: "run.completed",
+    });
+    const log = [summary(1, "a"), detail(2, "a")];
+    const sync = new ClientEventSync(makeSource(log), { helloGraceMs: 60_000 });
+    const scoped = new FakeSocket();
+    sync.register(scoped as unknown as WebSocket);
+
+    sync.handleHello(scoped as unknown as WebSocket, { lastSeq: 0, taskIds: ["a"] });
+    expect(sync.getLastDeliveredSeq(scoped as unknown as WebSocket)).toBe(2);
+
+    // Background detail events for another task are filtered out and must NOT advance lastDeliveredSeq.
+    sync.deliver(scoped as unknown as WebSocket, detail(3, "b"));
+    sync.deliver(scoped as unknown as WebSocket, detail(4, "b"));
+    expect(sync.getLastDeliveredSeq(scoped as unknown as WebSocket)).toBe(2);
+
+    // An in-scope detail event and any summary event DO advance lastDeliveredSeq.
+    sync.deliver(scoped as unknown as WebSocket, detail(5, "a"));
+    expect(sync.getLastDeliveredSeq(scoped as unknown as WebSocket)).toBe(5);
+    sync.deliver(scoped as unknown as WebSocket, summary(6, "b"));
+    expect(sync.getLastDeliveredSeq(scoped as unknown as WebSocket)).toBe(6);
+  });
 });

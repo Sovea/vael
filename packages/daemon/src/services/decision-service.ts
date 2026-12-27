@@ -5,9 +5,10 @@ import type {
   RespondDecisionInput,
   RunRecord,
   RunStatus,
+  SupersedeDecisionInput,
   WaitRunsInput,
 } from "@vael/shared";
-import { createPrefixedId, VaelError } from "@vael/shared";
+import { BRAND, createPrefixedId, VaelError } from "@vael/shared";
 import { and, asc, desc, eq, getTableColumns, inArray, isNull } from "drizzle-orm";
 import { decisions, events, runs, tasks } from "../db/index.js";
 import { isClosedTaskStatus, isLiveRunStatus, terminalRunPatch } from "../run-lifecycle.js";
@@ -142,8 +143,7 @@ export class DecisionService extends ControlPlaneService {
       status: "waiting",
       runIds: uniqueRunIds,
       runs: summaries,
-      instruction:
-        "Stop your turn cleanly now. Vael has recorded your wait set and will automatically resume your session with full results once your current turn exits and all delegated runs finish.",
+      instruction: `Stop your turn cleanly now. ${BRAND.name} has recorded your wait set and will automatically resume your session with full results once your current turn exits and all delegated runs finish.`,
     };
   }
 
@@ -295,8 +295,7 @@ export class DecisionService extends ControlPlaneService {
     return {
       decision: this.getDecision(decisionId),
       status: "pending",
-      instruction:
-        "Decision card submitted to the human Decision Inbox. End your current turn cleanly; Vael will automatically resume your session with the user's decision.",
+      instruction: `Decision card submitted to the human Decision Inbox. End your current turn cleanly; ${BRAND.name} will automatically resume your session with the user's decision.`,
     };
   }
 
@@ -381,6 +380,24 @@ export class DecisionService extends ControlPlaneService {
           );
         }
         const now = Date.now();
+        let selectedOptionLabel: string | null = null;
+        let selectedOptionDescription: string | null = null;
+        if (input.selectedOption) {
+          try {
+            const parsed = JSON.parse(existing.optionsJson) as unknown;
+            if (Array.isArray(parsed)) {
+              const matched = (parsed as DecisionOption[]).find(
+                (opt) => opt.id === input.selectedOption,
+              );
+              if (matched) {
+                selectedOptionLabel = matched.label;
+                selectedOptionDescription = matched.description ?? null;
+              }
+            }
+          } catch {
+            // Keep null metadata if stored options JSON is malformed
+          }
+        }
 
         this.ctx.uow.run(() => {
           this.ctx.db
@@ -396,9 +413,16 @@ export class DecisionService extends ControlPlaneService {
             .run();
 
           const remainingPending = this.ctx.db
-            .select()
+            .select({ id: decisions.id })
             .from(decisions)
-            .where(and(eq(decisions.taskId, existing.taskId), eq(decisions.status, "pending")))
+            .innerJoin(runs, eq(decisions.runId, runs.id))
+            .where(
+              and(
+                eq(decisions.taskId, existing.taskId),
+                eq(decisions.status, "pending"),
+                isNull(runs.supersededByRewindId),
+              ),
+            )
             .all();
 
           if (remainingPending.length === 0) {
@@ -414,6 +438,8 @@ export class DecisionService extends ControlPlaneService {
               decisionId,
               title: existing.title,
               selectedOption: input.selectedOption ?? null,
+              ...(selectedOptionLabel ? { selectedOptionLabel } : {}),
+              ...(selectedOptionDescription ? { selectedOptionDescription } : {}),
               answerText: input.answerText ?? null,
             },
             now,
@@ -549,6 +575,88 @@ export class DecisionService extends ControlPlaneService {
     }
   }
 
+  supersedeDecision(decisionId: string, input?: SupersedeDecisionInput): DecisionRecord {
+    const existing = this.ctx.db.select().from(decisions).where(eq(decisions.id, decisionId)).get();
+    if (!existing) {
+      throw new VaelError("NOT_FOUND", `Decision '${decisionId}' not found`);
+    }
+    if (existing.status !== "answered") {
+      throw new VaelError(
+        "CONFLICT",
+        `Only answered decisions can be superseded (current status: '${existing.status}')`,
+      );
+    }
+
+    const now = Date.now();
+    const reason = input?.reason?.trim() || null;
+
+    this.ctx.uow.run(() => {
+      this.ctx.db
+        .update(decisions)
+        .set({
+          status: "superseded",
+          supersededReason: reason,
+          supersededAt: now,
+        })
+        .where(eq(decisions.id, decisionId))
+        .run();
+
+      this.ctx.insertEventInTx({
+        taskId: existing.taskId,
+        runId: existing.runId,
+        type: "decision.superseded",
+        payload: {
+          decisionId,
+          title: existing.title,
+          reason,
+        },
+        now,
+      });
+    });
+
+    return this.getDecision(decisionId);
+  }
+
+  restoreDecision(decisionId: string): DecisionRecord {
+    const existing = this.ctx.db.select().from(decisions).where(eq(decisions.id, decisionId)).get();
+    if (!existing) {
+      throw new VaelError("NOT_FOUND", `Decision '${decisionId}' not found`);
+    }
+    if (existing.status !== "superseded") {
+      throw new VaelError(
+        "CONFLICT",
+        `Only superseded decisions can be restored (current status: '${existing.status}')`,
+      );
+    }
+
+    const now = Date.now();
+
+    this.ctx.uow.run(() => {
+      this.ctx.db
+        .update(decisions)
+        .set({
+          status: "answered",
+          supersededReason: null,
+          supersededAt: null,
+        })
+        .where(eq(decisions.id, decisionId))
+        .run();
+
+      this.ctx.insertEventInTx({
+        taskId: existing.taskId,
+        runId: existing.runId,
+        type: "decision.restored",
+        payload: {
+          decisionId,
+          title: existing.title,
+        },
+        now,
+      });
+    });
+
+    return this.getDecision(decisionId);
+  }
+
   private mapDecisionRow(row: typeof decisions.$inferSelect): DecisionRecord {
     let options: DecisionOption[] = [];
     try {
@@ -570,6 +678,8 @@ export class DecisionService extends ControlPlaneService {
       answerText: row.answerText,
       createdAt: row.createdAt,
       answeredAt: row.answeredAt,
+      supersededReason: row.supersededReason ?? null,
+      supersededAt: row.supersededAt ?? null,
     };
   }
 }

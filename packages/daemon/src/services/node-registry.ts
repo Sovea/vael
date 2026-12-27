@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import os from "node:os";
+import { constantTimeHexEquals, sha256Hex } from "@vael/node";
 import type {
   ConnectNodeInput,
   ExchangeHubPairingCodeInput,
@@ -25,6 +26,7 @@ import type {
 } from "@vael/shared";
 import {
   assessTransportSecurity,
+  BRAND,
   buildNodeProxyChildEnv,
   createPrefixedId,
   DEFAULT_MAX_PORT_SLOTS,
@@ -75,17 +77,6 @@ function transportPreferenceRank(kind: ProbeNodeEndpointResult["transportKind"])
     default:
       return 5;
   }
-}
-
-function sha256Hex(value: string): string {
-  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
-}
-
-function constantTimeHexEquals(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 export interface OutboundNodeLink {
@@ -170,7 +161,7 @@ export class NodeRegistry extends ControlPlaneService {
         .all()
         .filter((r) => !undelivered.has(r.id));
       for (const r of orphaned) {
-        this.services.runs.markRunInterrupted(
+        this.services.runRecovery.markRunInterrupted(
           r.id,
           reason,
           reason === "node_disconnected"
@@ -1062,7 +1053,7 @@ export class NodeRegistry extends ControlPlaneService {
       if (!codeRow || codeRow.usedAt !== null || codeRow.expiresAt <= now) {
         throw new VaelError(
           "UNAUTHORIZED",
-          "Pairing code is invalid or expired. Generate a new code from Vael Hub Machines settings.",
+          `Pairing code is invalid or expired. Generate a new code from ${BRAND.name} Hub Machines settings.`,
         );
       }
 

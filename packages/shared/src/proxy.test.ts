@@ -6,6 +6,9 @@ import {
   mergeNodeProxyConfig,
   mergeNoProxyList,
   normalizeProxyUrl,
+  parseCustomHttpHeadersJson,
+  parseHttpHeaderEntry,
+  sanitizeCustomHttpHeaders,
   sanitizeProxyUrl,
   shouldBypassProxy,
   toPublicNodeProxyConfig,
@@ -146,5 +149,34 @@ describe("shared node proxy helpers", () => {
         applyToAgents: false,
       }),
     ).toEqual({});
+  });
+
+  it("sanitizes and parses custom proxy authentication HTTP headers", () => {
+    expect(
+      sanitizeCustomHttpHeaders({
+        " CF-Access-Client-Id ": " id.access ",
+        "cf-access-client-secret": "secret-1",
+        Host: "evil.example",
+        "X-Injected": "bad\r\nvalue",
+        "X-Empty": "   ",
+      }),
+    ).toEqual({
+      "CF-Access-Client-Id": "id.access",
+      "cf-access-client-secret": "secret-1",
+    });
+
+    expect(parseHttpHeaderEntry("CF-Access-Client-Id: abc.access")).toEqual([
+      "CF-Access-Client-Id",
+      "abc.access",
+    ]);
+    expect(() => parseHttpHeaderEntry("MissingColon")).toThrow(/Expected 'Name: Value'/);
+    expect(() => parseHttpHeaderEntry("Host: evil.example")).toThrow(/cannot be overridden/);
+
+    expect(
+      parseCustomHttpHeadersJson('{"X-Gateway-Key":"tok_123","Connection":"keep-alive"}'),
+    ).toEqual({
+      "X-Gateway-Key": "tok_123",
+    });
+    expect(parseCustomHttpHeadersJson("not-json")).toEqual({});
   });
 });

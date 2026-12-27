@@ -3,7 +3,9 @@ import {
   deriveTaskAttention,
   getHighestAttentionKind,
   pickPriorityAttentionTask,
+  sortTasksByAttention,
   TASK_ATTENTION_META,
+  type TaskAttentionAnchor,
   type TaskDetail,
   taskNeedsAttention,
 } from "@vael/shared";
@@ -12,6 +14,7 @@ import {
   ArrowLeft,
   Check,
   ChevronRight,
+  ExternalLink,
   FolderGit2,
   FolderPlus,
   Link2,
@@ -29,6 +32,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { AnimatePresence } from "motion/react";
+import * as m from "motion/react-m";
 import {
   Fragment,
   lazy,
@@ -37,21 +42,23 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import { ApiError, vaelApi } from "./api/client.js";
 import { AdaptiveOverlay } from "./components/AdaptiveOverlay.js";
+import { AttentionTriageView } from "./components/AttentionTriageView.js";
 import { DraftTaskView } from "./components/DraftTaskView.js";
 import { HubAuthGate } from "./components/HubAuthGate.js";
-import { StageTopBar } from "./components/PageShell.js";
 import {
   type PwaGuideTarget,
   PwaInstallGuideDialog,
   PwaInstallMobileBanner,
   PwaInstallSidebarCard,
 } from "./components/PwaInstallPrompt.js";
+import { SettingsSidebar } from "./components/SettingsSidebar.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { ThemeMenuTrigger, VaelBrandMark } from "./components/ThemeControls.js";
 import { WorkspaceShell } from "./components/WorkspaceShell.js";
@@ -62,6 +69,7 @@ import {
   FloatingActionMenu,
   Tooltip,
   toast,
+  VAEL_SPRING_SNAPPY,
 } from "./ui/index.js";
 
 const UiKitShowcase = lazy(() =>
@@ -87,6 +95,7 @@ const TaskTerminalWorkbench = lazy(() =>
 );
 
 import { getHostBridge, installHostDocumentSync } from "./host/index.js";
+import { dismissBootSplash, updateBootSplashLabel } from "./lib/boot-splash.js";
 import { botConversations, botShortcut, personalTasks } from "./lib/bot-conversations.js";
 import { deleteComposerDraft } from "./lib/composer-drafts.js";
 import {
@@ -160,7 +169,6 @@ function SidebarTaskRow({
   menuOpen = false,
   onSelect,
   onPrefetch,
-  onStop,
   onArchive,
   onReopen,
   onOpenMenu,
@@ -181,7 +189,6 @@ function SidebarTaskRow({
   menuOpen?: boolean;
   onSelect: () => void;
   onPrefetch?: () => void;
-  onStop?: () => void;
   onArchive?: () => void;
   onReopen?: () => void;
   onOpenMenu?: (coords: { x: number; y: number }) => void;
@@ -363,13 +370,13 @@ function SidebarTaskRow({
                 <span className={layout.taskDot} data-tone={display.tone} />
               </span>
               <span className={layout.taskRowTitle}>{task.title}</span>
-              {timeText && (
-                <span className={layout.taskRowTime} data-live={isLiveClock ? "true" : undefined}>
-                  {timeText}
-                </span>
-              )}
             </div>
-            {hasMetaLeft && (
+            {display.whyNow && (
+              <div className={layout.taskRowWhy} title={display.whyNow}>
+                {display.whyNow}
+              </div>
+            )}
+            {(hasMetaLeft || timeText) && (
               <div className={layout.taskRowMeta}>
                 <span className={layout.taskRowMetaLeft}>
                   {metaParts.map((part, idx) => (
@@ -383,6 +390,11 @@ function SidebarTaskRow({
                     </Fragment>
                   ))}
                 </span>
+                {timeText && (
+                  <span className={layout.taskRowTime} data-live={isLiveClock ? "true" : undefined}>
+                    {timeText}
+                  </span>
+                )}
               </div>
             )}
           </button>
@@ -404,22 +416,7 @@ function SidebarTaskRow({
                 >
                   <RotateCcw size={12} />
                 </button>
-              ) : display.activeRunIds.length > 0 ? (
-                <button
-                  type="button"
-                  className={layout.taskRowIconBtn}
-                  data-intent="stop"
-                  title="Stop active run"
-                  aria-label={`Stop ${task.title}`}
-                  disabled={busy}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onStop?.();
-                  }}
-                >
-                  <Square size={10} fill="currentColor" />
-                </button>
-              ) : (
+              ) : display.activeRunIds.length === 0 ? (
                 <button
                   type="button"
                   className={layout.taskRowIconBtn}
@@ -434,7 +431,7 @@ function SidebarTaskRow({
                 >
                   <Archive size={12} />
                 </button>
-              )}
+              ) : null}
 
               {onOpenMenu && (
                 <button
@@ -476,6 +473,7 @@ export function App() {
   const syncThemePreferenceFromStorage = useVaelStore((s) => s.syncThemePreferenceFromStorage);
   const syncPalettePreferenceFromStorage = useVaelStore((s) => s.syncPalettePreferenceFromStorage);
   const nav = useVaelStore((s) => s.nav);
+  const setNav = useVaelStore((s) => s.setNav);
   const openSettings = useVaelStore((s) => s.openSettings);
   const openInspectorTab = useVaelStore((s) => s.openInspectorTab);
   const closeInspectorTab = useVaelStore((s) => s.closeInspectorTab);
@@ -505,12 +503,17 @@ export function App() {
   const systemUpdate = useVaelStore((s) => s.systemUpdate);
   const serverVersion = useVaelStore((s) => s.serverVersion);
   const staleWebUi = useVaelStore((s) => s.staleWebUi);
+  const hubMigrated = useVaelStore((s) => s.hubMigrated);
+  const proxyAuthRequired = useVaelStore((s) => s.proxyAuthRequired);
+  const reauthenticatingProxy = useVaelStore((s) => s.reauthenticatingProxy);
+  const reauthenticateProxySession = useVaelStore((s) => s.reauthenticateProxySession);
   const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
   const targetRunId = useVaelStore((s) => s.targetRunId);
   const loadedTaskDetails = useVaelStore((s) => s.loadedTaskDetails);
   const taskDetailErrors = useVaelStore((s) => s.taskDetailErrors);
   const draftMode = useVaelStore((s) => s.draftMode);
   const selectTask = useVaelStore((s) => s.selectTask);
+  const focusTimelineRun = useVaelStore((s) => s.focusTimelineRun);
   const prefetchTask = useVaelStore((s) => s.prefetchTask);
   const syncFromBrowserLocation = useVaelStore((s) => s.syncFromBrowserLocation);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
@@ -530,6 +533,8 @@ export function App() {
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [mountOpen, setMountOpen] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(false);
+  const [triageOpen, setTriageOpen] = useState(false);
+  const cameFromTriageRef = useRef(false);
   const [archiveLimit, setArchiveLimit] = useState(ARCHIVE_PAGE_SIZE);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [addRepoOpen, setAddRepoOpen] = useState(false);
@@ -923,6 +928,8 @@ export function App() {
 
   const selectTaskAndCloseDrawer = useCallback(
     (taskId: string) => {
+      cameFromTriageRef.current = false;
+      setTriageOpen(false);
       selectTask(taskId);
       if (isCompactViewport) {
         setMobileDrawerOpen(false);
@@ -931,9 +938,32 @@ export function App() {
     [selectTask, isCompactViewport],
   );
 
+  const openTaskWithAnchor = useCallback(
+    (taskId: string, anchor: TaskAttentionAnchor | null, fromTriage = false) => {
+      cameFromTriageRef.current = fromTriage;
+      setTriageOpen(false);
+      selectTask(taskId);
+      if (anchor?.runId) {
+        focusTimelineRun(taskId, anchor.runId);
+      }
+      if (isCompactViewport) {
+        setMobileDrawerOpen(false);
+      }
+    },
+    [selectTask, focusTimelineRun, isCompactViewport],
+  );
+
+  const openTriageView = useCallback(() => {
+    setNav("tasks");
+    setTriageOpen(true);
+    if (isCompactViewport) {
+      setMobileDrawerOpen(false);
+    }
+  }, [setNav, isCompactViewport]);
+
   const openSettingsAndCloseDrawer = useCallback(
-    (tab: Parameters<typeof openSettings>[0]) => {
-      openSettings(tab);
+    (tab: Parameters<typeof openSettings>[0], options?: Parameters<typeof openSettings>[1]) => {
+      openSettings(tab, options);
       if (isCompactViewport) {
         setMobileDrawerOpen(false);
       }
@@ -980,6 +1010,23 @@ export function App() {
       } else if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === "`") {
         e.preventDefault();
         toggleTerminalRef.current();
+      } else if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const target = e.target as HTMLElement | null;
+        const isEditable =
+          target !== null &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable);
+        const hasOpenOverlay = Boolean(
+          document.querySelector(
+            '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
+          ),
+        );
+        if (!isEditable && !hasOpenOverlay && useVaelStore.getState().nav !== "tasks") {
+          e.preventDefault();
+          useVaelStore.getState().setNav("tasks");
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -989,7 +1036,10 @@ export function App() {
     };
   }, [handleNewTaskClick, toggleSidebar]);
 
-  const allNeedsAttentionTasks = useMemo(() => tasks.filter((t) => taskNeedsAttention(t)), [tasks]);
+  const allNeedsAttentionTasks = useMemo(
+    () => sortTasksByAttention(tasks.filter((t) => taskNeedsAttention(t))),
+    [tasks],
+  );
   const sidebarAlertKind = useMemo(() => getHighestAttentionKind(allTasks), [allTasks]);
   const sidebarAlertTone = sidebarAlertKind ? TASK_ATTENTION_META[sidebarAlertKind].tone : null;
 
@@ -1081,7 +1131,7 @@ export function App() {
   }, [tasks, machineFilterId, scopeFilter, normalizedSearch, nodeById]);
 
   const needsAttentionTasks = useMemo(
-    () => filteredTasks.filter((t) => taskNeedsAttention(t)),
+    () => sortTasksByAttention(filteredTasks.filter((t) => taskNeedsAttention(t))),
     [filteredTasks],
   );
   const attentionHeaderColor = useMemo(() => {
@@ -1236,15 +1286,7 @@ export function App() {
   const configuredProviderCount = agents.filter((a) => a.configured && a.enabled).length;
   const onlineNodeCount = nodes.filter((n) => n.status === "online").length;
 
-  const isSettingsView =
-    nav === "settings" ||
-    nav === "providers" ||
-    nav === "profiles" ||
-    nav === "repos" ||
-    nav === "nodes" ||
-    nav === "bots" ||
-    nav === "general" ||
-    nav === "preferences";
+  const isSettingsView = nav !== "tasks";
   const selectedTask =
     isSettingsView || draftMode ? null : (allTasks.find((t) => t.id === selectedTaskId) ?? null);
 
@@ -1441,14 +1483,64 @@ export function App() {
     () => pickPriorityAttentionTask(allNeedsAttentionTasks, selectedTask?.id),
     [allNeedsAttentionTasks, selectedTask?.id],
   );
+  const nextAttentionSummary = useMemo(
+    () => (nextAttentionTask ? deriveTaskAttention(nextAttentionTask) : null),
+    [nextAttentionTask],
+  );
   const nextAttentionMeta = useMemo(() => {
-    if (!nextAttentionTask) return null;
-    const primary = deriveTaskAttention(nextAttentionTask).primaryKind;
+    const primary = nextAttentionSummary?.primaryKind;
     return primary ? TASK_ATTENTION_META[primary] : null;
-  }, [nextAttentionTask]);
+  }, [nextAttentionSummary]);
+  const isTriageActive = triageOpen && !isSettingsView && !draftMode;
   const showAttentionBar =
+    !isTriageActive &&
     allNeedsAttentionTasks.length > 0 &&
     (allNeedsAttentionTasks.length > 1 || selectedTask?.id !== nextAttentionTask?.id);
+
+  useEffect(() => {
+    if (isSettingsView || draftMode) {
+      setTriageOpen(false);
+    }
+  }, [isSettingsView, draftMode]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable ||
+          target.closest("[role='dialog']"))
+      ) {
+        return;
+      }
+      if (
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "i" &&
+        allNeedsAttentionTasks.length > 0
+      ) {
+        e.preventDefault();
+        openTriageView();
+        return;
+      }
+      if (
+        e.key === "Escape" &&
+        !isTriageActive &&
+        !isSettingsView &&
+        !draftMode &&
+        cameFromTriageRef.current &&
+        allNeedsAttentionTasks.length > 0
+      ) {
+        cameFromTriageRef.current = false;
+        setTriageOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [allNeedsAttentionTasks.length, isTriageActive, isSettingsView, draftMode, openTriageView]);
 
   const effectiveArchiveOpen =
     archiveOpen || (normalizedSearch.length > 0 && archivedTasks.length > 0);
@@ -1472,6 +1564,23 @@ export function App() {
     (nextWidth: number | null) => setUiPreferences({ inspectorWidth: nextWidth }),
     [setUiPreferences],
   );
+
+  const bootSplashReady =
+    bootstrapped || uiKitOpen || hubAuthStatus === "required" || hubAuthStatus === "mismatch";
+
+  useLayoutEffect(() => {
+    if (bootSplashReady) {
+      dismissBootSplash();
+      return;
+    }
+    const label =
+      connection === "reconnecting"
+        ? `Reconnecting to ${BRAND.name}…`
+        : connection === "connecting"
+          ? `Connecting to ${BRAND.name}…`
+          : "Loading workspace…";
+    updateBootSplashLabel(label);
+  }, [bootSplashReady, connection]);
 
   if (uiKitOpen) {
     return (
@@ -1509,6 +1618,7 @@ export function App() {
       showWorkingLabel?: boolean;
       showFailedLabel?: boolean;
       machineName?: string | null;
+      focusAttentionAnchor?: boolean;
     } = {},
   ) => (
     <SidebarTaskRow
@@ -1524,10 +1634,16 @@ export function App() {
       busy={busyTaskIds.has(t.id)}
       renaming={renamingTaskId === t.id}
       menuOpen={taskContextMenu?.taskId === t.id}
-      selected={!isSettingsView && selectedTask?.id === t.id}
-      onSelect={() => selectTaskAndCloseDrawer(t.id)}
+      selected={!isSettingsView && !isTriageActive && selectedTask?.id === t.id}
+      onSelect={() => {
+        if (opts.focusAttentionAnchor) {
+          const anchor = deriveTaskAttention(t).primaryReason?.anchor ?? null;
+          openTaskWithAnchor(t.id, anchor, false);
+        } else {
+          selectTaskAndCloseDrawer(t.id);
+        }
+      }}
       onPrefetch={() => prefetchTask(t.id)}
-      onStop={() => void handleSidebarStopTask(t)}
       onArchive={() => void handleSidebarArchiveTask(t, false)}
       onReopen={() => void handleSidebarReopenTask(t)}
       onOpenMenu={({ x, y }) =>
@@ -1538,9 +1654,78 @@ export function App() {
     />
   );
 
+  const renderAttentionSection = (
+    attentionList: readonly TaskDetail[],
+    resolveMachineName: (t: TaskDetail) => string | null,
+  ) => {
+    if (attentionList.length === 0) return null;
+    const blockedRows: TaskDetail[] = [];
+    const resultRows: TaskDetail[] = [];
+    for (const t of attentionList) {
+      if (deriveTaskAttention(t).tier === "blocked") {
+        blockedRows.push(t);
+      } else {
+        resultRows.push(t);
+      }
+    }
+    return (
+      <div className={layout.groupSection}>
+        <button
+          type="button"
+          className={layout.attentionGroupBtn}
+          data-active={isTriageActive ? "true" : "false"}
+          title="Open focused triage view for tasks needing attention (I)"
+          onClick={openTriageView}
+        >
+          <span className={ui.row} style={{ gap: 7, flexWrap: "nowrap", minWidth: 0 }}>
+            <span
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: "50%",
+                background: attentionHeaderColor,
+                flexShrink: 0,
+              }}
+            />
+            <span>Needs attention</span>
+          </span>
+          <span className={layout.attentionGroupMeta}>
+            <span className={layout.attentionGroupCue}>
+              {isTriageActive ? "Viewing" : "Triage"}
+            </span>
+            <span className={layout.groupCount} data-alert="true">
+              {attentionList.length}
+            </span>
+            <span className={layout.attentionGroupKbd} aria-hidden="true">
+              I
+            </span>
+          </span>
+        </button>
+        {blockedRows.map((t) =>
+          renderSidebarTaskRow(t, {
+            machineName: resolveMachineName(t),
+            focusAttentionAnchor: true,
+          }),
+        )}
+        {blockedRows.length > 0 && resultRows.length > 0 && (
+          <div className={layout.attentionSubsplit}>
+            <span>Results ready</span>
+            <span>no badge</span>
+          </div>
+        )}
+        {resultRows.map((t) =>
+          renderSidebarTaskRow(t, {
+            machineName: resolveMachineName(t),
+            focusAttentionAnchor: true,
+          }),
+        )}
+      </div>
+    );
+  };
+
   const sidebarContent = (
     <>
-      <div className={layout.brandRow}>
+      <div className={layout.brandRow} data-titlebar-drag="true">
         <div className={layout.brand}>
           <VaelBrandMark size={20} className={layout.brandMark} />
           <span className={layout.brandName}>{BRAND.name}</span>
@@ -1920,23 +2105,11 @@ export function App() {
           </div>
         ) : effectiveGroupBy === "machine" ? (
           <>
-            {machineGroupedView.attention.length > 0 && (
-              <div className={layout.groupSection}>
-                <div className={layout.groupHeader}>
-                  <span style={{ color: attentionHeaderColor }}>Needs attention</span>
-                  <span className={layout.groupCount} data-alert="true">
-                    {machineGroupedView.attention.length}
-                  </span>
-                </div>
-                {machineGroupedView.attention.map((t) => {
-                  const nid = getTaskPrimaryNodeId(t);
-                  const mName = nid ? (nodeById.get(nid)?.name ?? null) : null;
-                  return renderSidebarTaskRow(t, {
-                    machineName: hasMultipleMachines ? mName : null,
-                  });
-                })}
-              </div>
-            )}
+            {renderAttentionSection(machineGroupedView.attention, (t) => {
+              const nid = getTaskPrimaryNodeId(t);
+              const mName = nid ? (nodeById.get(nid)?.name ?? null) : null;
+              return hasMultipleMachines ? mName : null;
+            })}
 
             {machineGroupedView.buckets.length === 0 &&
             machineGroupedView.attention.length === 0 ? (
@@ -2010,19 +2183,7 @@ export function App() {
           </>
         ) : effectiveGroupBy === "repo" ? (
           <>
-            {repoGroupedView.attention.length > 0 && (
-              <div className={layout.groupSection}>
-                <div className={layout.groupHeader}>
-                  <span style={{ color: attentionHeaderColor }}>Needs attention</span>
-                  <span className={layout.groupCount} data-alert="true">
-                    {repoGroupedView.attention.length}
-                  </span>
-                </div>
-                {repoGroupedView.attention.map((t) =>
-                  renderSidebarTaskRow(t, { machineName: getRowMachineName(t) }),
-                )}
-              </div>
-            )}
+            {renderAttentionSection(repoGroupedView.attention, getRowMachineName)}
 
             {repoGroupedView.buckets.length === 0 && repoGroupedView.attention.length === 0 ? (
               <div className={layout.emptyGroupNote}>No active tasks</div>
@@ -2103,19 +2264,7 @@ export function App() {
           </>
         ) : (
           <>
-            {needsAttentionTasks.length > 0 && (
-              <div className={layout.groupSection}>
-                <div className={layout.groupHeader}>
-                  <span style={{ color: attentionHeaderColor }}>Needs attention</span>
-                  <span className={layout.groupCount} data-alert="true">
-                    {needsAttentionTasks.length}
-                  </span>
-                </div>
-                {needsAttentionTasks.map((t) =>
-                  renderSidebarTaskRow(t, { machineName: getRowMachineName(t) }),
-                )}
-              </div>
-            )}
+            {renderAttentionSection(needsAttentionTasks, getRowMachineName)}
 
             {runningTasks.length > 0 && (
               <div className={layout.groupSection}>
@@ -2280,7 +2429,7 @@ export function App() {
             }
             aria-label="Settings"
             onClick={() =>
-              openSettingsAndCloseDrawer(systemUpdate?.updateAvailable ? "general" : "providers")
+              openSettingsAndCloseDrawer(systemUpdate?.updateAvailable ? "system" : "providers")
             }
           >
             <Settings size={13.5} />
@@ -2307,100 +2456,223 @@ export function App() {
     </>
   );
 
-  const hasTopBanner = Boolean(
-    errorBanner || sidebarActionError || staleWebUi || (showAttentionBar && nextAttentionTask),
-  );
+  const bannerMotion = {
+    initial: { opacity: 0, y: -6, scale: 0.985 },
+    animate: { opacity: 1, y: 0, scale: 1 },
+    exit: { opacity: 0, y: -6, scale: 0.985 },
+    transition: VAEL_SPRING_SNAPPY,
+  } as const;
 
   const bannersContent = (
     <>
-      {(errorBanner || sidebarActionError) && (
-        <div className={layout.errorBanner}>
-          <span>{errorBanner ?? sidebarActionError}</span>
-          <button
-            type="button"
-            className={ui.btn}
-            onClick={() => {
-              clearError();
-              setSidebarActionError(null);
-            }}
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
-      {staleWebUi && (
-        <div className={layout.attentionBar} data-reload-state={reloadUiState} aria-live="polite">
-          <span className={ui.row} style={{ gap: 8 }}>
-            <span className={layout.attentionDot} aria-hidden="true" />
-            <strong>
-              {reloadUiState === "reloading"
-                ? serverVersion
-                  ? `Switching to v${serverVersion}…`
-                  : `Updating ${BRAND.name}…`
-                : reloadUiState === "stalled"
-                  ? "Still waiting for server"
-                  : `${BRAND.name} updated${serverVersion ? ` to v${serverVersion}` : ""}`}
-            </strong>
-            <span style={{ color: "var(--text-secondary)" }}>
-              {reloadUiState === "reloading"
-                ? "Loading latest interface…"
-                : reloadUiState === "stalled"
-                  ? "Check connection or retry."
-                  : "Reload to switch to the latest interface."}
+      <AnimatePresence initial={false}>
+        {(errorBanner || sidebarActionError) && (
+          <m.div key="banner-error" className={layout.errorBanner} role="alert" {...bannerMotion}>
+            <span className={layout.bannerLead}>
+              <span
+                className={layout.attentionDot}
+                style={{ background: "var(--status-failed)" }}
+                aria-hidden="true"
+              />
+              <span className={layout.bannerCopy}>{errorBanner ?? sidebarActionError}</span>
             </span>
-          </span>
-          <button
-            type="button"
-            className={`${ui.btn} ${ui.btnPrimary}`}
-            style={{ padding: "4px 10px", fontSize: 12 }}
-            disabled={reloadUiState === "reloading"}
-            onClick={handleReloadWebUi}
-          >
-            <RefreshCw
-              size={12}
-              className={reloadUiState === "reloading" ? layout.spinIcon : undefined}
-            />
-            {reloadUiState === "reloading"
-              ? "Reloading…"
-              : reloadUiState === "stalled"
-                ? "Retry"
-                : "Reload"}
-          </button>
-          <div className={layout.reloadProgressTrack} aria-hidden="true">
-            <div className={layout.reloadProgressBar} />
-          </div>
-        </div>
-      )}
+            <span className={layout.bannerActions}>
+              <button
+                type="button"
+                className={ui.btn}
+                style={{ padding: "4px 9px", fontSize: 12 }}
+                onClick={() => {
+                  clearError();
+                  setSidebarActionError(null);
+                }}
+              >
+                Dismiss
+              </button>
+            </span>
+          </m.div>
+        )}
 
-      {showAttentionBar && nextAttentionTask && nextAttentionMeta && (
-        <div className={layout.attentionBar}>
-          <span className={ui.row} style={{ gap: 8 }}>
-            <span
-              style={{
-                width: 7,
-                height: 7,
-                borderRadius: "50%",
-                background: nextAttentionMeta.cssColorVar,
-              }}
-            />
-            <strong>
-              {allNeedsAttentionTasks.length === 1
-                ? nextAttentionMeta.singleBannerTitle
-                : `${allNeedsAttentionTasks.length} tasks need attention`}
-            </strong>
-            <span style={{ color: "var(--text-secondary)" }}>{nextAttentionTask.title}</span>
-          </span>
-          <button
-            type="button"
-            className={`${ui.btn} ${ui.btnPrimary}`}
-            style={{ padding: "4px 10px", fontSize: 12 }}
-            onClick={() => selectTask(nextAttentionTask.id)}
+        {proxyAuthRequired && (
+          <m.div
+            key="banner-proxy-auth"
+            className={layout.attentionBar}
+            aria-live="polite"
+            {...bannerMotion}
           >
-            {nextAttentionMeta.reviewActionLabel}
-          </button>
-        </div>
-      )}
+            <span className={layout.bannerLead}>
+              <span
+                className={layout.attentionDot}
+                style={{ background: "var(--status-decision)" }}
+                aria-hidden="true"
+              />
+              <span className={layout.bannerCopy}>
+                <strong>Proxy session expired</strong>
+                <span style={{ color: "var(--text-secondary)" }}>
+                  Sign in again to resume syncing — your current task and draft are preserved.
+                </span>
+              </span>
+            </span>
+            <span className={layout.bannerActions}>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnPrimary}`}
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                disabled={reauthenticatingProxy}
+                onClick={() => void reauthenticateProxySession()}
+              >
+                {reauthenticatingProxy ? "Signing in…" : "Sign in to resume"}
+              </button>
+            </span>
+          </m.div>
+        )}
+
+        {hubMigrated && (
+          <m.div
+            key="banner-hub-migrated"
+            className={layout.attentionBar}
+            aria-live="polite"
+            {...bannerMotion}
+          >
+            <span className={layout.bannerLead}>
+              <span
+                className={layout.attentionDot}
+                style={{ background: "var(--status-decision)" }}
+                aria-hidden="true"
+              />
+              <span className={layout.bannerCopy}>
+                <strong>Hub migrated</strong>
+                <span style={{ color: "var(--text-secondary)" }}>
+                  Moved to <span className="mono">{hubMigrated.migratedToUrl}</span> — this Hub is
+                  read-only to prevent split-brain.
+                </span>
+              </span>
+            </span>
+            <span className={layout.bannerActions}>
+              <button
+                type="button"
+                className={ui.btn}
+                style={{ padding: "4px 9px", fontSize: 12 }}
+                onClick={() => openSettingsAndCloseDrawer("backup")}
+              >
+                Manage
+              </button>
+              <a
+                href={hubMigrated.migratedToUrl}
+                className={`${ui.btn} ${ui.btnPrimary}`}
+                style={{ padding: "4px 10px", fontSize: 12, textDecoration: "none" }}
+              >
+                <ExternalLink size={12} /> Open new Hub
+              </a>
+            </span>
+          </m.div>
+        )}
+
+        {staleWebUi && (
+          <m.div
+            key="banner-stale-ui"
+            className={layout.attentionBar}
+            data-reload-state={reloadUiState}
+            aria-live="polite"
+            {...bannerMotion}
+          >
+            <span className={layout.bannerLead}>
+              <span className={layout.attentionDot} aria-hidden="true" />
+              <span className={layout.bannerCopy}>
+                <strong>
+                  {reloadUiState === "reloading"
+                    ? serverVersion
+                      ? `Switching to v${serverVersion}…`
+                      : `Updating ${BRAND.name}…`
+                    : reloadUiState === "stalled"
+                      ? "Still waiting for server"
+                      : `${BRAND.name} updated${serverVersion ? ` to v${serverVersion}` : ""}`}
+                </strong>
+                <span style={{ color: "var(--text-secondary)" }}>
+                  {reloadUiState === "reloading"
+                    ? "Loading latest interface…"
+                    : reloadUiState === "stalled"
+                      ? "Check connection or retry."
+                      : "Reload to switch to the latest interface."}
+                </span>
+              </span>
+            </span>
+            <span className={layout.bannerActions}>
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnPrimary}`}
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                disabled={reloadUiState === "reloading"}
+                onClick={handleReloadWebUi}
+              >
+                <RefreshCw
+                  size={12}
+                  className={reloadUiState === "reloading" ? layout.spinIcon : undefined}
+                />
+                {reloadUiState === "reloading"
+                  ? "Reloading…"
+                  : reloadUiState === "stalled"
+                    ? "Retry"
+                    : "Reload"}
+              </button>
+            </span>
+            <div className={layout.reloadProgressTrack} aria-hidden="true">
+              <div className={layout.reloadProgressBar} />
+            </div>
+          </m.div>
+        )}
+
+        {showAttentionBar && nextAttentionTask && nextAttentionMeta && (
+          <m.div
+            key="banner-task-attention"
+            className={layout.attentionBar}
+            aria-live="polite"
+            {...bannerMotion}
+          >
+            <span className={layout.bannerLead}>
+              <span
+                className={layout.attentionDot}
+                style={{ background: nextAttentionMeta.cssColorVar }}
+                aria-hidden="true"
+              />
+              <span className={layout.bannerCopy}>
+                <strong>{nextAttentionMeta.shortLabel}</strong>
+                <span>{nextAttentionTask.title}</span>
+                {nextAttentionSummary?.primaryReason?.whyNow && (
+                  <span style={{ color: "var(--text-secondary)" }}>
+                    — {nextAttentionSummary.primaryReason.whyNow}
+                  </span>
+                )}
+              </span>
+            </span>
+            <span className={layout.bannerActions}>
+              {allNeedsAttentionTasks.length > 1 && (
+                <button
+                  type="button"
+                  className={ui.btn}
+                  style={{ padding: "4px 9px", fontSize: 12 }}
+                  onClick={openTriageView}
+                >
+                  All ({allNeedsAttentionTasks.length})
+                </button>
+              )}
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.btnPrimary}`}
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                onClick={() =>
+                  openTaskWithAnchor(
+                    nextAttentionTask.id,
+                    nextAttentionSummary?.primaryReason?.anchor ?? null,
+                    false,
+                  )
+                }
+              >
+                {nextAttentionMeta.reviewActionLabel}
+              </button>
+            </span>
+          </m.div>
+        )}
+      </AnimatePresence>
 
       {isCompactViewport && !isSettingsView && (
         <PwaInstallMobileBanner onOpenGuide={(target) => setPwaGuideTarget(target)} />
@@ -2429,7 +2701,18 @@ export function App() {
     </Suspense>
   ) : undefined;
 
-  const stageContent = stageTask ? (
+  const stageContent = isTriageActive ? (
+    <AttentionTriageView
+      tasks={allNeedsAttentionTasks}
+      getMachineName={getRowMachineName}
+      sidebarCollapsed={effectiveSidebarCollapsed}
+      hasSidebarAlert={hasSidebarAlert}
+      sidebarAlertTone={sidebarAlertTone}
+      onToggleSidebar={toggleSidebar}
+      onOpenTask={(taskId, anchor) => openTaskWithAnchor(taskId, anchor, true)}
+      onRefreshTasks={refreshTasks}
+    />
+  ) : stageTask ? (
     <div
       style={{
         flex: 1,
@@ -2481,32 +2764,7 @@ export function App() {
       />
     </div>
   ) : !bootstrapped ? (
-    <div className={layout.stageSkeleton} role="status" aria-live="polite">
-      <StageTopBar
-        sidebarCollapsed={effectiveSidebarCollapsed}
-        hasSidebarAlert={hasSidebarAlert}
-        sidebarAlertTone={sidebarAlertTone}
-        onToggleSidebar={toggleSidebar}
-      />
-      <div className={layout.stageBootstrapCenter}>
-        <div className={layout.stageBootstrapMark}>
-          <VaelBrandMark size={22} />
-        </div>
-        <div className={layout.stageBootstrapStatus}>
-          <span className={layout.connDot} data-state={connection} />
-          <span>
-            {connection === "reconnecting"
-              ? `Reconnecting to ${BRAND.name}…`
-              : connection === "connecting"
-                ? `Connecting to ${BRAND.name}…`
-                : "Loading workspace…"}
-          </span>
-        </div>
-        <div className={layout.stageBootstrapTrack} aria-hidden="true">
-          <span className={layout.stageBootstrapBar} />
-        </div>
-      </div>
-    </div>
+    <div className={layout.stageSkeleton} aria-hidden="true" />
   ) : (
     <DraftTaskView
       sidebarCollapsed={effectiveSidebarCollapsed}
@@ -2720,9 +2978,28 @@ export function App() {
     </>
   );
 
+  const activeSidebarContent = isSettingsView ? (
+    <SettingsSidebar
+      attentionCount={allNeedsAttentionTasks.length}
+      attentionTone={sidebarAlertTone}
+      onBackToTasks={() => {
+        setNav("tasks");
+        if (isCompactViewport) {
+          setMobileDrawerOpen(false);
+        }
+      }}
+      onCollapseSidebar={!isCompactViewport ? toggleSidebar : undefined}
+      onSelectTab={(tab, settingId) =>
+        openSettingsAndCloseDrawer(tab, settingId ? { settingId } : undefined)
+      }
+    />
+  ) : (
+    sidebarContent
+  );
+
   return (
     <WorkspaceShell
-      sidebar={sidebarContent}
+      sidebar={activeSidebarContent}
       desktopSidebarCollapsed={desktopSidebarCollapsed}
       mobileDrawerOpen={mobileDrawerOpen}
       onCloseMobileDrawer={handleCloseMobileDrawer}
@@ -2731,7 +3008,6 @@ export function App() {
       inspectorWidth={uiPreferences.inspectorWidth}
       onInspectorWidthChange={handleInspectorWidthChange}
       banners={bannersContent}
-      hasTopBanner={hasTopBanner}
       fullPage={fullPageContent}
       stage={stageContent}
       bottomTerminal={bottomTerminalContent}

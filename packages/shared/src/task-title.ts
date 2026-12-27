@@ -114,17 +114,17 @@ export function buildTaskTitlePrompt(input: TaskTitlePromptInput): string {
       "- Capture the core action and target (e.g. 'Fix OAuth refresh race in auth-api' or '设计 Task 动态摘要命名方案').",
       "- Keep it compact for a narrow sidebar: 8-18 Chinese characters OR 3-7 English words (max 56 characters).",
       "- Strip conversational filler ('help me check', '现在的实现...', 'can you...').",
-      "- Output ONLY the plain title on a single line. No quotes, no markdown, no prefixes, no trailing period.",
+      '- Output ONLY a single JSON object with no surrounding prose or markdown: {"title":"<concise title>"}',
     );
   } else {
     lines.push(
       "Review whether the current title still accurately summarizes this software engineering task as it evolved.",
       `Current title: ${input.currentTitle}`,
       "Rules:",
-      "- Output exactly KEEP if the current title still accurately covers the task's overall topic and intent. Do NOT reword for minor synonyms or phrasing preferences.",
-      "- Only output a replacement title if the current title is too vague/misleading, or if the task's main focus clearly shifted or expanded.",
+      '- Return {"action":"keep"} if the current title still accurately covers the task\'s overall topic and intent. Do NOT reword for minor synonyms or phrasing preferences.',
+      '- Return {"action":"replace","title":"<concise title>"} ONLY if the current title is too vague/misleading, or if the task\'s main focus clearly shifted or expanded.',
       "- When replacing: match the user's primary language, stay compact (8-18 Chinese characters OR 3-7 English words, max 56 characters), and capture the overall task rather than just the latest tiny detail.",
-      "- Output ONLY either KEEP or the single plain replacement title. No quotes, no markdown, no explanation, no trailing period.",
+      '- Output ONLY the single JSON object with no surrounding prose or markdown: {"action":"keep"} or {"action":"replace","title":"<concise title>"}',
     );
   }
 
@@ -159,7 +159,7 @@ const SURROUNDING_QUOTES_RE = /^[`"“”'‘’《》【】[\]]+|[`"“”'‘�
 const TRAILING_PUNCT_RE = /[。．.!?！？;；:：]+$/;
 
 /**
- * Cleans a raw LLM title response into a single safe sidebar-ready string, or null if invalid.
+ * Cleans a raw LLM title value into a single safe sidebar-ready string, or null if invalid.
  */
 export function sanitizeGeneratedTitle(raw: string): string | null {
   const firstLine = raw
@@ -196,18 +196,112 @@ export type ParsedTaskTitleResponse =
   | { action: "replace"; title: string }
   | { action: "invalid" };
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /**
- * Parses the utility completion output for initial or refinement title generation.
+ * Scans `raw` for balanced JSON object literals (`{ ... }`), handling string escapes and
+ * ignoring stray unmatched braces from any preceding system notice or wrapper prose.
+ */
+function extractJsonObjects(raw: string): Array<Record<string, unknown>> {
+  const results: Array<Record<string, unknown>> = [];
+  for (let start = 0; start < raw.length; start += 1) {
+    if (raw[start] !== "{") continue;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let end = start; end < raw.length; end += 1) {
+      const ch = raw[end];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          const slice = raw.slice(start, end + 1);
+          try {
+            const parsed: unknown = JSON.parse(slice);
+            if (isPlainObject(parsed)) {
+              results.push(parsed);
+            }
+          } catch {
+            // Not a valid JSON object; continue scanning.
+          }
+          break;
+        }
+      }
+    }
+  }
+  return results;
+}
+
+const ALLOWED_TITLE_ENVELOPE_KEYS = new Set(["action", "title"]);
+
+function parseTitleEnvelopeObject(
+  obj: Record<string, unknown>,
+  mode: "initial" | "refine",
+): ParsedTaskTitleResponse {
+  const keys = Object.keys(obj);
+  if (keys.length === 0 || keys.some((k) => !ALLOWED_TITLE_ENVELOPE_KEYS.has(k))) {
+    return { action: "invalid" };
+  }
+
+  const rawAction =
+    typeof obj.action === "string"
+      ? obj.action.trim().toLowerCase()
+      : obj.action === undefined
+        ? undefined
+        : null;
+  if (rawAction === null) return { action: "invalid" };
+
+  if (rawAction === "keep") {
+    if (mode !== "refine") return { action: "invalid" };
+    if (obj.title !== undefined && obj.title !== null && obj.title !== "") {
+      return { action: "invalid" };
+    }
+    return { action: "keep" };
+  }
+
+  if (rawAction !== undefined && rawAction !== "replace") {
+    return { action: "invalid" };
+  }
+
+  if (typeof obj.title !== "string") return { action: "invalid" };
+  const cleaned = sanitizeGeneratedTitle(obj.title);
+  if (!cleaned || /^keep$/i.test(cleaned)) return { action: "invalid" };
+  return { action: "replace", title: cleaned };
+}
+
+/**
+ * Strictly parses the structured JSON utility completion envelope for initial or refinement title
+ * generation. Fails closed (`{ action: "invalid" }`) on free-form text, provider notices, or
+ * error payloads so stray agent output can never corrupt a task title.
  */
 export function parseTaskTitleResponse(
   raw: string,
   mode: "initial" | "refine",
 ): ParsedTaskTitleResponse {
-  const cleaned = sanitizeGeneratedTitle(raw);
-  if (!cleaned) return { action: "invalid" };
-
-  if (/^keep$/i.test(cleaned)) {
-    return mode === "refine" ? { action: "keep" } : { action: "invalid" };
+  const candidates = extractJsonObjects(raw);
+  // Inspect from last to first so the model's final JSON payload wins over any earlier fragments.
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const candidate = candidates[i];
+    if (!candidate) continue;
+    const parsed = parseTitleEnvelopeObject(candidate, mode);
+    if (parsed.action !== "invalid") {
+      return parsed;
+    }
   }
-  return { action: "replace", title: cleaned };
+  return { action: "invalid" };
 }

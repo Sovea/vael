@@ -1,7 +1,7 @@
 import type { NodeExecutor, OutboxCommandRecord, OutboxCommandType } from "@vael/shared";
 import { VaelError } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
-import { and, asc, eq, inArray, lte } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lte, ne } from "drizzle-orm";
 import { nodes, outboxCommands } from "../db/index.js";
 import {
   isDispatchOverdue,
@@ -17,13 +17,29 @@ export type OutboxCommandRow = typeof outboxCommands.$inferSelect;
 /** Delivers one outbox command to its node. Throwing marks the attempt failed (see retry policy). */
 export type OutboxCommandHandler = (cmd: OutboxCommandRow, executor: NodeExecutor) => Promise<void>;
 
+export interface FlushNodeOutboxOptions {
+  /** Only flush commands matching these types (e.g. `["cancel_run"]` for immediate cancellation). */
+  commandTypes?: readonly OutboxCommandType[];
+  /** Scope non-cancel commands to a specific task lane so unrelated tasks never block each other. */
+  taskId?: string;
+}
+
+interface OutboxLaneSpec {
+  key: string;
+  cancelOnly: boolean;
+  taskId: string | null;
+}
+
 /**
- * Delivers `outbox_commands` to nodes with per-node ordering, retry/backoff and dead-lettering.
+ * Delivers `outbox_commands` to nodes with per-lane ordering, retry/backoff and dead-lettering.
+ * `cancel_run` uses a dedicated priority lane per node so cancellations are never head-of-line
+ * blocked behind slow `start_run` preparation (repo mounts / checkpoints), while `start_run` and
+ * `cleanup_task` stay ordered per `(nodeId, taskId)`.
  * Command semantics live with their owning services, which register a handler per command type;
  * command types without a handler are dead on arrival.
  */
 export class OutboxDispatcher extends ControlPlaneService {
-  /** Per-node outbox delivery mutex (key: `node:<nodeId>`). */
+  /** Per-lane outbox delivery mutex (`node:<nodeId>:cancel` or `node:<nodeId>:task:<taskId>`). */
   private readonly outboxLock = new KeyedAsyncLock();
   private readonly handlers = new Map<string, OutboxCommandHandler>();
 
@@ -169,17 +185,120 @@ export class OutboxDispatcher extends ControlPlaneService {
     );
   }
 
-  async flushNodeOutbox(nodeId: string): Promise<number> {
-    return this.outboxLock.withLock(`node:${nodeId}`, async () => {
+  async flushNodeOutbox(nodeId: string, options?: FlushNodeOutboxOptions): Promise<number> {
+    if (!this.ctx.sqlite.open) return 0;
+
+    const lanes: OutboxLaneSpec[] = [];
+    const requestedTypes = options?.commandTypes ? new Set(options.commandTypes) : null;
+    const wantCancel = requestedTypes ? requestedTypes.has("cancel_run") : true;
+    const wantWork = requestedTypes ? [...requestedTypes].some((t) => t !== "cancel_run") : true;
+
+    if (options?.commandTypes || options?.taskId !== undefined) {
+      if (wantCancel && options?.taskId === undefined) {
+        lanes.push({ key: `node:${nodeId}:cancel`, cancelOnly: true, taskId: null });
+      }
+      if (wantWork && options?.taskId !== undefined) {
+        lanes.push({
+          key: `node:${nodeId}:task:${options.taskId}`,
+          cancelOnly: false,
+          taskId: options.taskId,
+        });
+      }
+      if (wantCancel && options?.taskId !== undefined && requestedTypes?.has("cancel_run")) {
+        lanes.push({ key: `node:${nodeId}:cancel`, cancelOnly: true, taskId: null });
+      }
+      if (wantWork && options?.taskId === undefined) {
+        this.collectDueWorkLanes(nodeId, lanes);
+      }
+    } else {
+      const dueRows = this.ctx.db
+        .select({
+          commandType: outboxCommands.commandType,
+          taskId: outboxCommands.taskId,
+        })
+        .from(outboxCommands)
+        .where(
+          and(
+            eq(outboxCommands.nodeId, nodeId),
+            inArray(outboxCommands.status, ["pending", "failed"]),
+            lte(outboxCommands.nextRetryAt, Date.now()),
+          ),
+        )
+        .all();
+
+      let hasCancel = false;
+      const seenTaskKeys = new Set<string>();
+      for (const row of dueRows) {
+        if (row.commandType === "cancel_run") {
+          hasCancel = true;
+        } else {
+          const taskKey = row.taskId ?? "_global";
+          if (!seenTaskKeys.has(taskKey)) {
+            seenTaskKeys.add(taskKey);
+            lanes.push({
+              key: `node:${nodeId}:task:${taskKey}`,
+              cancelOnly: false,
+              taskId: row.taskId ?? null,
+            });
+          }
+        }
+      }
+      if (hasCancel) {
+        lanes.unshift({ key: `node:${nodeId}:cancel`, cancelOnly: true, taskId: null });
+      }
+    }
+
+    if (lanes.length === 0) return 0;
+    const counts = await Promise.all(lanes.map((lane) => this.flushNodeLane(nodeId, lane)));
+    return counts.reduce((sum, n) => sum + n, 0);
+  }
+
+  private collectDueWorkLanes(nodeId: string, lanes: OutboxLaneSpec[]): void {
+    const dueWork = this.ctx.db
+      .select({ taskId: outboxCommands.taskId })
+      .from(outboxCommands)
+      .where(
+        and(
+          eq(outboxCommands.nodeId, nodeId),
+          ne(outboxCommands.commandType, "cancel_run"),
+          inArray(outboxCommands.status, ["pending", "failed"]),
+          lte(outboxCommands.nextRetryAt, Date.now()),
+        ),
+      )
+      .all();
+    const seen = new Set<string>();
+    for (const row of dueWork) {
+      const taskKey = row.taskId ?? "_global";
+      if (seen.has(taskKey)) continue;
+      seen.add(taskKey);
+      lanes.push({
+        key: `node:${nodeId}:task:${taskKey}`,
+        cancelOnly: false,
+        taskId: row.taskId ?? null,
+      });
+    }
+  }
+
+  private async flushNodeLane(nodeId: string, lane: OutboxLaneSpec): Promise<number> {
+    return this.outboxLock.withLock(lane.key, async () => {
       if (!this.ctx.sqlite.open) return 0;
       const now = Date.now();
-      // Re-query under the node lock so overlapping flushes never deliver a command twice.
+      // Re-query under the lane lock so overlapping flushes never deliver a command twice.
+      const laneFilter = lane.cancelOnly
+        ? eq(outboxCommands.commandType, "cancel_run")
+        : and(
+            ne(outboxCommands.commandType, "cancel_run"),
+            lane.taskId === null
+              ? isNull(outboxCommands.taskId)
+              : eq(outboxCommands.taskId, lane.taskId),
+          );
       const pending = this.ctx.db
         .select()
         .from(outboxCommands)
         .where(
           and(
             eq(outboxCommands.nodeId, nodeId),
+            laneFilter,
             inArray(outboxCommands.status, ["pending", "failed"]),
             lte(outboxCommands.nextRetryAt, now),
           ),

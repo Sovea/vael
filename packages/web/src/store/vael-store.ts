@@ -10,6 +10,7 @@ import {
   countAttentionBadge,
   type GlobalSettings,
   type GlobalSkillRecord,
+  type HubMigrationState,
   type NodeRecord,
   type PendingPermissionRequest,
   type RelayAuthCallbackResult,
@@ -31,13 +32,22 @@ import { create } from "zustand";
 import {
   buildWsAuthParams,
   getSavedAuthToken,
+  isProxyAuthError,
   isUnauthorizedError,
   setSavedAuthToken,
+  subscribeProxyAuthRequired,
   vaelApi,
 } from "../api/client.js";
 import { getHostBridge } from "../host/index.js";
 import { type BotInbox, defaultPersonalTask } from "../lib/bot-conversations.js";
 import { deleteComposerDraft } from "../lib/composer-drafts.js";
+import {
+  type ConnectionWakeupReason,
+  decideForegroundAction,
+  shouldResyncAfterPong,
+  subscribeConnectionWakeup,
+  toSocketLifecycleState,
+} from "../lib/connection-lifecycle.js";
 import type { SendShortcutMode } from "../lib/input-device.js";
 import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
 import {
@@ -51,6 +61,7 @@ import {
   sanitizeStoredInspectorWidth,
   sanitizeStoredSidebarWidth,
 } from "../lib/pane-sizing.js";
+import { normalizeSettingsTab, type SettingsTab } from "../lib/settings-directory.js";
 import {
   applyResolvedTheme,
   getSystemTheme,
@@ -82,21 +93,12 @@ import {
 } from "./event-snapshots.js";
 import { LiveRunTracker } from "./live-runs.js";
 
-export type SettingsTab = "providers" | "profiles" | "repos" | "nodes" | "bots" | "general";
+export type { SettingsTab };
 
 export function agentProgressKey(nodeId: string | null | undefined, agentId: string): string {
   return `${nodeId || "default"}::${agentId}`;
 }
-export type NavSection =
-  | "tasks"
-  | "settings"
-  | "providers"
-  | "profiles"
-  | "repos"
-  | "nodes"
-  | "bots"
-  | "general"
-  | "preferences";
+export type NavSection = "tasks" | "settings" | SettingsTab | "general" | "preferences";
 
 export type DiffDefaultExpand = "auto" | "expanded" | "collapsed";
 export type DiffDefaultStyle = "unified" | "split";
@@ -161,22 +163,6 @@ export interface TimelineFocusTarget {
 const UI_PREFS_STORAGE_KEY = "vael.uiPreferences.v1";
 const INSPECTOR_TABS_STORAGE_KEY = "vael.inspectorTabs.v1";
 const LAST_ROUTE_STORAGE_KEY = "vael.lastRoute.v1";
-const VALID_SETTINGS_TABS = new Set<SettingsTab>([
-  "providers",
-  "profiles",
-  "repos",
-  "nodes",
-  "bots",
-  "general",
-]);
-
-function normalizeSettingsTab(raw: unknown): SettingsTab | null {
-  if (raw === "preferences") return "general";
-  if (typeof raw === "string" && VALID_SETTINGS_TABS.has(raw as SettingsTab)) {
-    return raw as SettingsTab;
-  }
-  return null;
-}
 const VALID_TOOLS = new Set<InspectorToolId>([
   "diff",
   "files",
@@ -516,7 +502,6 @@ const MAX_STORED_EVENTS_PER_TASK = 2000;
 const HELLO_RPC_ID = 1;
 const SUBSCRIBE_RPC_ID = 2;
 const PING_RPC_ID_START = 1000;
-const FOREGROUND_RESYNC_MIN_AWAY_MS = 3_000;
 const WS_PROBE_TIMEOUT_MS = 2_200;
 const RESYNC_COALESCE_COOLDOWN_MS = 500;
 const TASK_TAIL_EVENTS_LIMIT = 500;
@@ -606,6 +591,8 @@ interface VaelStoreState {
   palettePreference: PalettePreference;
   nav: NavSection;
   settingsTab: SettingsTab;
+  focusedSettingId: string | null;
+  focusedSettingSeq: number;
   selectedTaskId: string | null;
   draftMode: boolean;
   draftSeedRepos: string[];
@@ -624,6 +611,9 @@ interface VaelStoreState {
   serverVersion: string | null;
   initialWebBuildHash: string | null;
   staleWebUi: boolean;
+  hubMigrated: HubMigrationState | null;
+  proxyAuthRequired: boolean;
+  reauthenticatingProxy: boolean;
   nodes: NodeRecord[];
   agents: AgentCatalogEntry[];
   agentsByNode: Record<string, AgentCatalogEntry[]>;
@@ -674,8 +664,10 @@ interface VaelStoreState {
       providerNodeId?: string | null;
       machineNodeId?: string | null;
       botReviewTarget?: BotConnectionRequest | "all";
+      settingId?: string | null;
     },
   ) => void;
+  clearFocusedSetting: () => void;
   consumePendingMachineEditNodeId: () => void;
   selectTask: (
     taskId: string | null,
@@ -757,6 +749,7 @@ interface VaelStoreState {
   refreshRepos: () => Promise<void>;
   refreshNodes: () => Promise<void>;
   refreshSystemUpdate: () => Promise<void>;
+  reauthenticateProxySession: () => Promise<void>;
   checkSystemUpdate: () => Promise<SystemUpdateStatus | null>;
   refreshAgents: (forceRegistryRefresh?: boolean, nodeId?: string) => Promise<void>;
   refreshProfiles: () => Promise<void>;
@@ -783,6 +776,7 @@ interface VaelStoreState {
   cancelAgentAuth: (sessionId: string) => Promise<AuthSessionState>;
   logoutAgent: (agentId: string, nodeId?: string) => Promise<AgentProbeResult>;
   clearAuthSession: (agentId: string, nodeId?: string) => void;
+  setHubMigrated: (state: HubMigrationState | null) => void;
   connectWebSocket: () => () => void;
   /** Cancels any reconnect backoff and immediately revives WebSocket + resyncs live state. */
   reconnectNow: () => void;
@@ -860,6 +854,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   botInbox: initialRoute.botInbox,
   hasBotConnections: false,
   botConnectionRequests: [],
+  focusedSettingId: null,
+  focusedSettingSeq: 0,
   selectedTaskId: initialRoute.selectedTaskId,
   draftMode: initialRoute.draftMode,
   draftSeedRepos: [],
@@ -895,6 +891,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   serverVersion: null,
   initialWebBuildHash: null,
   staleWebUi: false,
+  hubMigrated: null,
+  proxyAuthRequired: false,
+  reauthenticatingProxy: false,
   nodes: [],
   agents: [],
   agentsByNode: {},
@@ -1081,16 +1080,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   setNav(nav) {
-    if (
-      nav === "providers" ||
-      nav === "profiles" ||
-      nav === "repos" ||
-      nav === "nodes" ||
-      nav === "bots" ||
-      nav === "general" ||
-      nav === "preferences"
-    ) {
-      const resolvedTab: SettingsTab = nav === "preferences" ? "general" : nav;
+    const resolvedTab = normalizeSettingsTab(nav);
+    if (resolvedTab) {
       const next: PersistedRoute = {
         nav: "settings",
         settingsTab: resolvedTab,
@@ -1098,7 +1089,13 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         draftMode: false,
       };
       syncRoute(next);
-      set({ nav: "settings", settingsTab: resolvedTab });
+      set({
+        nav: "settings",
+        settingsTab: resolvedTab,
+        focusedSettingId: null,
+        botInbox: undefined,
+        botReviewTarget: undefined,
+      });
     } else {
       const curr = get();
       const next: PersistedRoute = {
@@ -1108,7 +1105,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         draftMode: nav === "tasks" ? curr.draftMode : false,
       };
       syncRoute(next);
-      set({ nav });
+      set({ nav, focusedSettingId: null });
     }
   },
 
@@ -1134,11 +1131,15 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       selectedTaskId: get().selectedTaskId,
       draftMode: false,
     });
+    const nextSettingId = options?.settingId ?? null;
+    const nextSeq = nextSettingId ? get().focusedSettingSeq + 1 : get().focusedSettingSeq;
     if (tab === "providers" && options && options.providerNodeId !== undefined) {
       set({
         nav: "settings",
         settingsTab: tab,
         selectedProviderNodeId: options.providerNodeId,
+        focusedSettingId: nextSettingId,
+        focusedSettingSeq: nextSeq,
       });
       void get().refreshAgents(false, options.providerNodeId ?? undefined);
       return;
@@ -1148,6 +1149,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         nav: "settings",
         settingsTab: tab,
         pendingMachineEditNodeId: options.machineNodeId,
+        focusedSettingId: nextSettingId,
+        focusedSettingSeq: nextSeq,
       });
       return;
     }
@@ -1156,7 +1159,13 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       settingsTab: tab,
       botInbox: undefined,
       botReviewTarget: tab === "bots" ? options?.botReviewTarget : undefined,
+      focusedSettingId: nextSettingId,
+      focusedSettingSeq: nextSeq,
     });
+  },
+
+  clearFocusedSetting() {
+    set({ focusedSettingId: null });
   },
 
   consumePendingMachineEditNodeId() {
@@ -1604,6 +1613,15 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         });
       });
     } catch (err) {
+      if (isProxyAuthError(err)) {
+        set({
+          proxyAuthRequired: true,
+          connection: "offline",
+          bootstrapped: true,
+          errorBanner: null,
+        });
+        return;
+      }
       if (isUnauthorizedError(err)) {
         set({
           hubAuthRequired: true,
@@ -1619,6 +1637,32 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         errorBanner: err instanceof Error ? err.message : String(err),
       });
     }
+  },
+
+  async reauthenticateProxySession() {
+    if (get().reauthenticatingProxy) return;
+    const host = getHostBridge();
+    if (host.reauthenticate) {
+      set({ reauthenticatingProxy: true, errorBanner: null });
+      try {
+        const ok = await host.reauthenticate();
+        if (ok) {
+          set({ proxyAuthRequired: false, reauthenticatingProxy: false });
+          await get().bootstrap();
+          get().reconnectNow();
+        } else {
+          set({ reauthenticatingProxy: false });
+        }
+      } catch (err) {
+        set({
+          reauthenticatingProxy: false,
+          errorBanner: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+    // Plain browser / PWA: reloading triggers the upstream reverse proxy's native SSO redirect.
+    window.location.reload();
   },
 
   async hydrateTask(taskId, options) {
@@ -2530,6 +2574,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     });
   },
 
+  setHubMigrated(state) {
+    set({ hubMigrated: state });
+  },
+
   connectWebSocket() {
     let closedByCleanup = false;
     let socket: WebSocket | null = null;
@@ -2538,7 +2586,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     let probeTimer: ReturnType<typeof setTimeout> | null = null;
     let pendingPingId: number | null = null;
     let nextPingId = PING_RPC_ID_START;
-    let hiddenAt: number | null = null;
+    let lastWsActivityAt = 0;
     let awaitingHello = false;
     let inFlightResync: Promise<void> | null = null;
     let lastResyncCompletedAt = 0;
@@ -2714,6 +2762,15 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       try {
         authParams = await buildWsAuthParams();
       } catch (err) {
+        if (isProxyAuthError(err)) {
+          set({
+            proxyAuthRequired: true,
+            connection: "offline",
+            syncing: false,
+            syncStartedAt: null,
+          });
+          return;
+        }
         if (isUnauthorizedError(err)) {
           set({
             hubAuthRequired: true,
@@ -2737,10 +2794,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
       currentSocket.addEventListener("open", () => {
         if (socket !== currentSocket) return;
+        lastWsActivityAt = Date.now();
         const wasReconnect = get().lastSeq > 0;
         awaitingHello = wasReconnect;
         set((s) => ({
           connection: "connected",
+          proxyAuthRequired: false,
           errorBanner: null,
           ...(wasReconnect
             ? { syncing: true, syncStartedAt: s.syncStartedAt ?? Date.now() }
@@ -2763,6 +2822,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
       currentSocket.addEventListener("message", (msgEv) => {
         if (socket !== currentSocket) return;
+        lastWsActivityAt = Date.now();
         try {
           const parsed = JSON.parse(String(msgEv.data)) as {
             id?: number | string | null;
@@ -2772,6 +2832,14 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           };
           if (pendingPingId !== null && parsed.id === pendingPingId && !parsed.method) {
             clearProbe();
+            if (
+              shouldResyncAfterPong({
+                pongResult: parsed.result,
+                clientLastSeq: get().lastSeq,
+              })
+            ) {
+              void runResync();
+            }
             return;
           }
           if (parsed.id === SUBSCRIBE_RPC_ID && !parsed.method) {
@@ -2800,10 +2868,14 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                   resyncRequired?: boolean;
                   serverVersion?: string;
                   webBuildHash?: string;
+                  migrated?: HubMigrationState | null;
                 }
               | undefined;
             const requests = BotConnectionRequestsSchema.safeParse(hello?.botConnectionRequests);
             set({ botConnectionRequests: requests.data ?? [] });
+            if (hello && "migrated" in hello) {
+              set({ hubMigrated: hello.migrated ?? null });
+            }
             if (typeof hello?.latestSeq === "number") {
               const helloSeq = hello.latestSeq;
               set((s) => ({ lastSeq: Math.max(s.lastSeq, helloSeq) }));
@@ -2932,6 +3004,11 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                 return nextTasks === s.tasks ? s : { tasks: nextTasks };
               });
             }
+            return;
+          }
+          if (parsed.method === "vael.hubMigrated" && parsed.params) {
+            const payload = parsed.params as { migrated?: HubMigrationState | null };
+            set({ hubMigrated: payload.migrated ?? null });
             return;
           }
           if (parsed.method === "vael.runStream" && parsed.params) {
@@ -3121,102 +3198,60 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       }, WS_PROBE_TIMEOUT_MS);
     };
 
-    const resumeConnection = (options: {
-      reason: "visibility" | "pageshow" | "online" | "manual";
-      awayMs: number;
-    }) => {
+    const resumeConnection = (options: { reason: ConnectionWakeupReason; awayMs: number }) => {
       if (closedByCleanup || isAuthBlocked()) return;
       if (options.reason !== "manual" && !get().bootstrapped) return;
-      const isHealthyOpen =
-        socket?.readyState === WebSocket.OPEN && get().connection === "connected";
-      if (
-        options.reason === "visibility" &&
-        isHealthyOpen &&
-        options.awayMs < FOREGROUND_RESYNC_MIN_AWAY_MS
-      ) {
-        return;
-      }
 
-      // Immediately start parallel HTTP + live transcript catch-up without waiting for WS timeout.
-      void runResync({ force: true });
+      const action = decideForegroundAction({
+        reason: options.reason,
+        socketState: toSocketLifecycleState(socket),
+        connection: get().connection,
+        awayMs: options.awayMs,
+        msSinceLastActivity:
+          lastWsActivityAt > 0
+            ? Math.max(0, Date.now() - lastWsActivityAt)
+            : Number.POSITIVE_INFINITY,
+      });
 
-      if (options.reason === "manual") {
-        if (retryTimer) {
-          clearTimeout(retryTimer);
-          retryTimer = null;
-        }
-        clearProbe();
-        if (socket && socket.readyState !== WebSocket.CLOSED) {
-          const oldSocket = socket;
-          socket = null;
-          awaitingHello = false;
-          oldSocket.close();
-        }
-        void connect();
-        return;
-      }
+      if (action.kind === "noop") return;
 
-      if (
-        !socket ||
-        socket.readyState === WebSocket.CLOSED ||
-        socket.readyState === WebSocket.CLOSING
-      ) {
-        if (retryTimer) {
-          clearTimeout(retryTimer);
-          retryTimer = null;
-        }
-        void connect();
-      } else if (socket.readyState === WebSocket.OPEN) {
+      if (action.kind === "probe") {
+        // Silent liveness probe: no HTTP resync and no syncing UI unless pong fails or reports a gap.
         probeSocket();
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (typeof document === "undefined") return;
-      if (document.visibilityState === "hidden") {
-        hiddenAt = Date.now();
         return;
       }
-      if (document.visibilityState === "visible") {
-        const awayMs = hiddenAt !== null ? Date.now() - hiddenAt : 0;
-        hiddenAt = null;
-        resumeConnection({ reason: "visibility", awayMs });
+
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
       }
-    };
-
-    const handlePageShow = (ev: PageTransitionEvent) => {
-      if (!ev.persisted) return;
-      hiddenAt = null;
-      resumeConnection({ reason: "pageshow", awayMs: Number.POSITIVE_INFINITY });
-    };
-
-    const handleOnline = () => {
-      hiddenAt = null;
-      resumeConnection({ reason: "online", awayMs: Number.POSITIVE_INFINITY });
-    };
-
-    const handleOffline = () => {
-      if (closedByCleanup || isAuthBlocked()) return;
       clearProbe();
-      set((s) => ({
-        connection: "offline",
-        syncing: false,
-        syncStartedAt: s.syncStartedAt ?? Date.now(),
-      }));
+      if (socket && socket.readyState !== WebSocket.CLOSED) {
+        const oldSocket = socket;
+        socket = null;
+        awaitingHello = false;
+        oldSocket.close();
+      }
+      if (action.resync) {
+        void runResync({ force: true });
+      }
+      void connect();
     };
 
-    const hasDocListener =
-      typeof document !== "undefined" && typeof document.addEventListener === "function";
-    const hasWinListener =
-      typeof window !== "undefined" && typeof window.addEventListener === "function";
-    if (hasDocListener) {
-      document.addEventListener("visibilitychange", handleVisibilityChange);
-    }
-    if (hasWinListener) {
-      window.addEventListener("pageshow", handlePageShow);
-      window.addEventListener("online", handleOnline);
-      window.addEventListener("offline", handleOffline);
-    }
+    const unsubscribeWakeup = subscribeConnectionWakeup({
+      onWakeup: ({ reason, awayMs }) => {
+        resumeConnection({ reason, awayMs });
+      },
+      onOffline: () => {
+        if (closedByCleanup || isAuthBlocked()) return;
+        clearProbe();
+        set((s) => ({
+          connection: "offline",
+          syncing: false,
+          syncStartedAt: s.syncStartedAt ?? Date.now(),
+        }));
+      },
+    });
 
     set({
       reconnectNow: () => {
@@ -3249,14 +3284,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       closedByCleanup = true;
       unsubscribeSelection();
       unsubscribeAuth();
-      if (hasDocListener) {
-        document.removeEventListener("visibilitychange", handleVisibilityChange);
-      }
-      if (hasWinListener) {
-        window.removeEventListener("pageshow", handlePageShow);
-        window.removeEventListener("online", handleOnline);
-        window.removeEventListener("offline", handleOffline);
-      }
+      unsubscribeWakeup();
       if (retryTimer) clearTimeout(retryTimer);
       if (refreshTimer) clearTimeout(refreshTimer);
       clearProbe();
@@ -3267,3 +3295,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   reconnectNow() {},
 }));
+
+subscribeProxyAuthRequired(() => {
+  useVaelStore.setState({
+    proxyAuthRequired: true,
+    connection: "offline",
+  });
+});

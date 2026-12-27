@@ -232,7 +232,9 @@ describe("Run dispatch through the transactional outbox (start_run / cancel_run)
     expect(derive(cp, run.id, "dsp_other")).not.toBe(seenToken);
 
     const keyStat = await stat(path.join(dataDir, "run-token.key"));
-    expect(keyStat.mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(keyStat.mode & 0o777).toBe(0o600);
+    }
 
     // A fresh control plane over the same data dir (hub restart) derives the same token and
     // accepts it from the durable hash alone.

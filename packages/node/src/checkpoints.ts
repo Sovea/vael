@@ -37,11 +37,108 @@ async function pathExists(p: string): Promise<boolean> {
   }
 }
 
+const MAX_INCREMENTAL_ADD_PATHS = 2_000;
+const MAX_ADD_CHUNK_PATHS = 200;
+const MAX_ADD_CHUNK_CHARS = 8_000;
+
+interface ParsedPorcelainStatus {
+  clean: boolean;
+  /** Paths with worktree changes not yet in the real index, or null to fall back to `git add -A`. */
+  worktreeDirtyPaths: string[] | null;
+}
+
+/**
+ * Parses `git status --porcelain=v1 -z --untracked-files=all --ignore-submodules=dirty` output.
+ * Uses the repository's real index (preserving fsmonitor/stat-cache) to avoid full-tree re-scans.
+ */
+function parsePorcelainStatusZ(raw: string): ParsedPorcelainStatus {
+  if (raw.length === 0) {
+    return { clean: true, worktreeDirtyPaths: [] };
+  }
+
+  const tokens = raw.split("\0");
+  const dirtyPaths: string[] = [];
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i];
+    if (!entry) continue;
+    if (entry.length < 4 || entry[2] !== " ") {
+      return { clean: false, worktreeDirtyPaths: null };
+    }
+    const x = entry[0] ?? " ";
+    const y = entry[1] ?? " ";
+    const filePath = entry.slice(3);
+
+    // Unmerged / conflict entries require a full `git add -A` so index stages resolve cleanly.
+    if (x === "U" || y === "U" || (x === "A" && y === "A") || (x === "D" && y === "D")) {
+      return { clean: false, worktreeDirtyPaths: null };
+    }
+
+    // Rename/copy entries carry an extra NUL-terminated original path right after the new path.
+    if (x === "R" || x === "C") {
+      i += 1;
+    }
+
+    // Only worktree-side changes (Y !== ' ') are missing from the copied `.git/index`.
+    if (y !== " ") {
+      dirtyPaths.push(filePath);
+      if (dirtyPaths.length > MAX_INCREMENTAL_ADD_PATHS) {
+        return { clean: false, worktreeDirtyPaths: null };
+      }
+    }
+  }
+
+  return { clean: false, worktreeDirtyPaths: dirtyPaths };
+}
+
+function chunkPathsForGitAdd(paths: readonly string[]): string[][] {
+  const chunks: string[][] = [];
+  let current: string[] = [];
+  let currentChars = 0;
+  for (const p of paths) {
+    if (
+      current.length > 0 &&
+      (current.length >= MAX_ADD_CHUNK_PATHS || currentChars + p.length + 1 > MAX_ADD_CHUNK_CHARS)
+    ) {
+      chunks.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(p);
+    currentChars += p.length + 1;
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
 /**
  * Computes the exact working-tree Git tree SHA (tracked edits + deletions + untracked non-ignored files)
  * using an isolated temporary GIT_INDEX_FILE so the repo's real index, HEAD, and stash are never touched.
  */
 async function writeWorkingTreeSha(worktreePath: string): Promise<string> {
+  // Fast path: query status using the real index (which leverages fsmonitor & stat-cache).
+  // Use `--ignore-submodules=dirty` so moved submodule gitlinks are still detected in the
+  // superproject while dirty files inside submodules are captured independently.
+  let parsedStatus: ParsedPorcelainStatus | null = null;
+  try {
+    const status = await execGitRaw(
+      ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty"],
+      worktreePath,
+    );
+    parsedStatus = parsePorcelainStatusZ(status.stdout);
+  } catch {
+    parsedStatus = null;
+  }
+
+  if (parsedStatus?.clean) {
+    const headTree = await tryExecGit(["rev-parse", "--verify", "HEAD^{tree}"], worktreePath);
+    if (headTree?.stdout) {
+      return headTree.stdout;
+    }
+  }
+
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "vael-ckpt-idx-"));
   const tempIndex = path.join(tmpDir, "index");
   try {
@@ -54,7 +151,21 @@ async function writeWorkingTreeSha(worktreePath: string): Promise<string> {
       },
     );
     const env = { GIT_INDEX_FILE: tempIndex };
-    await execGit(["add", "-A"], worktreePath, 30_000, env);
+    const dirtyPaths = parsedStatus?.worktreeDirtyPaths ?? null;
+    if (dirtyPaths === null) {
+      await execGit(["add", "-A"], worktreePath, 30_000, env);
+    } else if (dirtyPaths.length > 0) {
+      // Stage only the worktree-dirty paths into the temp index instead of re-walking the whole tree.
+      const literalEnv = { ...env, GIT_LITERAL_PATHSPECS: "1" };
+      try {
+        for (const chunk of chunkPathsForGitAdd(dirtyPaths)) {
+          await execGit(["add", "-A", "--", ...chunk], worktreePath, 30_000, literalEnv);
+        }
+      } catch {
+        // If any path vanished or changed concurrently between status and add, fall back safely.
+        await execGit(["add", "-A"], worktreePath, 30_000, env);
+      }
+    }
     const { stdout } = await execGit(["write-tree"], worktreePath, 30_000, env);
     return stdout.trim();
   } finally {

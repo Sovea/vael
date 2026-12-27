@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -225,7 +225,10 @@ describe("Vael M0 End-to-End Integration", () => {
 
     // Worktree & branch cleaned from source repo
     const wts = await listWorktrees(repoDir);
-    expect(wts.map((w) => path.resolve(w.path))).toEqual([path.resolve(repoDir)]);
+    const canonicalWtPaths = await Promise.all(
+      wts.map((w) => realpath(w.path).catch(() => path.resolve(w.path))),
+    );
+    expect(canonicalWtPaths).toEqual([await realpath(repoDir)]);
 
     // Slot 1 is immediately reusable
     const nextTask = await cp.createTask({ title: "Reuses slot 1", specMd: "" });

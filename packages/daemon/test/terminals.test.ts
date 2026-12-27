@@ -51,7 +51,7 @@ describe("Integrated PTY Terminals (local + remote WS node, replay & env sanitiz
   });
 
   afterEach(async () => {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("spawns PTY with .env.task, strips control-plane tokens, replays ring buffer on reattach, and cleans up", async () => {
@@ -95,10 +95,14 @@ describe("Integrated PTY Terminals (local + remote WS node, replay & env sanitiz
 
       const matchPromise = waitForTerminalMatch(ws1, `VAEL_ECHO_${task.id}_TOKEN__END`);
       ws1.send(JSON.stringify({ type: "resize", cols: 110, rows: 30 }));
+      const echoCmd =
+        process.platform === "win32"
+          ? `"${process.execPath}" -e "console.log('VAEL_ECHO_' + process.env.VAEL_TASK_ID + '_TOKEN_' + (process.env.VAEL_AUTH_TOKEN || '') + '_END')"\r`
+          : 'printf "VAEL_ECHO_%s_TOKEN_%s_END\\n" "$VAEL_TASK_ID" "$VAEL_AUTH_TOKEN"\n';
       ws1.send(
         JSON.stringify({
           type: "input",
-          data: 'printf "VAEL_ECHO_%s_TOKEN_%s_END\\n" "$VAEL_TASK_ID" "$VAEL_AUTH_TOKEN"\n',
+          data: echoCmd,
         }),
       );
       const output1 = await matchPromise;
@@ -188,7 +192,8 @@ describe("Integrated PTY Terminals (local + remote WS node, replay & env sanitiz
       });
 
       const matchPromise = waitForTerminalMatch(ws, "REMOTE_PTY_ALIVE_OK");
-      ws.send(JSON.stringify({ type: "input", data: "echo REMOTE_PTY_ALIVE_OK\n" }));
+      const eol = process.platform === "win32" ? "\r" : "\n";
+      ws.send(JSON.stringify({ type: "input", data: `echo REMOTE_PTY_ALIVE_OK${eol}` }));
       const output = await matchPromise;
       expect(output).toContain("REMOTE_PTY_ALIVE_OK");
       ws.close();

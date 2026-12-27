@@ -449,7 +449,9 @@ describe("ACP Registry Manager (offline fixtures)", () => {
     expect(stages).toEqual(expect.arrayContaining(["downloading", "verifying", "extracting"]));
 
     const st = await stat(result.binaryPath);
-    expect((st.mode & 0o111) !== 0).toBe(true);
+    if (process.platform !== "win32") {
+      expect((st.mode & 0o111) !== 0).toBe(true);
+    }
     expect(await readFile(result.binaryPath, "utf8")).toContain("echo ok");
   });
 

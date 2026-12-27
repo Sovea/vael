@@ -156,6 +156,7 @@ describe("multi-brand icon overrides", () => {
     expect(html).toContain(`href="/icons/apple-touch-icon-v4.png?v=${overrides.cacheVersion}"`);
     expect(html).toContain('<circle cx="16" cy="16" r="10" />');
     expect(html).toContain('aria-hidden="true" focusable="false"');
+    expect(html).toContain('width="44" height="44"');
     expect(html).not.toContain("<title>Original</title>");
 
     // Manifest appends cache-bust query param to icon sources
@@ -208,6 +209,8 @@ describe("multi-brand icon overrides", () => {
     expect(overrides.brandMarkUrl).toBe(`/icons/icon-192.png?v=${overrides.cacheVersion}`);
 
     const html = renderBrandedIndexHtml(SAMPLE_INDEX_HTML, brand, overrides);
-    expect(html).toContain(`<img src="/icons/icon-192.png?v=${overrides.cacheVersion}"`);
+    expect(html).toContain(
+      `<img src="/icons/icon-192.png?v=${overrides.cacheVersion}" width="44" height="44"`,
+    );
   });
 });

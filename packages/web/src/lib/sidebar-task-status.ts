@@ -3,6 +3,7 @@ import {
   formatAttentionPhase,
   type RunRecord,
   TASK_ATTENTION_META,
+  type TaskAttentionTier,
   type TaskAttentionTone,
   type TaskDetail,
 } from "@vael/shared";
@@ -19,6 +20,8 @@ export interface SidebarTaskDisplay {
   tone: SidebarTaskTone;
   phaseLabel: string | null;
   phaseTone: TaskAttentionTone | "active" | "unread" | "failed" | null;
+  whyNow: string | null;
+  attentionTier: TaskAttentionTier | null;
   activeSubagentCount: number;
   queuedCount: number;
   liveElapsedSinceMs: number | null;
@@ -98,6 +101,8 @@ export function deriveSidebarTaskDisplay(
       tone: meta.tone,
       phaseLabel: formatAttentionPhase(attention),
       phaseTone: meta.tone,
+      whyNow: attention.primaryReason?.whyNow ?? null,
+      attentionTier: attention.tier,
       activeSubagentCount,
       queuedCount,
       liveElapsedSinceMs,
@@ -127,6 +132,8 @@ export function deriveSidebarTaskDisplay(
       tone,
       phaseLabel,
       phaseTone: phaseLabel ? "active" : null,
+      whyNow: null,
+      attentionTier: null,
       activeSubagentCount,
       queuedCount,
       liveElapsedSinceMs: startedAtMs,
@@ -139,6 +146,8 @@ export function deriveSidebarTaskDisplay(
       tone,
       phaseLabel: "Done",
       phaseTone: "unread",
+      whyNow: null,
+      attentionTier: null,
       activeSubagentCount: 0,
       queuedCount,
       liveElapsedSinceMs: null,
@@ -151,6 +160,8 @@ export function deriveSidebarTaskDisplay(
       tone,
       phaseLabel: showFailedLabel ? "Failed" : null,
       phaseTone: showFailedLabel ? "failed" : null,
+      whyNow: null,
+      attentionTier: null,
       activeSubagentCount: 0,
       queuedCount,
       liveElapsedSinceMs: null,
@@ -162,6 +173,8 @@ export function deriveSidebarTaskDisplay(
     tone,
     phaseLabel: null,
     phaseTone: null,
+    whyNow: null,
+    attentionTier: null,
     activeSubagentCount: 0,
     queuedCount,
     liveElapsedSinceMs: null,

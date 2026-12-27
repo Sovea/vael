@@ -73,7 +73,9 @@ describe("Dynamic Task Titles & Stateless Utility Completion Lifecycle", () => {
   it("performs T1 immediate naming with fastest model + lowest reasoning without touching updatedAt", async () => {
     const { mockAdapter, cp, server } = await setupStack();
     try {
-      mockAdapter.setCompleteTextHandler(async () => "重构 Task 动态摘要命名机制");
+      mockAdapter.setCompleteTextHandler(async () =>
+        JSON.stringify({ title: "重构 Task 动态摘要命名机制" }),
+      );
 
       const created = await cp.createTask({
         prompt: "现在的实现，task的命名，不是动态摘要，感觉不太友好，分析并重构一下",
@@ -111,11 +113,11 @@ describe("Dynamic Task Titles & Stateless Utility Completion Lifecycle", () => {
       let callCount = 0;
       mockAdapter.setCompleteTextHandler(async (req) => {
         callCount += 1;
-        if (callCount === 1) return "修复 OAuth 刷新令牌竞态";
+        if (callCount === 1) return JSON.stringify({ title: "修复 OAuth 刷新令牌竞态" });
         if (req.prompt.includes("Mounted repositories: auth-api")) {
-          return "修复 auth-api OAuth 令牌竞态";
+          return JSON.stringify({ action: "replace", title: "修复 auth-api OAuth 令牌竞态" });
         }
-        return "KEEP";
+        return JSON.stringify({ action: "keep" });
       });
 
       const task = await cp.createTask({
@@ -185,7 +187,7 @@ describe("Dynamic Task Titles & Stateless Utility Completion Lifecycle", () => {
           firstCall = false;
           return slowTitlePromise;
         }
-        return "Fresh Regenerated Title";
+        return JSON.stringify({ title: "Fresh Regenerated Title" });
       });
 
       const task = await cp.createTask({
@@ -204,7 +206,7 @@ describe("Dynamic Task Titles & Stateless Utility Completion Lifecycle", () => {
       expect(cp.getTask(task.id).titleSource).toBe("user");
 
       // Now release the stale in-flight T1 result; CAS + user lock must discard it.
-      releaseSlowTitle("Stale Auto Title That Must Not Overwrite");
+      releaseSlowTitle(JSON.stringify({ title: "Stale Auto Title That Must Not Overwrite" }));
       await new Promise((r) => setTimeout(r, 80));
 
       const afterStale = cp.getTask(task.id);
@@ -233,7 +235,9 @@ describe("Dynamic Task Titles & Stateless Utility Completion Lifecycle", () => {
   it("respects utilityModel off and custom settings", async () => {
     const { mockAdapter, localNode, cp, server, bound } = await setupStack();
     try {
-      mockAdapter.setCompleteTextHandler(async () => "Should Not Run When Off");
+      mockAdapter.setCompleteTextHandler(async () =>
+        JSON.stringify({ title: "Should Not Run When Off" }),
+      );
 
       cp.updateSettings({
         utilityModel: { mode: "off", nodeId: null, agentId: null, model: null },
@@ -253,7 +257,9 @@ describe("Dynamic Task Titles & Stateless Utility Completion Lifecycle", () => {
       expect(regenOff.status).toBe(409);
 
       // Switch to custom pinned model and regenerate explicitly.
-      mockAdapter.setCompleteTextHandler(async () => "Distributed Tracing Across Workers");
+      mockAdapter.setCompleteTextHandler(async () =>
+        JSON.stringify({ title: "Distributed Tracing Across Workers" }),
+      );
       cp.updateSettings({
         utilityModel: {
           mode: "custom",
@@ -270,6 +276,98 @@ describe("Dynamic Task Titles & Stateless Utility Completion Lifecycle", () => {
       expect(regenCustom.status).toBe(200);
       expect(mockAdapter.completeTextTraces[0]?.model).toBe("claude-opus-4-6");
       expect(cp.getTask(task.id).title).toBe("Distributed Tracing Across Workers");
+    } finally {
+      await server.stop();
+      cp.stop();
+    }
+  });
+
+  it("fails over across ready providers on timeout or invalid notice output and cools down the failing provider", async () => {
+    const { mockAdapter, localNode, cp, server } = await setupStack();
+    try {
+      // Expose additional mock:* providers through the node catalog so listOrchestrationCapabilities
+      // aggregates multiple ready providers on the same node.
+      const baseListAgents = localNode.listAgents.bind(localNode);
+      const extraMockIds: string[] = ["mock:backup"];
+      localNode.listAgents = async (opts) => {
+        const entries = await baseListAgents(opts);
+        const mockBase = entries.find((e) => e.id === "mock");
+        if (!mockBase) return entries;
+        return [
+          ...entries,
+          ...extraMockIds.map((id) => ({
+            ...mockBase,
+            id,
+            name: id,
+          })),
+        ];
+      };
+
+      // Configure a second ready mock provider with a slightly slower tier so `mock` is tried first.
+      cp.configureAgent("mock:backup", {
+        enabled: true,
+        defaultModel: "gpt-5-mini",
+        customModels: ["gpt-5-mini"],
+      });
+      await cp.probeAgent("mock:backup");
+
+      mockAdapter.setCompleteTextHandler(async (req) => {
+        if (req.agentId === "mock") {
+          throw new Error("Utility completion timed out after 28000ms for 'mock'");
+        }
+        return JSON.stringify({ title: "Failover Title From Backup" });
+      });
+
+      const task1 = await cp.createTask({
+        prompt: "Investigate intermittent timeout failures in background title generation",
+      });
+      await waitForCondition(() => cp.getTask(task1.id).title === "Failover Title From Backup");
+      expect(mockAdapter.completeTextTraces.map((t) => t.agentId)).toEqual(["mock", "mock:backup"]);
+
+      // While `mock` is in cooldown, the next task should go directly to `mock:backup`.
+      mockAdapter.setCompleteTextHandler(async (req) => {
+        if (req.agentId === "mock") {
+          return "> **Auto mode unavailable:** the selected model does not support Auto mode.";
+        }
+        return JSON.stringify({ title: "Direct Healthy Provider Title" });
+      });
+
+      const task2 = await cp.createTask({
+        prompt: "Audit utility failover cooldown ordering for subsequent tasks",
+      });
+      await waitForCondition(() => cp.getTask(task2.id).title === "Direct Healthy Provider Title");
+      expect(mockAdapter.completeTextTraces.map((t) => t.agentId)).toEqual([
+        "mock",
+        "mock:backup",
+        "mock:backup",
+      ]);
+
+      // Verify invalid/unparseable notice output from the primary also fails over cleanly when
+      // a fresh provider has no cooldown yet.
+      mockAdapter.completeTextTraces.length = 0;
+      extraMockIds.push("mock:fast-corrupt");
+      cp.configureAgent("mock:fast-corrupt", {
+        enabled: true,
+        defaultModel: "claude-haiku-4-5",
+        customModels: ["claude-haiku-4-5"],
+      });
+      await cp.probeAgent("mock:fast-corrupt");
+
+      mockAdapter.setCompleteTextHandler(async (req) => {
+        if (req.agentId === "mock:fast-corrupt") {
+          return "> **Auto mode unavailable:** the selected model does not support Auto mode.";
+        }
+        return JSON.stringify({ title: "Recovered From Invalid Output" });
+      });
+
+      const task3 = await cp.createTask({
+        prompt: "Ensure invalid free-form notices never overwrite task titles",
+      });
+      await waitForCondition(() => cp.getTask(task3.id).title === "Recovered From Invalid Output");
+      expect(mockAdapter.completeTextTraces.map((t) => t.agentId)).toEqual([
+        "mock:fast-corrupt",
+        "mock:backup",
+      ]);
     } finally {
       await server.stop();
       cp.stop();

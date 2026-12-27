@@ -11,8 +11,16 @@ import {
   parseCounselAnswer,
   type RunRecord,
 } from "@vael/shared";
-import { Scale } from "lucide-react";
-import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+import { ChevronRight, Scale } from "lucide-react";
+import {
+  type CSSProperties,
+  type ReactNode,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { vaelApi } from "../api/client.js";
 import {
   adviserState,
@@ -24,7 +32,7 @@ import { formatToolFrontierLine } from "../lib/live-activity.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/counsel.module.css";
 import ui from "../styles/ui.module.css";
-import { Checkbox } from "../ui/index.js";
+import { Checkbox, CollapsibleMotion } from "../ui/index.js";
 import { AgentIcon } from "./AgentIcon.js";
 import { MarkdownView, type ParsedFileReference } from "./MarkdownView.js";
 import { resolveModelDisplayName } from "./ThinkingEffortSlider.js";
@@ -340,7 +348,13 @@ export function CounselCard({
 
   if (counsel.outcome === "dismissed" && !reading) {
     return (
-      <section ref={cardRef} className={styles.card} tabIndex={-1} aria-labelledby={titleId}>
+      <section
+        ref={cardRef}
+        className={styles.card}
+        data-folded="true"
+        tabIndex={-1}
+        aria-labelledby={titleId}
+      >
         <div className={styles.head} data-folded="true">
           <h2 id={titleId}>Counsel from {names}</h2>
           <span>
@@ -362,6 +376,21 @@ export function CounselCard({
     const run = runsById.get(a.record.runId);
     return run && a.state !== "working" ? [{ name: a.name, run }] : [];
   });
+  const weighedRunStatus = counsel.weighedRunId
+    ? (runsById.get(counsel.weighedRunId)?.status ?? counsel.weighedRunStatus)
+    : null;
+  const isWeighing =
+    counsel.outcome === "weighed" &&
+    !counsel.position &&
+    (weighedRunStatus === "queued" ||
+      weighedRunStatus === "starting" ||
+      weighedRunStatus === "running");
+
+  const openEarlyNow = () => {
+    openedEarly.add(counsel.id);
+    setEarly(true);
+    cardRef.current?.focus({ preventScroll: true });
+  };
 
   return (
     <section
@@ -387,7 +416,7 @@ export function CounselCard({
       </div>
 
       <div className={styles.rows} data-cols={Math.min(Math.max(answers.length, 1), 3)}>
-        {answers.map((a) => (
+        {answers.map((a, idx) => (
           <div
             key={a.record.id}
             className={styles.row}
@@ -395,6 +424,7 @@ export function CounselCard({
               a.state === "answered" ? open || undefined : a.state !== "working" || undefined
             }
             data-unfold={unfold.animate ? "true" : undefined}
+            style={{ "--unfold-delay": `${idx * 65}ms` } as CSSProperties}
           >
             <div className={styles.who}>
               <AgentIcon agent={agentById.get(a.record.agentId)} size={16} />
@@ -414,18 +444,13 @@ export function CounselCard({
                 </div>
               ) : (
                 <div className={styles.sealedWrap}>
-                  <SealedLetter />
+                  <SealedLetter
+                    label={`Open ${a.name}'s sealed answer early`}
+                    onOpenEarly={openEarlyNow}
+                  />
                   <div className={styles.wait}>
                     <span>Sealed until {waitingFor} answers</span>
-                    <button
-                      type="button"
-                      className={styles.link}
-                      onClick={() => {
-                        openedEarly.add(counsel.id);
-                        setEarly(true);
-                        cardRef.current?.focus({ preventScroll: true });
-                      }}
-                    >
+                    <button type="button" className={styles.link} onClick={openEarlyNow}>
                       Open now
                     </button>
                   </div>
@@ -472,8 +497,11 @@ export function CounselCard({
               const views = structured.filter((a) => a.sections?.[section.key]);
               if (views.length === 0) return null;
               return (
-                <details key={section.key} open={pending && section.key === "reasons"}>
-                  <summary>{section.heading}</summary>
+                <CounselCollapsibleSection
+                  key={section.key}
+                  heading={section.heading}
+                  defaultOpen={pending && section.key === "reasons"}
+                >
                   <div className={styles.pair} data-cols={Math.min(Math.max(views.length, 1), 3)}>
                     {views.map((a) => (
                       <div key={a.record.id}>
@@ -486,7 +514,7 @@ export function CounselCard({
                       </div>
                     ))}
                   </div>
-                </details>
+                </CounselCollapsibleSection>
               );
             })}
           {working === 0 && activityRuns.length > 0 && (
@@ -496,7 +524,7 @@ export function CounselCard({
       )}
 
       {counsel.outcome === "weighed" ? (
-        <div className={styles.lead}>
+        <div className={styles.lead} data-weighing={isWeighing ? "true" : undefined}>
           <div className={styles.leadWeighed}>
             <div className={styles.leadWeighedHead}>
               <LeadName
@@ -589,13 +617,49 @@ export function CounselCard({
   );
 }
 
-function SealedLetter() {
+function SealedLetter({ label, onOpenEarly }: { label: string; onOpenEarly: () => void }) {
   return (
-    <div className={styles.letter} aria-hidden="true">
-      <svg viewBox="0 0 100 46" preserveAspectRatio="none" role="presentation">
-        <path d="M0 0L50 26L100 0" />
-      </svg>
-      <i className={styles.seal} />
+    <button
+      type="button"
+      className={styles.letterBtn}
+      aria-label={label}
+      title={label}
+      onClick={onOpenEarly}
+    >
+      <div className={styles.letter} aria-hidden="true">
+        <svg viewBox="0 0 100 68" preserveAspectRatio="none" role="presentation">
+          <path className={styles.letterSideFold} d="M0 68 L36 33 M100 68 L64 33" />
+          <path className={styles.letterFlapShadow} d="M0 1 L50 42 L100 1 L100 6 L50 47 L0 6 Z" />
+          <path className={styles.letterFlapFill} d="M0 0 L50 38 L100 0 Z" />
+        </svg>
+        <i className={styles.seal} />
+      </div>
+    </button>
+  );
+}
+
+function CounselCollapsibleSection({
+  heading,
+  defaultOpen,
+  children,
+}: {
+  heading: string;
+  defaultOpen: boolean;
+  children: ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(defaultOpen);
+  return (
+    <div className={styles.sectionBlock}>
+      <button
+        type="button"
+        className={styles.sectionToggle}
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+      >
+        <span>{heading}</span>
+        <ChevronRight size={12} className={styles.sectionChevron} aria-hidden="true" />
+      </button>
+      <CollapsibleMotion open={expanded}>{children}</CollapsibleMotion>
     </div>
   );
 }
@@ -663,7 +727,12 @@ function WeighingResult({
     );
   }
   if (status === "queued" || status === "starting" || status === "running") {
-    return <div className={styles.progress}>Weighing the answers against its own</div>;
+    return (
+      <div className={styles.progressLive}>
+        <span className={styles.progressDot} aria-hidden="true" />
+        <span className={styles.progressShimmer}>Weighing the answers against its own</span>
+      </div>
+    );
   }
   return (
     <div className={styles.progress}>
@@ -685,9 +754,17 @@ function Activity({
 }) {
   const [shown, setShown] = useState(false);
   return (
-    <details onToggle={(e) => setShown(e.currentTarget.open)}>
-      <summary>Activity</summary>
-      {shown && (
+    <div className={styles.sectionBlock}>
+      <button
+        type="button"
+        className={styles.sectionToggle}
+        aria-expanded={shown}
+        onClick={() => setShown((v) => !v)}
+      >
+        <span>Activity</span>
+        <ChevronRight size={12} className={styles.sectionChevron} aria-hidden="true" />
+      </button>
+      <CollapsibleMotion open={shown}>
         <div className={styles.activity}>
           {runs.map(({ name, run }) => (
             <div key={run.id}>
@@ -696,7 +773,7 @@ function Activity({
             </div>
           ))}
         </div>
-      )}
-    </details>
+      </CollapsibleMotion>
+    </div>
   );
 }

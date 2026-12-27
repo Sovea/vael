@@ -1,7 +1,15 @@
 #!/usr/bin/env node
 import os from "node:os";
 import path from "node:path";
-import { BRAND, DEFAULT_NODE_LISTEN_PORT, readBrandEnv, VaelError } from "@vael/shared";
+import {
+  BRAND,
+  DEFAULT_NODE_LISTEN_PORT,
+  parseCustomHttpHeadersJson,
+  parseHttpHeaderEntry,
+  readBrandEnv,
+  sanitizeCustomHttpHeaders,
+  VaelError,
+} from "@vael/shared";
 import pino from "pino";
 import { type LocalControlServerHandle, startLocalControlServer } from "./control-ipc.js";
 import { resolveOrCreateMachineIdentitySync } from "./machine-identity.js";
@@ -27,6 +35,7 @@ interface NodeCliOptions {
   dataDir: string;
   logFile?: string;
   authToken?: string;
+  extraHeaders?: Record<string, string>;
   tags?: string[];
   enableMockAgent: boolean;
 }
@@ -55,6 +64,8 @@ function parseArgs(argv: string[]): NodeCliOptions {
     path.join(os.homedir(), BRAND.nodeDataDirName);
   let logFile = readBrandEnv("LOG_FILE");
   let authToken = readBrandEnv("AUTH_TOKEN");
+  const envHeaders = parseCustomHttpHeadersJson(readBrandEnv("PROXY_HEADERS"));
+  const extraHeaders: Record<string, string> = { ...envHeaders };
   const tagsEnv = readBrandEnv("NODE_TAGS");
   let tags = tagsEnv
     ? tagsEnv
@@ -69,6 +80,11 @@ function parseArgs(argv: string[]): NodeCliOptions {
     const next = argv[i + 1];
     if (arg === "--serve") {
       mode = "serve";
+    } else if (arg === "--mode" && next) {
+      if (next === "serve" || next === "join") {
+        mode = next;
+      }
+      i += 1;
     } else if (arg === "--host" && next) {
       listenHost = next;
       i += 1;
@@ -78,11 +94,11 @@ function parseArgs(argv: string[]): NodeCliOptions {
     } else if (arg === "--advertise-url" && next) {
       advertiseUrl = next;
       i += 1;
-    } else if ((arg === "--hub-url" || arg === "--hub-ws-url") && next) {
+    } else if ((arg === "--hub" || arg === "--hub-url" || arg === "--hub-ws-url") && next) {
       hubWsUrl = normalizeHubWsUrl(next);
       mode = "join";
       i += 1;
-    } else if (arg === "--node-id" && next) {
+    } else if ((arg === "--id" || arg === "--node-id") && next) {
       nodeId = next;
       i += 1;
     } else if (arg === "--name" && next) {
@@ -100,6 +116,10 @@ function parseArgs(argv: string[]): NodeCliOptions {
     } else if (arg === "--token" && next) {
       authToken = next;
       i += 1;
+    } else if ((arg === "--header" || arg === "-H") && next) {
+      const [hName, hVal] = parseHttpHeaderEntry(next);
+      extraHeaders[hName] = hVal;
+      i += 1;
     } else if (arg === "--tags" && next) {
       tags = next
         .split(",")
@@ -111,6 +131,7 @@ function parseArgs(argv: string[]): NodeCliOptions {
     }
   }
 
+  const cleanedHeaders = sanitizeCustomHttpHeaders(extraHeaders);
   return {
     mode,
     hubWsUrl,
@@ -123,6 +144,7 @@ function parseArgs(argv: string[]): NodeCliOptions {
     dataDir,
     logFile,
     authToken,
+    ...(Object.keys(cleanedHeaders).length > 0 ? { extraHeaders: cleanedHeaders } : {}),
     tags,
     enableMockAgent,
   };
@@ -326,6 +348,10 @@ async function main(): Promise<void> {
   const resolvedSshHost = cli.sshHost !== undefined ? cli.sshHost : (persisted?.sshHost ?? null);
   const resolvedTags = cli.tags ?? persisted?.tags ?? ["local"];
   const resolvedAuthToken = cli.authToken ?? persisted?.authToken;
+  const resolvedExtraHeaders = sanitizeCustomHttpHeaders({
+    ...(persisted?.extraHeaders ?? {}),
+    ...(cli.extraHeaders ?? {}),
+  });
 
   await writeNodePidFile(cli.dataDir, {
     pid: process.pid,
@@ -346,6 +372,7 @@ async function main(): Promise<void> {
     sshHost: resolvedSshHost,
     hubWsUrl: resolvedHubWsUrl,
     authToken: resolvedAuthToken,
+    ...(Object.keys(resolvedExtraHeaders).length > 0 ? { extraHeaders: resolvedExtraHeaders } : {}),
     tags: resolvedTags,
     enableMockAgent: cli.enableMockAgent,
     autoReconnect: true,

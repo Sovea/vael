@@ -375,4 +375,61 @@ describe("Workspace Checkpoints (capture, inspect, restore, prune)", () => {
     expect(await hasGitRef(repoDir, "refs/heads/main")).toBe(true);
     expect(await hasGitRef(repoDir, "refs/heads/feature-keep")).toBe(true);
   });
+
+  it("handles clean fast path, staged-only edits, tracked-but-ignored edits, and moved submodule gitlinks accurately", async () => {
+    const { input, worktreePath, link, childPath } = await setupSubmodule();
+    await execGit(
+      ["-c", "protocol.file.allow=always", "submodule", "update", "--init"],
+      worktreePath,
+    );
+
+    // 1. Clean repo fast path matches HEAD^{tree}
+    const cleanHeadTree = (await execGit(["rev-parse", "HEAD^{tree}"], worktreePath)).stdout;
+    const cleanSnap = (await captureWorkspaceCheckpoint(input, repoLock)).repos[0];
+    expect(cleanSnap?.treeSha).toBe(cleanHeadTree);
+
+    // 2. Staged-only change (worktree clean relative to index)
+    await writeFile(path.join(worktreePath, "app.txt"), "staged-only\n", "utf8");
+    await execGit(["add", "app.txt"], worktreePath);
+    const stagedSnap = (
+      await captureWorkspaceCheckpoint({ ...input, checkpointId: "c-staged" }, repoLock)
+    ).repos[0];
+    expect(stagedSnap?.treeSha).not.toBe(cleanHeadTree);
+    const stagedDiff = await inspectCheckpointDiff(
+      { taskId: input.taskId, snapshots: stagedSnap ? [stagedSnap] : [] },
+      repoLock,
+    );
+    expect(stagedDiff.repos[0]?.hasChanges).toBe(false);
+
+    // 3. Tracked file that now matches .gitignore still captures modifications cleanly
+    await writeFile(path.join(worktreePath, ".gitignore"), "app.txt\n", "utf8");
+    await writeFile(path.join(worktreePath, "app.txt"), "ignored-but-tracked-edit\n", "utf8");
+    const ignoredTrackedDiff = await inspectCheckpointDiff(
+      { taskId: input.taskId, snapshots: stagedSnap ? [stagedSnap] : [] },
+      repoLock,
+    );
+    expect(ignoredTrackedDiff.repos[0]?.hasChanges).toBe(true);
+    expect(ignoredTrackedDiff.repos[0]?.changedFilesCount).toBe(2);
+
+    // 4. Reset superproject clean, then advance submodule HEAD commit (clean inside submodule)
+    await restoreWorkspaceCheckpoint(
+      { taskId: input.taskId, snapshots: cleanSnap ? [cleanSnap] : [] },
+      repoLock,
+    );
+    await writeFile(path.join(childPath, "core.txt"), "submodule-v2\n", "utf8");
+    await execGit(["add", "core.txt"], childPath);
+    await execGit(
+      ["-c", "user.name=Test", "-c", "user.email=test@vael.dev", "commit", "-m", "sub v2"],
+      childPath,
+    );
+    const newSubHead = (await execGit(["rev-parse", "HEAD"], childPath)).stdout;
+    const movedSubSnap = (
+      await captureWorkspaceCheckpoint({ ...input, checkpointId: "c-sub-moved" }, repoLock)
+    ).repos[0];
+    // Superproject gitlink must reflect the new submodule HEAD commit (not stale HEAD^{tree})
+    expect(movedSubSnap?.treeSha).not.toBe(cleanHeadTree);
+    expect(
+      (await execGit(["rev-parse", `${movedSubSnap?.treeSha}:${link}`], worktreePath)).stdout,
+    ).toBe(newSubHead);
+  });
 });

@@ -12,3 +12,6 @@ dist-pkg/
 .env
 .env.local
 coverage/
+apps/desktop/release/
+apps/desktop/dist-electron/
+apps/desktop/resources/sidecar/

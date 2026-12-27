@@ -1,11 +1,18 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { LocalInProcessNode, MockProviderAdapter } from "@vael/node";
-import { mcpToolName } from "@vael/shared";
+import { mcpToolName, type VaelEvent } from "@vael/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
+import {
+  buildDeltaProviderHandoff,
+  buildFullProviderHandoff,
+  DEFAULT_HANDOFF_MAX_CHARS,
+} from "../src/handoff.js";
 import { VaelServer } from "../src/server.js";
+import { computeArtifactFreshness } from "../src/services/task-service.js";
 
 describe("Provider Context Handoff (Full, Enriched Delta, Budgeted Omission & Fenced MCP History)", () => {
   let tmpRoot: string;
@@ -38,7 +45,7 @@ describe("Provider Context Handoff (Full, Enriched Delta, Budgeted Omission & Fe
 
     try {
       const task = await cp.createTask({ title: "Cross-provider handoff flow" });
-      cp.publishArtifact(task.id, {
+      await cp.publishArtifact(task.id, {
         kind: "brief",
         title: "Architecture Spec v1",
         status: "pass",
@@ -281,6 +288,385 @@ describe("Provider Context Handoff (Full, Enriched Delta, Budgeted Omission & Fe
       expect(unauthResp.status).toBe(401);
     } finally {
       await server.stop();
+      await cp.stop();
+    }
+  });
+
+  it("preserves decision option semantics, artifact pass/fail status, and strict delta char budgets", () => {
+    const baseRun = {
+      id: "run_1",
+      parentRunId: null,
+      retriedFromRunId: null,
+      supersededByRewindId: null,
+      alias: "lead",
+      agentId: "mock",
+      model: "alpha",
+      status: "completed",
+      prompt: "Investigate IPC compatibility.",
+      summary: "Found legacy clients.",
+      errorMessage: null,
+      transcriptJson: null,
+      createdAt: 1_000,
+      endedAt: 2_000,
+    };
+
+    const failHandoff = buildFullProviderHandoff({
+      taskId: "tsk_1",
+      taskTitle: "IPC Compatibility",
+      allRuns: [baseRun],
+      mounts: [],
+      decisions: [
+        {
+          id: "dec_1",
+          title: "Keep legacy IPC?",
+          status: "answered",
+          options: [
+            { id: "A", label: "Drop immediately" },
+            { id: "B", label: "Keep for one release", description: "Allows gradual migration" },
+          ],
+          selectedOption: "B",
+          answerText: null,
+        },
+      ],
+      artifacts: [{ id: "art_1", kind: "check", title: "Windows smoke", status: "fail" }],
+    });
+    const passHandoff = buildFullProviderHandoff({
+      taskId: "tsk_1",
+      taskTitle: "IPC Compatibility",
+      allRuns: [baseRun],
+      mounts: [],
+      decisions: [
+        {
+          id: "dec_1",
+          title: "Keep legacy IPC?",
+          status: "answered",
+          options: [
+            { id: "A", label: "Drop immediately" },
+            { id: "B", label: "Remove legacy IPC now", description: "Breaking cutover" },
+          ],
+          selectedOption: "B",
+          answerText: null,
+        },
+      ],
+      artifacts: [
+        {
+          id: "art_1",
+          kind: "check",
+          title: "Windows smoke",
+          status: "pass",
+          freshness: "stale",
+          staleRepos: ["app"],
+        },
+      ],
+    });
+
+    expect(failHandoff?.markdown).toContain("B (Keep for one release): Allows gradual migration");
+    expect(passHandoff?.markdown).toContain("B (Remove legacy IPC now): Breaking cutover");
+    expect(failHandoff?.markdown).not.toEqual(passHandoff?.markdown);
+    expect(failHandoff?.markdown).toContain("[check: fail] Windows smoke");
+    expect(passHandoff?.markdown).toContain("[check: pass · stale (app)] Windows smoke");
+
+    // Delta handoff reflects artifact status & option label changes
+    const makeArtifactEvent = (status: "fail" | "pass"): VaelEvent => ({
+      seq: 10,
+      taskId: "tsk_1",
+      runId: null,
+      nodeId: null,
+      type: "artifact.published",
+      payload: { artifactId: "art_1", kind: "check", title: "Windows smoke", status },
+      createdAt: 3_000,
+    });
+    const deltaFail = buildDeltaProviderHandoff({
+      taskId: "tsk_1",
+      taskTitle: "IPC Compatibility",
+      syncedUntilSeq: 1,
+      missedEvents: [makeArtifactEvent("fail")],
+      allRuns: [baseRun],
+    });
+    const deltaPass = buildDeltaProviderHandoff({
+      taskId: "tsk_1",
+      taskTitle: "IPC Compatibility",
+      syncedUntilSeq: 1,
+      missedEvents: [makeArtifactEvent("pass")],
+      allRuns: [baseRun],
+    });
+    expect(deltaFail?.markdown).toContain("[check: fail]: Windows smoke");
+    expect(deltaPass?.markdown).toContain("[check: pass]: Windows smoke");
+    expect(deltaFail?.markdown).not.toEqual(deltaPass?.markdown);
+
+    // 60 child runs * 900-char summary must respect DEFAULT_HANDOFF_MAX_CHARS and report truncated=true
+    const childEvents: VaelEvent[] = Array.from({ length: 60 }, (_, idx) => ({
+      seq: 100 + idx,
+      taskId: "tsk_1",
+      runId: `run_child_${idx + 1}`,
+      nodeId: "local",
+      type: "run.completed",
+      payload: {
+        alias: `worker-${idx + 1}`,
+        agentId: "mock",
+        model: "gamma",
+        summary: `CHILD_${idx + 1}_${"x".repeat(885)}`,
+      },
+      createdAt: 4_000 + idx,
+    }));
+    const heavyDelta = buildDeltaProviderHandoff({
+      taskId: "tsk_1",
+      taskTitle: "Heavy fan-out",
+      syncedUntilSeq: 50,
+      missedEvents: childEvents,
+      allRuns: [baseRun],
+    });
+    expect(heavyDelta).not.toBeNull();
+    expect(heavyDelta?.markdown.length).toBeLessThanOrEqual(DEFAULT_HANDOFF_MAX_CHARS);
+    expect(heavyDelta?.metadata.truncated).toBe(true);
+    expect(heavyDelta?.markdown).toContain("earlier events omitted due to context budget");
+    expect(heavyDelta?.markdown).toContain("CHILD_60_");
+    expect(heavyDelta?.markdown).not.toContain("CHILD_1_");
+  });
+
+  it("excludes rewound decisions and artifacts from listArtifacts and subsequent model handoffs", async () => {
+    const mock = new MockProviderAdapter();
+    const localNode = new LocalInProcessNode({
+      dataDir,
+      mockAdapter: mock,
+      registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+      enableMockAgent: true,
+    });
+    const cp = new VaelControlPlane({
+      dataDir,
+      localNode,
+      outboxPollIntervalMs: 60_000,
+      enableMockAgent: true,
+    });
+    await cp.start();
+
+    try {
+      const task = await cp.createTask({ title: "Rewind fidelity" });
+      await cp.publishArtifact(task.id, {
+        kind: "brief",
+        title: "Task-level Spec",
+        status: "info",
+      });
+
+      const r1 = await cp.startRun(task.id, {
+        alias: "lead",
+        role: "lead",
+        agentId: "mock",
+        model: "alpha",
+        cwdScope: ".",
+        reuseSession: true,
+        prompt: "Turn 1 baseline.",
+      });
+      await cp.waitForRun(r1.id);
+
+      const r2 = await cp.startRun(task.id, {
+        alias: "lead",
+        role: "lead",
+        agentId: "mock",
+        model: "alpha",
+        cwdScope: ".",
+        reuseSession: true,
+        prompt: "Turn 2 that will be rewound.",
+      });
+      await cp.waitForRun(r2.id);
+
+      const { decision } = cp.requestDecision(task.id, r2.id, {
+        title: "Use experimental cache?",
+        contextMd: "Should we enable experimental caching?",
+        options: [
+          { id: "yes", label: "Enable experimental cache" },
+          { id: "no", label: "Keep standard cache" },
+        ],
+        allowFreeform: true,
+      });
+      await cp.respondDecision(decision.id, { selectedOption: "yes" });
+      await cp.publishArtifact(
+        task.id,
+        { kind: "check", title: "Rewound Turn 2 Smoke", status: "pass" },
+        { runId: r2.id },
+      );
+
+      // Wait for any decision-resumed run to settle before rewinding
+      const afterRespondRuns = cp.getTask(task.id).runs;
+      for (const run of afterRespondRuns) {
+        if (run.status === "queued" || run.status === "starting" || run.status === "running") {
+          await cp.waitForRun(run.id);
+        }
+      }
+
+      // Rewind to r2 (superseding r2 and its decision/artifact)
+      const rewindRes = await cp.rewindFromRun(r2.id, {
+        prompt: "Turn 2 revised path.",
+        restoreCode: false,
+        agentId: "mock",
+        model: "beta",
+      });
+      await cp.waitForRun(rewindRes.run.id);
+
+      expect(cp.listDecisions(task.id)).toHaveLength(0);
+      const activeArtifacts = cp.listArtifacts(task.id);
+      expect(activeArtifacts.map((a) => a.title)).toEqual(["Task-level Spec"]);
+
+      // Switch to gamma -> full handoff must not contain rewound decision or rewound artifact
+      const r3 = await cp.startRun(task.id, {
+        alias: "lead",
+        role: "lead",
+        agentId: "mock",
+        model: "gamma",
+        cwdScope: ".",
+        reuseSession: true,
+        prompt: "Continue on revised path.",
+      });
+      await cp.waitForRun(r3.id);
+
+      const gammaTrace = mock.traces.find((t) => t.model === "gamma");
+      expect(gammaTrace?.deltaContextMd).toContain("Task-level Spec");
+      expect(gammaTrace?.deltaContextMd).not.toContain("Use experimental cache?");
+      expect(gammaTrace?.deltaContextMd).not.toContain("Enable experimental cache");
+      expect(gammaTrace?.deltaContextMd).not.toContain("Rewound Turn 2 Smoke");
+    } finally {
+      await cp.stop();
+    }
+  });
+
+  it("automatically anchors artifacts to mounted repo HEAD SHAs and marks them stale after new commits", async () => {
+    // Pure freshness unit checks
+    expect(computeArtifactFreshness({}, new Map([["app", "abc"]]))).toEqual({
+      freshness: "unanchored",
+      staleRepos: [],
+    });
+    expect(computeArtifactFreshness({ app: "abc" }, new Map([["app", "abc"]]))).toEqual({
+      freshness: "fresh",
+      staleRepos: [],
+    });
+    expect(
+      computeArtifactFreshness(
+        { app: "0823e72" },
+        new Map([["app", "0823e720fe0f83b9602a8557101a663548cbb589"]]),
+      ),
+    ).toEqual({
+      freshness: "fresh",
+      staleRepos: [],
+    });
+    expect(computeArtifactFreshness({ app: "abc" }, new Map([["app", "def"]]))).toEqual({
+      freshness: "stale",
+      staleRepos: ["app"],
+    });
+
+    // End-to-end check with a real temporary Git repository
+    const repoDir = path.join(tmpRoot, "demo-repo");
+    await mkdir(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.email", "test@vael.dev"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.name", "Vael Test"], { cwd: repoDir });
+    await writeFile(path.join(repoDir, "README.md"), "# Demo\n");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: repoDir });
+    const initialSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    }).trim();
+
+    const mock = new MockProviderAdapter();
+    const localNode = new LocalInProcessNode({
+      dataDir,
+      mockAdapter: mock,
+      registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+      enableMockAgent: true,
+    });
+    const cp = new VaelControlPlane({
+      dataDir,
+      localNode,
+      outboxPollIntervalMs: 60_000,
+      enableMockAgent: true,
+    });
+    await cp.start();
+
+    try {
+      const repo = cp.registerRepo({
+        slug: "demo-repo",
+        name: "Demo Repo",
+        localPath: repoDir,
+        defaultBranch: "main",
+      });
+      const task = await cp.createTask({ title: "Commit anchored verification" });
+      const mounted = await cp.mountTaskRepo(task.id, {
+        repoRef: repo.slug,
+        mountMode: "worktree",
+      });
+
+      const art1 = await cp.publishArtifact(task.id, {
+        kind: "check",
+        title: "Unit tests",
+        status: "pass",
+      });
+      expect(art1.repoHeadShas["demo-repo"]).toBeTruthy();
+      expect(initialSha.startsWith(art1.repoHeadShas["demo-repo"] ?? "mismatch")).toBe(true);
+      expect(art1.freshness).toBe("fresh");
+      expect(art1.staleRepos).toEqual([]);
+
+      // Run 1 on alpha so beta switch triggers a full handoff
+      const r1 = await cp.startRun(task.id, {
+        alias: "lead",
+        role: "lead",
+        agentId: "mock",
+        model: "alpha",
+        cwdScope: ".",
+        reuseSession: true,
+        prompt: "Make a code change.",
+      });
+      await cp.waitForRun(r1.id);
+
+      // Advance HEAD in the mounted worktree (retry briefly if post-run git probe holds index.lock)
+      await writeFile(path.join(mounted.worktreePath, "feature.txt"), "v2\n");
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        try {
+          execFileSync("git", ["add", "feature.txt"], { cwd: mounted.worktreePath });
+          break;
+        } catch (err) {
+          if (attempt === 9 || !String(err).includes("index.lock")) throw err;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+      execFileSync("git", ["commit", "-m", "feat: add feature"], {
+        cwd: mounted.worktreePath,
+      });
+      const nextSha = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: mounted.worktreePath,
+        encoding: "utf8",
+      }).trim();
+      expect(nextSha).not.toBe(initialSha);
+
+      // Switching to beta refreshes mount HEADs and surfaces the artifact as stale in handoff
+      const r2 = await cp.startRun(task.id, {
+        alias: "lead",
+        role: "lead",
+        agentId: "mock",
+        model: "beta",
+        cwdScope: ".",
+        reuseSession: true,
+        prompt: "Verify changes.",
+      });
+      await cp.waitForRun(r2.id);
+
+      const betaTrace = mock.traces.find((t) => t.model === "beta");
+      expect(betaTrace?.deltaContextMd).toContain("[check: pass · stale (demo-repo)] Unit tests");
+
+      const afterCommitArtifacts = cp.listArtifacts(task.id);
+      expect(afterCommitArtifacts[0]?.freshness).toBe("stale");
+      expect(afterCommitArtifacts[0]?.staleRepos).toEqual(["demo-repo"]);
+
+      // Publishing a new check at the new HEAD marks the new artifact fresh while the old stays stale
+      const art2 = await cp.publishArtifact(task.id, {
+        kind: "check",
+        title: "Unit tests re-run",
+        status: "pass",
+      });
+      expect(art2.repoHeadShas["demo-repo"]).toBeTruthy();
+      expect(nextSha.startsWith(art2.repoHeadShas["demo-repo"] ?? "mismatch")).toBe(true);
+      expect(art2.freshness).toBe("fresh");
+      expect(art2.staleRepos).toEqual([]);
+    } finally {
       await cp.stop();
     }
   });

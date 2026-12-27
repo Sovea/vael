@@ -1,9 +1,11 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { deriveTaskAttention, TASK_ATTENTION_META } from "@vael/shared";
 import {
+  ArrowRightLeft,
   Bot,
   FolderGit2,
   FolderPlus,
+  GitBranch,
   Layers,
   MessagesSquare,
   Monitor,
@@ -14,16 +16,19 @@ import {
   Plus,
   Search,
   Server,
+  ShieldCheck,
   SlidersHorizontal,
   Sun,
   Terminal,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import * as m from "motion/react-m";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { botConversations, filterChats, personalTasks } from "../lib/bot-conversations.js";
 import { CURATED_PALETTE_PRESETS, PALETTE_PRESET_ORDER } from "../lib/palette.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/command.module.css";
 import ui from "../styles/ui.module.css";
+import { VAEL_SPRING_SNAPPY } from "../ui/index.js";
 
 interface PaletteItem {
   id: string;
@@ -66,6 +71,7 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const activeItemLayoutId = useId();
 
   useEffect(() => {
     if (open) {
@@ -173,12 +179,44 @@ export function CommandPalette({
         run: () => openSettings("bots"),
       },
       {
-        id: "act:general",
+        id: "act:appearance",
         group: "Actions",
-        title: "Settings: General",
-        hint: "Server version, updates & preferences",
+        title: "Settings: Appearance",
+        hint: "Theme & color palette",
+        icon: <Palette size={14} />,
+        run: () => openSettings("appearance"),
+      },
+      {
+        id: "act:interface",
+        group: "Actions",
+        title: "Settings: Interface",
+        hint: "Shortcuts, diffs, app & push",
         icon: <SlidersHorizontal size={14} />,
-        run: () => openSettings("general"),
+        run: () => openSettings("interface"),
+      },
+      {
+        id: "act:workspace",
+        group: "Actions",
+        title: "Settings: Workspace",
+        hint: "Git worktrees, uploads & AI",
+        icon: <GitBranch size={14} />,
+        run: () => openSettings("workspace"),
+      },
+      {
+        id: "act:system",
+        group: "Actions",
+        title: "Settings: System & Security",
+        hint: "Updates, hub token & TLS",
+        icon: <ShieldCheck size={14} />,
+        run: () => openSettings("system"),
+      },
+      {
+        id: "act:backup",
+        group: "Actions",
+        title: "Settings: Backup & Migration",
+        hint: "Hub handoff & snapshots",
+        icon: <ArrowRightLeft size={14} />,
+        run: () => openSettings("backup"),
       },
       {
         id: "act:theme-system",
@@ -245,7 +283,7 @@ export function CommandPalette({
             const seed = CURATED_PALETTE_PRESETS[palettePreference.id].seed;
             setPalettePreference({ id: "custom", custom: { ...seed } });
           }
-          openSettings("general");
+          openSettings("appearance", { settingId: "appearance-palette" });
         },
       },
     ];
@@ -385,15 +423,24 @@ export function CommandPalette({
                     .filter((item) => item.group === group)
                     .map((item) => {
                       const idx = items.indexOf(item);
+                      const isActive = idx === clampedIndex;
                       return (
                         <button
                           key={item.id}
                           type="button"
                           className={styles.item}
-                          data-active={idx === clampedIndex}
+                          data-active={isActive}
                           onMouseEnter={() => setActiveIndex(idx)}
                           onClick={() => executeItem(item)}
                         >
+                          {isActive && (
+                            <m.span
+                              layoutId={activeItemLayoutId}
+                              className={styles.itemActiveBg}
+                              transition={VAEL_SPRING_SNAPPY}
+                              aria-hidden="true"
+                            />
+                          )}
                           <span className={styles.itemLeft}>
                             {item.icon}
                             <span className={styles.itemTitle}>{item.title}</span>

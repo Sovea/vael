@@ -4,7 +4,9 @@ import type { BrowseDirectoryResult, RepoWithLocations } from "@vael/shared";
 import { FolderGit2, FolderOpen, FolderPlus, GitBranch, Server, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
+import { useHost } from "../host/index.js";
 import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
+import { isLocalMachine } from "../lib/providers.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/folder-browser.module.css";
 import ui from "../styles/ui.module.css";
@@ -91,7 +93,21 @@ export function AddRepoDialog({
   const [mode, setMode] = useState<AddMode>("local");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [dropActive, setDropActive] = useState(false);
   const prevOpenRef = useRef(false);
+  const host = useHost();
+  const selectedTargetNode = useMemo(
+    () => (targetNodeId ? nodes.find((n) => n.id === targetNodeId) : undefined),
+    [nodes, targetNodeId],
+  );
+  const canUseNativeLocalPicker =
+    host.capabilities.nativeDirectoryPicker &&
+    Boolean(host.pickLocalDirectory) &&
+    (!selectedTargetNode || isLocalMachine(selectedTargetNode));
+  const canUseNativeFileDrop =
+    host.capabilities.nativeFileDropPath &&
+    Boolean(host.resolveDroppedFilePath) &&
+    (!selectedTargetNode || isLocalMachine(selectedTargetNode));
 
   // Local folder tab state
   const [initialBrowseDir, setInitialBrowseDir] = useState<string>("");
@@ -365,7 +381,40 @@ export function AddRepoDialog({
               </Tabs.Tab>
             </Tabs.List>
 
-            <Tabs.Panel value="local" className={ui.tabPanel}>
+            <Tabs.Panel
+              value="local"
+              className={ui.tabPanel}
+              onDragOver={
+                canUseNativeFileDrop
+                  ? (e) => {
+                      e.preventDefault();
+                      if (!dropActive) setDropActive(true);
+                    }
+                  : undefined
+              }
+              onDragLeave={canUseNativeFileDrop ? () => setDropActive(false) : undefined}
+              onDrop={
+                canUseNativeFileDrop
+                  ? (e) => {
+                      e.preventDefault();
+                      setDropActive(false);
+                      const droppedFile = e.dataTransfer.files[0];
+                      const resolvedPath = droppedFile
+                        ? host.resolveDroppedFilePath?.(droppedFile)
+                        : null;
+                      if (resolvedPath) {
+                        void addLocalPath(resolvedPath);
+                      }
+                    }
+                  : undefined
+              }
+            >
+              {dropActive && (
+                <div className={styles.noteText}>
+                  Drop folder to register it as a local Git repository.
+                </div>
+              )}
+
               <FolderBrowser
                 key={targetNodeId ?? "default"}
                 nodeId={targetNodeId}
@@ -390,6 +439,26 @@ export function AddRepoDialog({
                 <Dialog.Close className={ui.btn} disabled={busy}>
                   Cancel
                 </Dialog.Close>
+                {canUseNativeLocalPicker && (
+                  <button
+                    type="button"
+                    className={ui.btn}
+                    disabled={busy}
+                    onClick={() => {
+                      void host
+                        .pickLocalDirectory?.({ title: "Select Git repository folder" })
+                        .then((picked) => {
+                          if (picked) void addLocalPath(picked);
+                        })
+                        .catch((err: unknown) => {
+                          setError(err instanceof Error ? err.message : String(err));
+                        });
+                    }}
+                  >
+                    <FolderOpen size={13} />
+                    Choose folder…
+                  </button>
+                )}
                 <button
                   type="button"
                   className={`${ui.btn} ${ui.btnPrimary}`}

@@ -1,34 +1,23 @@
-import { createReadStream, existsSync, type FSWatcher, statSync, watch } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { copyFileSync, existsSync, type FSWatcher, watch } from "node:fs";
 import type { Server as HttpServer } from "node:http";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
-import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
-import { discoverHostAddresses } from "@vael/node";
 import {
-  AgentConfigInputSchema,
   type AgentSetupProgress,
-  AttachmentSourceSchema,
   type AuthSessionState,
-  BatchDiscardAttachmentsInputSchema,
   BOT_API,
   BRAND,
   BrowseDirectoryInputSchema,
   CloneRepoInputSchema,
   CloseTaskInputSchema,
-  ConnectNodeInputSchema,
-  CreateHubPairingCodeInputSchema,
   CreateRepoInputSchema,
   CreateTaskInputSchema,
-  CreateTerminalInputSchema,
   DeleteTaskInputSchema,
-  EnqueueMessageInputSchema,
-  ExchangeHubPairingCodeInputSchema,
-  GlobalSettingsSchema,
   HUB_CAPABILITIES,
+  type HubBundleImportResponse,
   type HubTlsStatus,
   INTEGRATION_API,
   isProtocolCompatible,
@@ -41,57 +30,41 @@ import {
   MountTaskRepoInputSchema,
   type NodeConnectionMode,
   type NodeDescriptor,
-  NodeDrainRequestSchema,
   type NodeExecutor,
   type NodeManagedRunSummary,
   NodeMcpProxyRequestSchema,
   type NodeMcpProxyResponse,
-  NodeProxyTestInputSchema,
-  NodeSelfUpdateRequestSchema,
   type NodeTerminalExitEvent,
   type NodeTerminalOutputEvent,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
   PROTOCOL_VERSION,
-  ProbeNodeEndpointsInputSchema,
-  PublishArtifactInputSchema,
-  PushSubscribeInputSchema,
-  PushUnsubscribeInputSchema,
   ReadTaskFileInputSchema,
-  RegisterRepoInputSchema,
-  RelayAuthCallbackInputSchema,
-  RequestDecisionInputSchema,
-  RespondAuthElicitationInputSchema,
   RespondDecisionInputSchema,
-  RespondPermissionInputSchema,
-  RetargetTaskMountInputSchema,
-  RewindRunInputSchema,
-  SeekCounselInputSchema,
-  StartAgentAuthInputSchema,
-  StartReviewInputSchema,
   StartRunInputSchema,
-  SteerTaskInputSchema,
   TaskStatusSchema,
-  UpdateNodeInputSchema,
-  UpdateQueuedMessageInputSchema,
-  UpdateRepoInputSchema,
-  UpdateRunPermissionModeInputSchema,
   type UpdateStrategy,
   UpdateTaskInputSchema,
-  UpsertAgentProfileInputSchema,
   VaelError,
-  WaitRunsInputSchema,
 } from "@vael/shared";
 import { Hono } from "hono";
 import { type RawData, type WebSocket, WebSocketServer } from "ws";
 import { ZodError } from "zod";
-import { isInlineSafeMimeType, parseByteRangeHeader } from "./attachments.js";
 import { registerBotRoutes } from "./bot-routes.js";
 import { ClientEventSync, type HelloParams, isDetailEvent } from "./client-event-sync.js";
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
+import { importHubBundle, parseAndVerifyHubBundle } from "./hub-migration.js";
 import { registerIntegrationAdmin, registerIntegrationRoutes } from "./integration-routes.js";
 import { HubOutboundNodeManager } from "./outbound-node-manager.js";
 import { RemoteWsNodeExecutor } from "./remote-node.js";
+import { registerAttachmentRoutes } from "./routes/attachments.js";
+import type { ServerRouteContext } from "./routes/context.js";
+import { registerMcpRoutes } from "./routes/mcp.js";
+import { registerNodesAndAgentsRoutes } from "./routes/nodes-agents.js";
+import { registerStaticWebRoutes } from "./routes/static-web.js";
+import { registerSystemRoutes } from "./routes/system.js";
+import { registerTasksAndReposRoutes } from "./routes/tasks-repos.js";
+import { HubHandoffService } from "./services/hub-handoff-service.js";
 import { UpdateService } from "./services/update-service.js";
 import {
   type DaemonTlsPaths,
@@ -118,24 +91,6 @@ export interface VaelServerOptions {
   tls?: DaemonTlsPaths;
 }
 
-const MIME_TYPES: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".webmanifest": "application/manifest+json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-  ".ico": "image/x-icon",
-  ".woff": "font/woff",
-  ".woff2": "font/woff2",
-  ".wasm": "application/wasm",
-};
-
 function defaultWebDistDir(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const bundledWebDir = path.resolve(here, "../web");
@@ -145,25 +100,9 @@ function defaultWebDistDir(): string {
   return path.resolve(here, "../../web/dist");
 }
 
-function buildSafeContentDisposition(
-  disposition: "inline" | "attachment",
-  filename: string,
-): string {
-  const asciiFallback =
-    filename
-      .replace(/[^\x20-\x7e]/g, "_")
-      .replace(/["\\]/g, "_")
-      .trim() || "attachment";
-  const encoded = encodeURIComponent(filename).replace(
-    /[!'()*]/g,
-    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
-  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
-}
-
 export class VaelServer {
   readonly app: Hono;
-  readonly controlPlane: VaelControlPlane;
+  controlPlane: VaelControlPlane;
   private readonly host: string;
   private readonly port: number;
   private readonly authToken?: string;
@@ -177,6 +116,8 @@ export class VaelServer {
   private tlsWatchers: FSWatcher[] = [];
   private tlsReloadTimer: NodeJS.Timeout | null = null;
   private httpServer: HttpServer | https.Server | null = null;
+  private boundUrl: string | null = null;
+  private hubCertificate?: string;
   private wss: WebSocketServer | null = null;
   private unsubscribeEvents: (() => void) | null = null;
   private unsubscribeTransient: (() => void) | null = null;
@@ -187,6 +128,8 @@ export class VaelServer {
   private readonly clientSync: ClientEventSync;
   private readonly outboundNodes: HubOutboundNodeManager;
   private readonly updateService: UpdateService;
+  private readonly hubHandoff: HubHandoffService;
+  private reloadingControlPlane = false;
 
   get appVersion(): string {
     return this.updateService.appVersion;
@@ -195,9 +138,15 @@ export class VaelServer {
 
   constructor(controlPlane: VaelControlPlane, options: VaelServerOptions = {}) {
     this.controlPlane = controlPlane;
-    this.clientSync = new ClientEventSync(controlPlane, {
-      helloGraceMs: options.helloGraceMs,
-    });
+    this.clientSync = new ClientEventSync(
+      {
+        getLatestEventSeq: () => this.controlPlane.getLatestEventSeq(),
+        listEvents: (opts) => this.controlPlane.listEvents(opts),
+      },
+      {
+        helloGraceMs: options.helloGraceMs,
+      },
+    );
     this.host = options.host ?? "127.0.0.1";
     this.port = options.port ?? BRAND.defaultHubPort;
     this.authToken = options.authToken;
@@ -212,8 +161,43 @@ export class VaelServer {
         dataDir: controlPlane.dataDir,
         webDistDir: this.webDistDir,
         disableAutoCheck: options.disableAutoUpdateCheck,
-        getProxyConfig: () => controlPlane.getLocalNodeProxyConfig(),
+        getProxyConfig: () => this.controlPlane.getLocalNodeProxyConfig(),
       });
+    this.hubHandoff = new HubHandoffService({
+      getControlPlane: () => this.controlPlane,
+      getListenInfo: () => {
+        const addr = this.httpServer?.address();
+        const listenPort =
+          addr && typeof addr === "object" && typeof addr.port === "number" ? addr.port : this.port;
+        return {
+          host: this.host,
+          port: listenPort,
+          tlsEnabled: this.tlsStatus.enabled,
+          boundUrl: this.boundUrl,
+        };
+      },
+      onMigratedOut: (migrated) => {
+        this.controlPlane.bots.stop();
+        this.outboundNodes.stopAll();
+        if (migrated.targetNodeId) {
+          const promotedNodeWs = this.wsNodeById.get(migrated.targetNodeId);
+          if (promotedNodeWs) {
+            try {
+              promotedNodeWs.close(4003, "Promoted to Hub");
+            } catch {
+              promotedNodeWs.terminate();
+            }
+          }
+        }
+        this.broadcastTransientToClients("vael.hubMigrated", { migrated });
+      },
+      onClearedMigration: () => {
+        if (this.httpServer) {
+          this.startHubConnections();
+        }
+        this.broadcastTransientToClients("vael.hubMigrated", { migrated: null });
+      },
+    });
     this.outboundNodes = new HubOutboundNodeManager({
       listLinks: () => this.controlPlane.listOutboundNodeLinks(),
       getLink: (nodeId) => this.controlPlane.getOutboundNodeLink(nodeId),
@@ -272,12 +256,39 @@ export class VaelServer {
 
   private buildHttpApp(): Hono {
     const app = new Hono();
+    const server = this;
 
-    registerIntegrationRoutes(app, this.controlPlane.integrations, this.authToken);
+    const routeCtx: ServerRouteContext = {
+      get controlPlane() {
+        return server.controlPlane;
+      },
+      host: this.host,
+      port: this.port,
+      webDistDir: this.webDistDir,
+      updateService: this.updateService,
+      hubHandoff: this.hubHandoff,
+      outboundNodes: this.outboundNodes,
+      wsNodeById: this.wsNodeById,
+      pairExchangeAttempts: this.pairExchangeAttempts,
+      getListenPort: () => {
+        const addr = this.httpServer?.address();
+        return addr && typeof addr === "object" && typeof addr.port === "number"
+          ? addr.port
+          : this.port;
+      },
+      isTlsEnabled: () => this.tlsStatus.enabled,
+      getTlsStatus: () => this.getTlsStatus(),
+      reloadTlsCertificate: () => this.reloadTlsCertificate(),
+      importAndReloadHubBundle: (buf, opts) => this.importAndReloadHubBundle(buf, opts),
+      authenticateMcpHeader: (header, opts) => this.authenticateMcpHeader(header, opts),
+    };
+
+    registerIntegrationRoutes(app, routeCtx, this.authToken);
 
     // User/Client API auth (MCP endpoints use their own run-scoped token; /api/auth/status is
     // an unauthenticated probe returning only booleans so browsers can render the Auth Gate;
-    // /api/nodes/pair-exchange authenticates via a single-use Hub pairing code).
+    // /api/nodes/pair-exchange authenticates via a single-use Hub pairing code;
+    // /api/system/hub-bundle/import may authenticate via a single-use X-Vael-Handoff-Code header).
     app.use("/api/*", async (c, next) => {
       if (
         c.req.path.startsWith("/api/mcp/") ||
@@ -287,17 +298,37 @@ export class VaelServer {
         await next();
         return;
       }
+      const hasHandoffCodeHeader =
+        c.req.path === "/api/system/hub-bundle/import" &&
+        Boolean(c.req.header("x-vael-handoff-code")?.trim());
       if (
+        !hasHandoffCodeHeader &&
         this.authToken &&
         !constantTimeEquals(parseBearerToken(c.req.header("authorization")), this.authToken)
       ) {
         return c.json({ error: { code: "UNAUTHORIZED", message: "Invalid auth token" } }, 401);
       }
+      const migrated = this.hubHandoff.getMigratedState();
+      if (
+        migrated &&
+        !this.hubHandoff.isHttpRequestAllowedWhileMigrated(c.req.method, c.req.path)
+      ) {
+        return c.json(
+          {
+            error: {
+              code: "CONFLICT",
+              message: `This Hub was migrated to ${migrated.migratedToUrl}. Open the new Hub or unlock this Hub in Settings → General to resume writing here.`,
+              details: { migrated },
+            },
+          },
+          409,
+        );
+      }
       await next();
     });
 
-    registerIntegrationAdmin(app, this.controlPlane.integrations, this.authToken);
-    registerBotRoutes(app, this.controlPlane.bots, Boolean(this.authToken));
+    registerIntegrationAdmin(app, routeCtx, this.authToken);
+    registerBotRoutes(app, routeCtx, Boolean(this.authToken));
 
     app.get("/api/auth/status", (c) => {
       const authRequired = Boolean(this.authToken);
@@ -367,1217 +398,12 @@ export class VaelServer {
       );
     });
 
-    app.get("/health", (c) => {
-      return c.json({
-        ok: true,
-        pid: process.pid,
-        appVersion: this.updateService.appVersion,
-        protocolVersion: PROTOCOL_VERSION,
-        minProtocolVersion: MIN_PROTOCOL_VERSION,
-        webBuildHash: this.updateService.currentWebBuildHash,
-        hubCapabilities: [...HUB_CAPABILITIES],
-        tls: { enabled: this.tlsStatus.enabled },
-        ...this.controlPlane.getRuntimeHealth(),
-      });
-    });
-
-    // --- Native TLS Status & Zero-Downtime Reload ---
-    app.get("/api/system/tls", (c) => {
-      return c.json({ tls: this.getTlsStatus() });
-    });
-
-    app.post("/api/system/tls/reload", async (c) => {
-      const tls = await this.reloadTlsCertificate();
-      return c.json({ tls });
-    });
-
-    // --- System Version & Self-Update ---
-    app.get("/api/system/update", (c) => {
-      return c.json({ update: this.updateService.getStatus() });
-    });
-
-    app.post("/api/system/update/check", async (c) => {
-      const update = await this.updateService.checkNow();
-      return c.json({ update });
-    });
-
-    app.post("/api/system/update/apply", async (c) => {
-      const raw = (await c.req.json().catch(() => ({}))) as {
-        targetVersion?: unknown;
-        force?: unknown;
-      };
-      const health = this.controlPlane.getRuntimeHealth();
-      const result = this.updateService.applyHubUpdate({
-        targetVersion: typeof raw.targetVersion === "string" ? raw.targetVersion : undefined,
-        force: raw.force === true,
-        activeRuns: health.activeRuns,
-        mode: health.mode,
-      });
-      return c.json({ result });
-    });
-
-    // --- Settings & ACP Agent Catalog ---
-    app.get("/api/settings", (c) => c.json({ settings: this.controlPlane.getSettings() }));
-
-    app.put("/api/settings", async (c) => {
-      const raw = await c.req.json();
-      const body = GlobalSettingsSchema.omit({ leadOnboarding: true }).partial().parse(raw);
-      // Zod applies schema defaults to missing optional keys. Only persist the
-      // fields the client sent, so saving a preference cannot reset the lead.
-      const patch = Object.fromEntries(
-        Object.entries(body).filter(([key]) => Object.hasOwn(raw, key)),
-      );
-      const settings = this.controlPlane.updateSettings(patch);
-      return c.json({ settings });
-    });
-
-    app.post("/api/settings/undo-auto-lead", (c) =>
-      c.json({ settings: this.controlPlane.undoAutomaticLead() }),
-    );
-
-    // --- Web Push (PWA Background Notifications) ---
-    app.get("/api/push/status", (c) => {
-      const endpoint = c.req.query("endpoint") || undefined;
-      return c.json(this.controlPlane.getPushStatus(endpoint));
-    });
-
-    app.post("/api/push/subscribe", async (c) => {
-      const body = PushSubscribeInputSchema.parse(await c.req.json());
-      const ua = c.req.header("user-agent") ?? "";
-      const subscription = this.controlPlane.subscribePush(body, ua);
-      return c.json({ subscription, status: this.controlPlane.getPushStatus(body.endpoint) }, 201);
-    });
-
-    app.post("/api/push/unsubscribe", async (c) => {
-      const body = PushUnsubscribeInputSchema.parse(await c.req.json());
-      const res = this.controlPlane.unsubscribePush(body.endpoint);
-      return c.json({ ...res, status: this.controlPlane.getPushStatus() });
-    });
-
-    app.post("/api/push/test", async (c) => {
-      const result = await this.controlPlane.sendTestPush();
-      return c.json({ result });
-    });
-
-    app.get("/api/orchestrator/preview", async (c) => {
-      const preview = await this.controlPlane.getOrchestratorPreview();
-      return c.json({ preview });
-    });
-
-    app.get("/api/orchestrator/stats", (c) => {
-      const days = Number(c.req.query("days"));
-      const stats = this.controlPlane.getOrchestratorStats(
-        Number.isFinite(days) && days > 0 ? days : undefined,
-      );
-      return c.json({ stats });
-    });
-
-    app.get("/api/nodes", (c) => c.json({ nodes: this.controlPlane.listNodes() }));
-
-    app.get("/api/hub/addresses", async (c) => {
-      const addr = this.httpServer?.address();
-      const listenPort =
-        addr && typeof addr === "object" && typeof addr.port === "number" ? addr.port : this.port;
-      const discovered = await discoverHostAddresses({
-        boundHost: this.host,
-        port: listenPort,
-        protocol: this.tlsStatus.enabled ? "https" : "http",
-      });
-      return c.json({
-        listenHost: this.host,
-        listenPort,
-        loopbackOnly: discovered.loopbackOnly,
-        candidates: discovered.candidates,
-        skippedInterfaces: discovered.skippedInterfaces,
-      });
-    });
-
-    app.post("/api/nodes/probe", async (c) => {
-      const body = ProbeNodeEndpointsInputSchema.parse(await c.req.json());
-      const result = await this.controlPlane.probeNodeEndpoints(body);
-      return c.json(result, 200);
-    });
-
-    app.post("/api/nodes/connect", async (c) => {
-      const body = ConnectNodeInputSchema.parse(await c.req.json());
-      const paired = await this.controlPlane.connectRemoteNode(body);
-      await this.outboundNodes.connectNode(
-        {
-          nodeId: paired.node.id,
-          endpointUrl: paired.endpointUrl,
-          outboundToken: paired.outboundToken,
-        },
-        { waitConnectedMs: 3_500 },
-      );
-      const latest = this.controlPlane.getNode(paired.node.id);
-      return c.json({ node: latest }, 201);
-    });
-
-    app.post("/api/nodes/pairing-codes", async (c) => {
-      const body = CreateHubPairingCodeInputSchema.parse(await c.req.json().catch(() => ({})));
-      const pairingCode = this.controlPlane.issueHubPairingCode(body.ttlSeconds);
-      return c.json({ pairingCode }, 201);
-    });
-
-    app.post("/api/nodes/pair-exchange", async (c) => {
-      const now = Date.now();
-      while (
-        this.pairExchangeAttempts.length > 0 &&
-        (this.pairExchangeAttempts[0] ?? 0) < now - 60_000
-      ) {
-        this.pairExchangeAttempts.shift();
-      }
-      if (this.pairExchangeAttempts.length >= 15) {
-        throw new VaelError(
-          "UNAUTHORIZED",
-          "Too many pairing attempts; wait a moment and try again.",
-        );
-      }
-      this.pairExchangeAttempts.push(now);
-      const body = ExchangeHubPairingCodeInputSchema.parse(await c.req.json());
-      const result = this.controlPlane.exchangeHubPairingCode(body);
-      return c.json(result, 200);
-    });
-
-    app.patch("/api/nodes/:id", async (c) => {
-      const nodeId = c.req.param("id");
-      const body = UpdateNodeInputSchema.parse(await c.req.json());
-      const { endpointChanged } = this.controlPlane.updateNode(nodeId, body);
-      if (endpointChanged) {
-        await this.outboundNodes.reconnectNode(nodeId, { waitConnectedMs: 2_500 });
-      }
-      return c.json({ node: this.controlPlane.getNode(nodeId) });
-    });
-
-    app.post("/api/nodes/:id/proxy/test", async (c) => {
-      const nodeId = c.req.param("id");
-      const body = NodeProxyTestInputSchema.parse(await c.req.json().catch(() => ({})));
-      const result = await this.controlPlane.testNodeProxy(nodeId, body);
-      return c.json({ result });
-    });
-
-    app.post("/api/nodes/:id/reconnect", async (c) => {
-      const nodeId = c.req.param("id");
-      const link = this.controlPlane.getOutboundNodeLink(nodeId);
-      if (!link) {
-        throw new VaelError(
-          "VALIDATION_ERROR",
-          "Only direct-link (hub_outbound) machines can be reconnected from the hub",
-        );
-      }
-      await this.outboundNodes.connectNode(link, { waitConnectedMs: 3_500 });
-      return c.json({ node: this.controlPlane.getNode(nodeId) });
-    });
-
-    app.delete("/api/nodes/:id", async (c) => {
-      const nodeId = c.req.param("id");
-      const unpaired = this.controlPlane.unpairNode(nodeId);
-      this.outboundNodes.disconnectNode(nodeId);
-      const existingSock = this.wsNodeById.get(nodeId);
-      if (existingSock) {
-        this.wsNodeById.delete(nodeId);
-        try {
-          existingSock.close(4003, "Node unpaired");
-        } catch {
-          existingSock.terminate();
-        }
-      }
-      if (unpaired.endpointUrl && unpaired.outboundToken) {
-        // Best-effort notify remote node server so it clears its hub binding cleanly
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 4_000);
-        timer.unref();
-        void fetch(`${unpaired.endpointUrl}/unpair`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${unpaired.outboundToken}` },
-          signal: controller.signal,
-        })
-          .catch(() => {})
-          .finally(() => clearTimeout(timer));
-      }
-      return c.json({ removed: true, id: nodeId });
-    });
-
-    app.post("/api/nodes/:id/drain", async (c) => {
-      const body = NodeDrainRequestSchema.parse(await c.req.json().catch(() => ({})));
-      const result = await this.controlPlane.drainNode(c.req.param("id"), body);
-      return c.json({ result });
-    });
-
-    app.post("/api/nodes/:id/update", async (c) => {
-      const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-      const status = this.updateService.getStatus();
-      const body = NodeSelfUpdateRequestSchema.parse({
-        targetVersion: raw.targetVersion ?? status.latestVersion ?? status.currentVersion,
-        registryUrl: raw.registryUrl ?? status.registryUrl,
-        waitForIdle: raw.waitForIdle ?? true,
-      });
-      const result = await this.controlPlane.updateRemoteNode(c.req.param("id"), body);
-      return c.json({ result });
-    });
-
-    app.get("/api/agents", async (c) => {
-      const refresh = c.req.query("refresh") === "true";
-      const nodeId = c.req.query("nodeId");
-      const agents = await this.controlPlane.listAgents({ nodeId, refreshRegistry: refresh });
-      return c.json({ agents });
-    });
-
-    app.get("/api/agents/setup-progress", (c) => {
-      const nodeId = c.req.query("nodeId") || undefined;
-      return c.json({ progress: this.controlPlane.listActiveAgentSetupProgress(nodeId) });
-    });
-
-    app.post("/api/agents/:id/install", async (c) => {
-      const agentId = c.req.param("id");
-      const nodeId = c.req.query("nodeId");
-      if (c.req.query("async") === "true") {
-        void this.controlPlane.installAgent(agentId, nodeId).catch((err) => {
-          this.controlPlane.logger.warn({ err, agentId, nodeId }, "Async agent install ended");
-        });
-        return c.json({ accepted: true, agentId }, 202);
-      }
-      const result = await this.controlPlane.installAgent(agentId, nodeId);
-      return c.json({ result });
-    });
-
-    app.post("/api/agents/:id/probe", async (c) => {
-      const nodeId = c.req.query("nodeId");
-      const result = await this.controlPlane.probeAgent(c.req.param("id"), nodeId);
-      return c.json({ result });
-    });
-
-    app.post("/api/agents/:id/setup", async (c) => {
-      const agentId = c.req.param("id");
-      const nodeId = c.req.query("nodeId");
-      if (c.req.query("async") === "true") {
-        void this.controlPlane.setupAgent(agentId, nodeId).catch((err) => {
-          this.controlPlane.logger.warn({ err, agentId, nodeId }, "Async agent setup ended");
-        });
-        return c.json({ accepted: true, agentId }, 202);
-      }
-      const result = await this.controlPlane.setupAgent(agentId, nodeId);
-      return c.json({ result });
-    });
-
-    app.post("/api/agents/:id/setup/cancel", async (c) => {
-      const nodeId = c.req.query("nodeId");
-      const result = await this.controlPlane.cancelAgentSetup(c.req.param("id"), nodeId);
-      return c.json({ result });
-    });
-
-    app.post("/api/agents/:id/auth/start", async (c) => {
-      const body = StartAgentAuthInputSchema.parse(await c.req.json());
-      const session = await this.controlPlane.startAgentAuth(c.req.param("id"), body);
-      return c.json({ session });
-    });
-
-    app.get("/api/agents/auth/:sessionId", (c) => {
-      const session = this.controlPlane.getAuthSession(c.req.param("sessionId"));
-      return c.json({ session });
-    });
-
-    app.post("/api/agents/auth/:sessionId/respond", async (c) => {
-      const body = RespondAuthElicitationInputSchema.parse(await c.req.json());
-      const session = await this.controlPlane.respondAgentAuth(c.req.param("sessionId"), body);
-      return c.json({ session });
-    });
-
-    app.post("/api/agents/auth/:sessionId/relay-callback", async (c) => {
-      const body = RelayAuthCallbackInputSchema.parse(await c.req.json());
-      const relayed = await this.controlPlane.relayAgentAuthCallback(
-        c.req.param("sessionId"),
-        body,
-      );
-      return c.json(relayed);
-    });
-
-    app.post("/api/agents/auth/:sessionId/cancel", async (c) => {
-      const session = await this.controlPlane.cancelAgentAuth(c.req.param("sessionId"));
-      return c.json({ session });
-    });
-
-    app.post("/api/agents/:id/auth/logout", async (c) => {
-      const nodeId = c.req.query("nodeId");
-      const result = await this.controlPlane.logoutAgent(c.req.param("id"), nodeId);
-      return c.json({ result });
-    });
-
-    app.put("/api/agents/:id/config", async (c) => {
-      const body = AgentConfigInputSchema.parse(await c.req.json());
-      const result = this.controlPlane.configureAgent(c.req.param("id"), body);
-      return c.json({ result });
-    });
-
-    app.delete("/api/agents/:id/config", (c) => {
-      const nodeId = c.req.query("nodeId");
-      const result = this.controlPlane.unconfigureAgent(c.req.param("id"), nodeId);
-      return c.json({ result });
-    });
-
-    // --- Agent Profiles (Universal Models Orchestrator) ---
-    app.get("/api/profiles", (c) => {
-      const enabledOnly = c.req.query("enabledOnly") === "true";
-      return c.json({ profiles: this.controlPlane.listProfiles({ enabledOnly }) });
-    });
-
-    app.post("/api/profiles", async (c) => {
-      const body = UpsertAgentProfileInputSchema.parse(await c.req.json());
-      const profile = this.controlPlane.upsertProfile(body);
-      return c.json({ profile }, 201);
-    });
-
-    app.put("/api/profiles/:id", async (c) => {
-      const body = UpsertAgentProfileInputSchema.parse({
-        ...(await c.req.json()),
-        id: c.req.param("id"),
-      });
-      const profile = this.controlPlane.upsertProfile(body);
-      return c.json({ profile });
-    });
-
-    app.delete("/api/profiles/:id", (c) => {
-      const result = this.controlPlane.deleteProfile(c.req.param("id"));
-      return c.json(result);
-    });
-
-    // --- Inbox ---
-    app.get("/api/inbox", (c) => c.json({ inbox: this.controlPlane.getInbox() }));
-
-    // --- Global Skills ---
-    app.get("/api/skills", async (c) => {
-      const nodeId = c.req.query("nodeId") ?? undefined;
-      const skills = await this.controlPlane.listGlobalSkills(nodeId);
-      return c.json({ skills });
-    });
-
-    // --- Filesystem Browser ---
-    app.post("/api/fs/browse", async (c) => {
-      const body = BrowseDirectoryInputSchema.parse(await c.req.json().catch(() => ({})));
-      const result = await this.controlPlane.browseNodeDirectory(body);
-      return c.json(result);
-    });
-
-    // --- Repos ---
-    app.get("/api/repos", (c) => {
-      const q = c.req.query("q");
-      return c.json({ repos: this.controlPlane.listRepos(q) });
-    });
-
-    app.post("/api/repos", async (c) => {
-      const body = RegisterRepoInputSchema.parse(await c.req.json());
-      const repo = await this.controlPlane.registerLocalOrRemoteRepo(body);
-      return c.json({ repo }, 201);
-    });
-
-    app.post("/api/repos/clone", async (c) => {
-      const body = CloneRepoInputSchema.parse(await c.req.json());
-      const repo = await this.controlPlane.cloneAndRegisterRepo(body);
-      return c.json({ repo }, 201);
-    });
-
-    app.post("/api/repos/create", async (c) => {
-      const body = CreateRepoInputSchema.parse(await c.req.json());
-      const repo = await this.controlPlane.createAndRegisterRepo(body);
-      return c.json({ repo }, 201);
-    });
-
-    app.get("/api/repos/:id/refs", async (c) => {
-      const fetchRemote = c.req.query("fetch") === "true" || c.req.query("fetch") === "1";
-      const nodeId = c.req.query("nodeId") || undefined;
-      const excludeTaskId = c.req.query("excludeTaskId") || undefined;
-      const result = await this.controlPlane.listRepoRefs(c.req.param("id"), {
-        nodeId,
-        fetchRemote,
-        excludeTaskId,
-      });
-      return c.json(result);
-    });
-
-    app.patch("/api/repos/:id", async (c) => {
-      const body = UpdateRepoInputSchema.parse(await c.req.json());
-      const repo = this.controlPlane.updateRepo(c.req.param("id"), body);
-      return c.json({ repo });
-    });
-
-    app.delete("/api/repos/:id", (c) => {
-      const result = this.controlPlane.deleteRepo(c.req.param("id"));
-      return c.json(result);
-    });
-
-    // --- M8: Repo Co-change Edges ---
-    app.get("/api/repo-edges", (c) => {
-      const repo = c.req.query("repo");
-      return c.json({ edges: this.controlPlane.listRepoEdges(repo) });
-    });
-
-    // --- Tasks ---
-    app.get("/api/tasks", (c) => {
-      const rawStatus = c.req.query("status");
-      const status = rawStatus ? TaskStatusSchema.parse(rawStatus) : undefined;
-      const summary = c.req.query("summary") === "true";
-      return c.json({
-        tasks: this.controlPlane.listTasks(status, { summary }),
-        ...(summary ? { hasBotConnections: this.controlPlane.bots.hasConnections() } : {}),
-      });
-    });
-
-    app.post("/api/tasks", async (c) => {
-      const body = CreateTaskInputSchema.parse(await c.req.json());
-      const task = await this.controlPlane.createTask(body);
-      return c.json({ task }, 201);
-    });
-
-    app.get("/api/tasks/:id", (c) => {
-      const rawLimit = c.req.query("runLimit");
-      const parsedLimit = rawLimit !== undefined ? Number(rawLimit) : undefined;
-      const runLimit =
-        parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0
-          ? parsedLimit
-          : undefined;
-      const includeRunIndex = c.req.query("includeRunIndex") === "true" || runLimit !== undefined;
-      const targetRunId = (c.req.query("targetRunId") ?? "").trim() || undefined;
-      const task = this.controlPlane.getTask(c.req.param("id"), {
-        runLimit,
-        includeRunIndex,
-        targetRunId,
-      });
-      return c.json({ task });
-    });
-
-    app.patch("/api/tasks/:id", async (c) => {
-      const body = UpdateTaskInputSchema.parse(await c.req.json());
-      const task = this.controlPlane.updateTask(c.req.param("id"), body);
-      return c.json({ task });
-    });
-
-    app.post("/api/tasks/:id/regenerate-title", async (c) => {
-      const result = await this.controlPlane.regenerateTaskTitle(c.req.param("id"));
-      return c.json(result);
-    });
-
-    app.get("/api/tasks/:id/diff", async (c) => {
-      const diffs = await this.controlPlane.getTaskDiff(c.req.param("id"));
-      return c.json({ diffs });
-    });
-
-    app.get("/api/tasks/:id/git-status", async (c) => {
-      const statuses = await this.controlPlane.getTaskGitStatus(c.req.param("id"));
-      return c.json({ statuses });
-    });
-
-    app.get("/api/permissions", (c) => {
-      const taskId = c.req.query("taskId");
-      return c.json({ permissions: this.controlPlane.listPendingPermissions(taskId) });
-    });
-
-    app.post("/api/runs/:runId/permissions/:requestId/respond", async (c) => {
-      const body = RespondPermissionInputSchema.parse(await c.req.json());
-      const result = await this.controlPlane.respondRunPermission(
-        c.req.param("runId"),
-        c.req.param("requestId"),
-        body,
-      );
-      return c.json(result);
-    });
-
-    app.patch("/api/runs/:runId/permission-mode", async (c) => {
-      const body = UpdateRunPermissionModeInputSchema.parse(await c.req.json());
-      const result = await this.controlPlane.updateRunPermissionMode(c.req.param("runId"), body);
-      return c.json(result);
-    });
-
-    app.post("/api/tasks/:id/mounts", async (c) => {
-      const body = MountTaskRepoInputSchema.parse(await c.req.json());
-      const detailed = await this.controlPlane.mountTaskRepoDetailed(c.req.param("id"), body);
-      return c.json(detailed, 201);
-    });
-
-    app.post("/api/tasks/:id/mounts/:slug/retarget", async (c) => {
-      const body = RetargetTaskMountInputSchema.parse(await c.req.json());
-      const result = await this.controlPlane.retargetTaskMount(
-        c.req.param("id"),
-        c.req.param("slug"),
-        body,
-      );
-      return c.json(result);
-    });
-
-    app.delete("/api/tasks/:id/mounts/:slug", async (c) => {
-      const deleteBranch = c.req.query("deleteBranch") === "true";
-      await this.controlPlane.unmountTaskRepo(c.req.param("id"), c.req.param("slug"), deleteBranch);
-      return c.json({ ok: true });
-    });
-
-    app.post("/api/tasks/:id/close", async (c) => {
-      const body = CloseTaskInputSchema.parse(await c.req.json());
-      const task = await this.controlPlane.closeTask(c.req.param("id"), body);
-      return c.json({ task });
-    });
-
-    app.post("/api/tasks/:id/reopen", async (c) => {
-      const result = await this.controlPlane.reopenTask(c.req.param("id"));
-      return c.json(result);
-    });
-
-    app.delete("/api/tasks/:id", async (c) => {
-      const rawBody = await c.req.json().catch(() => ({}));
-      const body = DeleteTaskInputSchema.parse(rawBody);
-      const result = await this.controlPlane.deleteTask(c.req.param("id"), body);
-      return c.json(result);
-    });
-
-    app.post("/api/tasks/:id/files/list", async (c) => {
-      const body = ListTaskFilesInputSchema.parse(await c.req.json().catch(() => ({})));
-      const result = await this.controlPlane.listTaskFiles(c.req.param("id"), body);
-      return c.json(result);
-    });
-
-    app.post("/api/tasks/:id/files/read", async (c) => {
-      const body = ReadTaskFileInputSchema.parse(await c.req.json());
-      const file = await this.controlPlane.readTaskFile(c.req.param("id"), body);
-      return c.json({ file });
-    });
-
-    app.get("/api/tasks/:id/files/raw", async (c) => {
-      const filePath = c.req.query("path")?.trim() ?? "";
-      if (!filePath) {
-        throw new VaelError("VALIDATION_ERROR", "Query parameter 'path' is required");
-      }
-      const nodeId = c.req.query("nodeId")?.trim() || undefined;
-      const forceDownload = c.req.query("download") === "1" || c.req.query("download") === "true";
-      const ifNoneMatch = forceDownload ? undefined : (c.req.header("if-none-match") ?? undefined);
-      const result = await this.controlPlane.readTaskFileRaw(c.req.param("id"), {
-        filePath,
-        nodeId,
-        maxBytes: forceDownload ? 100_000_000 : undefined,
-        ifNoneMatch,
-      });
-
-      const headers: Record<string, string> = {
-        ETag: result.etag,
-        "Cache-Control": "private, no-cache",
-        "X-Content-Type-Options": "nosniff",
-        "Content-Security-Policy":
-          "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
-        "X-Vael-Display-Path": encodeURIComponent(result.displayPath),
-        "X-Vael-Size-Bytes": String(result.sizeBytes),
-      };
-      if (result.mountSlug) {
-        headers["X-Vael-Mount-Slug"] = encodeURIComponent(result.mountSlug);
-      }
-      if (result.repoRelativePath) {
-        headers["X-Vael-Repo-Relative-Path"] = encodeURIComponent(result.repoRelativePath);
-      }
-      if (forceDownload) {
-        headers["Content-Disposition"] = buildSafeContentDisposition(
-          "attachment",
-          path.basename(result.displayPath) || "download",
-        );
-      }
-
-      if (result.notModified) {
-        return new Response(null, { status: 304, headers });
-      }
-
-      headers["Content-Type"] = result.mimeType || "application/octet-stream";
-      headers["Content-Length"] = String(result.sizeBytes);
-
-      if (result.localFilePath) {
-        const stream = Readable.toWeb(createReadStream(result.localFilePath)) as ReadableStream;
-        return new Response(stream, { status: 200, headers });
-      }
-
-      const buf = Buffer.from(result.contentBase64 ?? "", "base64");
-      headers["Content-Length"] = String(buf.byteLength);
-      return new Response(buf, { status: 200, headers });
-    });
-
-    app.get("/api/tasks/:id/terminals", async (c) => {
-      const terminals = await this.controlPlane.listTaskTerminals(c.req.param("id"));
-      return c.json({ terminals });
-    });
-
-    app.post("/api/tasks/:id/terminals", async (c) => {
-      const body = CreateTerminalInputSchema.parse(await c.req.json().catch(() => ({})));
-      const terminal = await this.controlPlane.openTaskTerminal(c.req.param("id"), body);
-      return c.json({ terminal }, 201);
-    });
-
-    app.delete("/api/tasks/:id/terminals/:sessionId", async (c) => {
-      await this.controlPlane.closeTaskTerminal(c.req.param("id"), c.req.param("sessionId"));
-      return c.json({ ok: true });
-    });
-
-    // --- Runs, Decisions & Artifacts (Client API) ---
-    app.get("/api/tasks/:id/runs", (c) => {
-      const beforeRunId = c.req.query("beforeRunId");
-      const upToRunId = c.req.query("upToRunId");
-      const rawLimit = c.req.query("limit");
-      if (beforeRunId || upToRunId || rawLimit !== undefined) {
-        const parsedLimit = rawLimit !== undefined ? Number(rawLimit) : undefined;
-        const page = this.controlPlane.listRunsPage(c.req.param("id"), {
-          beforeRunId: beforeRunId || undefined,
-          upToRunId: upToRunId || undefined,
-          limit:
-            parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : undefined,
-        });
-        return c.json(page);
-      }
-      return c.json({ runs: this.controlPlane.listRuns(c.req.param("id")) });
-    });
-
-    app.post("/api/tasks/:id/runs", async (c) => {
-      const body = StartRunInputSchema.parse(await c.req.json());
-      const run = await this.controlPlane.startRun(c.req.param("id"), body);
-      return c.json({ run }, 201);
-    });
-
-    app.post("/api/tasks/:id/queue", async (c) => {
-      const body = EnqueueMessageInputSchema.parse(await c.req.json());
-      const result = await this.controlPlane.enqueueMessage(c.req.param("id"), body);
-      return c.json(result, 201);
-    });
-
-    app.patch("/api/tasks/:id/queue/:itemId", async (c) => {
-      const body = UpdateQueuedMessageInputSchema.parse(await c.req.json());
-      const task = await this.controlPlane.updateQueuedMessage(
-        c.req.param("id"),
-        c.req.param("itemId"),
-        body,
-      );
-      return c.json({ task });
-    });
-
-    app.delete("/api/tasks/:id/queue/:itemId", async (c) => {
-      const task = await this.controlPlane.deleteQueuedMessage(
-        c.req.param("id"),
-        c.req.param("itemId"),
-      );
-      return c.json({ task });
-    });
-
-    app.delete("/api/tasks/:id/queue", async (c) => {
-      const task = await this.controlPlane.clearQueuedMessages(c.req.param("id"));
-      return c.json({ task });
-    });
-
-    app.post("/api/tasks/:id/queue/:itemId/steer", async (c) => {
-      const result = await this.controlPlane.steerFromQueuedMessage(
-        c.req.param("id"),
-        c.req.param("itemId"),
-      );
-      return c.json(result, 201);
-    });
-
-    app.post("/api/tasks/:id/queue/resume", async (c) => {
-      const result = await this.controlPlane.resumeQueuedMessages(c.req.param("id"));
-      return c.json(result);
-    });
-
-    app.post("/api/tasks/:id/steer", async (c) => {
-      const body = SteerTaskInputSchema.parse(await c.req.json());
-      const result = await this.controlPlane.steerTask(c.req.param("id"), body);
-      return c.json(result, 201);
-    });
-
-    app.post("/api/tasks/:id/reviews", async (c) => {
-      const body = StartReviewInputSchema.parse(await c.req.json());
-      const review = await this.controlPlane.startReview(c.req.param("id"), body);
-      return c.json({ review }, 201);
-    });
-
-    app.post("/api/reviews/:reviewId/hand-to-lead", async (c) => {
-      const review = await this.controlPlane.handReviewToLead(c.req.param("reviewId"));
-      return c.json({ review });
-    });
-
-    app.post("/api/reviews/:reviewId/dismiss", (c) => {
-      const review = this.controlPlane.dismissReview(c.req.param("reviewId"));
-      return c.json({ review });
-    });
-
-    app.get("/api/tasks/:id/counsel/options", async (c) => {
-      const options = await this.controlPlane.getCounselOptions(c.req.param("id"));
-      return c.json({ options });
-    });
-
-    app.post("/api/tasks/:id/counsel", async (c) => {
-      const body = SeekCounselInputSchema.parse(await c.req.json());
-      const counsel = await this.controlPlane.seekCounsel(c.req.param("id"), body);
-      return c.json({ counsel }, 201);
-    });
-
-    app.post("/api/counsel/:counselId/weigh", async (c) => {
-      const counsel = await this.controlPlane.weighCounsel(c.req.param("counselId"));
-      return c.json({ counsel });
-    });
-
-    app.post("/api/counsel/:counselId/dismiss", (c) => {
-      const counsel = this.controlPlane.dismissCounsel(c.req.param("counselId"));
-      return c.json({ counsel });
-    });
-
-    app.get("/api/runs/:runId", (c) => {
-      return c.json({ run: this.controlPlane.getRun(c.req.param("runId")) });
-    });
-
-    app.get("/api/runs/:runId/live", async (c) => {
-      const snapshot = await this.controlPlane.getRunLiveSnapshot(c.req.param("runId"));
-      return c.json({ snapshot });
-    });
-
-    app.post("/api/runs/:runId/cancel", async (c) => {
-      const run = await this.controlPlane.cancelRun(c.req.param("runId"));
-      return c.json({ run });
-    });
-
-    app.post("/api/runs/:runId/retry", async (c) => {
-      const run = await this.controlPlane.retryRun(c.req.param("runId"));
-      return c.json({ run }, 201);
-    });
-
-    app.get("/api/runs/:runId/rewind-preview", async (c) => {
-      const preview = await this.controlPlane.getRunRewindPreview(c.req.param("runId"));
-      return c.json({ preview });
-    });
-
-    app.post("/api/runs/:runId/rewind", async (c) => {
-      const body = RewindRunInputSchema.parse(await c.req.json());
-      const result = await this.controlPlane.rewindFromRun(c.req.param("runId"), body);
-      return c.json(result, 201);
-    });
-
-    app.get("/api/rewinds/:rewindId/undo-preview", async (c) => {
-      const preview = await this.controlPlane.getUndoRewindPreview(c.req.param("rewindId"));
-      return c.json({ preview });
-    });
-
-    app.post("/api/rewinds/:rewindId/undo", async (c) => {
-      const result = await this.controlPlane.undoRewind(c.req.param("rewindId"));
-      return c.json(result);
-    });
-
-    app.post("/api/decisions/:id/respond", async (c) => {
-      const body = RespondDecisionInputSchema.parse(await c.req.json());
-      const result = await this.controlPlane.respondDecision(c.req.param("id"), body);
-      return c.json(result);
-    });
-
-    app.post("/api/tasks/:id/artifacts", async (c) => {
-      const body = PublishArtifactInputSchema.parse(await c.req.json());
-      const artifact = this.controlPlane.publishArtifact(c.req.param("id"), body);
-      return c.json({ artifact }, 201);
-    });
-
-    // --- Run-Scoped MCP Bridge Endpoints (/api/mcp/*) ---
-    app.get("/api/mcp/nodes", (c) => {
-      this.authenticateMcpHeader(c.req.header("authorization"));
-      return c.json({ nodes: this.controlPlane.listNodes() });
-    });
-
-    app.get("/api/mcp/profiles", async (c) => {
-      this.authenticateMcpHeader(c.req.header("authorization"));
-      const caps = await this.controlPlane.listOrchestrationCapabilities();
-      return c.json(caps);
-    });
-
-    app.get("/api/mcp/repos", (c) => {
-      this.authenticateMcpHeader(c.req.header("authorization"));
-      return c.json(this.controlPlane.searchReposWithTopology(c.req.query("q")));
-    });
-
-    app.get("/api/mcp/repos/refs", async (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
-      const repoRef = c.req.query("repoRef");
-      if (!repoRef) {
-        throw new VaelError("VALIDATION_ERROR", "Query parameter 'repoRef' is required");
-      }
-      const fetchRemote = c.req.query("fetch") === "true" || c.req.query("fetch") === "1";
-      const nodeId = c.req.query("nodeId") || undefined;
-      const result = await this.controlPlane.listRepoRefs(repoRef, {
-        nodeId,
-        fetchRemote,
-        excludeTaskId: claims.taskId,
-      });
-      return c.json(result);
-    });
-
-    app.post("/api/mcp/mount-repo", async (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
-      const body = MountTaskRepoInputSchema.parse(await c.req.json());
-      const detailed = await this.controlPlane.mountTaskRepoDetailed(claims.taskId, body, {
-        runId: claims.runId,
-      });
-      return c.json(detailed);
-    });
-
-    app.post("/api/mcp/spawn-run", async (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"), {
-        allowIntegration: true,
-      });
-      const body = StartRunInputSchema.parse({
-        ...(await c.req.json()),
-        parentRunId: claims.runId,
-        triggerKind: "delegation",
-      });
-      const run = this.controlPlane.integrations.turnForRun(claims.runId)
-        ? await this.controlPlane.integrations.spawn(claims, body)
-        : await this.controlPlane.startRun(claims.taskId, body);
-      return c.json({ run }, 201);
-    });
-
-    app.post("/api/mcp/wait-runs", async (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"), {
-        allowIntegration: true,
-      });
-      const body = WaitRunsInputSchema.parse(await c.req.json());
-      this.controlPlane.verifyDispatchFence(claims.runId, claims.dispatchId);
-      const result = this.controlPlane.waitForRuns(claims.taskId, claims.runId, body);
-      return c.json(result);
-    });
-
-    app.get("/api/mcp/runs/:runId", (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
-      const run = this.controlPlane.getRun(c.req.param("runId"));
-      if (run.taskId !== claims.taskId) {
-        throw new VaelError("UNAUTHORIZED", "Cannot inspect a run belonging to another task");
-      }
-      return c.json({ run });
-    });
-
-    app.get("/api/mcp/events", (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
-      const sinceSeq = Number(c.req.query("sinceSeq") ?? "0");
-      const limit = Number(c.req.query("limit") ?? "100");
-      return c.json({
-        events: this.controlPlane.listEvents({
-          taskId: claims.taskId,
-          sinceSeq: Number.isFinite(sinceSeq) ? sinceSeq : 0,
-          limit: Number.isFinite(limit) ? limit : 100,
-        }),
-      });
-    });
-
-    app.get("/api/mcp/tasks", (c) => {
-      this.authenticateMcpHeader(c.req.header("authorization"));
-      const query = c.req.query("q") || undefined;
-      const repoSlug = c.req.query("repo") || undefined;
-      const status = c.req.query("status") || undefined;
-      const limitRaw = c.req.query("limit");
-      const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
-      return c.json(
-        this.controlPlane.listTasksForMcp({
-          query,
-          repoSlug,
-          status,
-          limit: limit !== undefined && Number.isFinite(limit) ? limit : undefined,
-        }),
-      );
-    });
-
-    app.get("/api/mcp/task/history", (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
-      const targetTaskId = c.req.query("taskId")?.trim() || claims.taskId;
-      const runId = c.req.query("runId") || undefined;
-      const rawField = c.req.query("field");
-      const field =
-        rawField === "prompt" ||
-        rawField === "assistant" ||
-        rawField === "tools" ||
-        rawField === "all"
-          ? rawField
-          : undefined;
-      const includeTools =
-        c.req.query("includeTools") === "true" || c.req.query("includeTools") === "1";
-      const textOffsetRaw = c.req.query("textOffset");
-      const maxCharsRaw = c.req.query("maxChars");
-      const limitRaw = c.req.query("limit");
-      const textOffset = textOffsetRaw !== undefined ? Number(textOffsetRaw) : undefined;
-      const maxChars = maxCharsRaw !== undefined ? Number(maxCharsRaw) : undefined;
-      const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
-
-      return c.json(
-        this.controlPlane.readTaskHistory(targetTaskId, {
-          runId,
-          field,
-          includeTools,
-          textOffset:
-            textOffset !== undefined && Number.isFinite(textOffset) ? textOffset : undefined,
-          maxChars: maxChars !== undefined && Number.isFinite(maxChars) ? maxChars : undefined,
-          limit: limit !== undefined && Number.isFinite(limit) ? limit : undefined,
-        }),
-      );
-    });
-
-    app.post("/api/mcp/request-decision", async (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"), {
-        allowIntegration: true,
-      });
-      const body = RequestDecisionInputSchema.parse(await c.req.json());
-      this.controlPlane.verifyDispatchFence(claims.runId, claims.dispatchId);
-      const result = this.controlPlane.requestDecision(claims.taskId, claims.runId, body);
-      return c.json(result, 201);
-    });
-
-    app.post("/api/mcp/artifacts", async (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"));
-      const body = PublishArtifactInputSchema.parse(await c.req.json());
-      const artifact = this.controlPlane.publishArtifact(claims.taskId, body, {
-        runId: claims.runId,
-        nodeId: claims.nodeId,
-      });
-      return c.json({ artifact }, 201);
-    });
-
-    const streamAttachmentResponse = (
-      filePath: string,
-      sizeBytes: number,
-      rangeHeader: string | undefined,
-      baseHeaders: Record<string, string>,
-    ): Response => {
-      const parsedRange = parseByteRangeHeader(rangeHeader, sizeBytes);
-      if (parsedRange?.kind === "unsatisfiable") {
-        return new Response(null, {
-          status: 416,
-          headers: {
-            ...baseHeaders,
-            "Accept-Ranges": "bytes",
-            "Content-Range": `bytes */${sizeBytes}`,
-          },
-        });
-      }
-      if (parsedRange?.kind === "valid") {
-        const { start, end } = parsedRange;
-        const chunkLen = end - start + 1;
-        const webStream = Readable.toWeb(
-          createReadStream(filePath, { start, end }),
-        ) as ReadableStream<Uint8Array>;
-        return new Response(webStream, {
-          status: 206,
-          headers: {
-            ...baseHeaders,
-            "Accept-Ranges": "bytes",
-            "Content-Range": `bytes ${start}-${end}/${sizeBytes}`,
-            "Content-Length": String(chunkLen),
-          },
-        });
-      }
-      const webStream = Readable.toWeb(createReadStream(filePath)) as ReadableStream<Uint8Array>;
-      return new Response(webStream, {
-        status: 200,
-        headers: {
-          ...baseHeaders,
-          "Accept-Ranges": "bytes",
-          "Content-Length": String(sizeBytes),
-        },
-      });
-    };
-
-    app.get("/api/mcp/attachments/:id", async (c) => {
-      const claims = this.authenticateMcpHeader(c.req.header("authorization"), {
-        allowAdviser: true,
-        allowIntegration: true,
-      });
-      const turnId = this.controlPlane.integrations.turnForRun(claims.runId);
-      if (turnId && this.controlPlane.getAttachment(c.req.param("id")).runId !== claims.runId)
-        throw new VaelError("FORBIDDEN", "Attachment outside this run");
-      const { record, filePath, sizeBytes } = await this.controlPlane.openAttachmentFile(
-        c.req.param("id"),
-        { requiredTaskId: claims.taskId },
-      );
-      return streamAttachmentResponse(filePath, sizeBytes, c.req.header("range"), {
-        "Content-Type": record.mimeType || "application/octet-stream",
-        "X-Content-Type-Options": "nosniff",
-        "Cache-Control": "private, no-store",
-      });
-    });
-
-    // --- Attachments (Streaming Binary Upload & Authenticated Serving) ---
-    app.post("/api/attachments", async (c) => {
-      const maxSizeMb = this.controlPlane.getSettings().maxAttachmentSizeMb;
-      const maxBytes = maxSizeMb * 1024 * 1024;
-      const contentLengthHeader = c.req.header("content-length");
-      if (contentLengthHeader) {
-        const declared = Number(contentLengthHeader);
-        if (Number.isFinite(declared) && declared > maxBytes + 1024 * 1024) {
-          throw new VaelError(
-            "VALIDATION_ERROR",
-            `Attachment payload exceeds maximum size of ${maxSizeMb} MB`,
-          );
-        }
-      }
-
-      const contentType = (c.req.header("content-type") ?? "").toLowerCase();
-      let attachment: Awaited<ReturnType<VaelControlPlane["createAttachmentFromStream"]>>;
-
-      if (contentType.includes("multipart/form-data")) {
-        const form = await c.req.formData();
-        const fileEntry = form.get("file");
-        if (!fileEntry || typeof fileEntry === "string") {
-          throw new VaelError("VALIDATION_ERROR", "Multipart upload must include a 'file' field");
-        }
-        const nameField = form.get("name");
-        const rawName =
-          typeof nameField === "string" && nameField.trim() ? nameField : fileEntry.name;
-        const rawMime = fileEntry.type || undefined;
-        const sourceField = form.get("source");
-        const rawSource = typeof sourceField === "string" ? sourceField : undefined;
-        const parsedSource = rawSource ? AttachmentSourceSchema.parse(rawSource) : "upload";
-        attachment = await this.controlPlane.createAttachmentFromStream({
-          stream: fileEntry.stream(),
-          name: rawName,
-          mimeType: rawMime,
-          source: parsedSource,
-          maxBytes,
-        });
-      } else {
-        let rawName: string | undefined;
-        const encodedHeaderName = c.req.header("x-vael-filename");
-        if (encodedHeaderName) {
-          try {
-            rawName = decodeURIComponent(encodedHeaderName);
-          } catch {
-            rawName = encodedHeaderName;
-          }
-        } else {
-          rawName = c.req.query("name") || undefined;
-        }
-        const rawMime = contentType || c.req.query("mimeType") || undefined;
-        const rawSource = c.req.header("x-vael-source") || c.req.query("source") || undefined;
-        const parsedSource = rawSource ? AttachmentSourceSchema.parse(rawSource) : "upload";
-        const bodyStream = c.req.raw.body;
-        if (!bodyStream) {
-          throw new VaelError("VALIDATION_ERROR", "Attachment cannot be empty");
-        }
-        attachment = await this.controlPlane.createAttachmentFromStream({
-          stream: bodyStream,
-          name: rawName,
-          mimeType: rawMime,
-          source: parsedSource,
-          maxBytes,
-        });
-      }
-
-      return c.json({ attachment }, 201);
-    });
-
-    app.post("/api/attachments/batch-discard", async (c) => {
-      const body = BatchDiscardAttachmentsInputSchema.parse(await c.req.json());
-      const result = await this.controlPlane.discardAttachmentsBatch(body.ids);
-      return c.json(result);
-    });
-
-    app.get("/api/attachments/:id", async (c) => {
-      const { record, filePath, sizeBytes } = await this.controlPlane.openAttachmentFile(
-        c.req.param("id"),
-      );
-      const forceDownload = c.req.query("download") === "1" || c.req.query("download") === "true";
-      const inline = !forceDownload && isInlineSafeMimeType(record.mimeType);
-      return streamAttachmentResponse(filePath, sizeBytes, c.req.header("range"), {
-        "Content-Type": record.mimeType || "application/octet-stream",
-        "X-Content-Type-Options": "nosniff",
-        "Content-Disposition": buildSafeContentDisposition(
-          inline ? "inline" : "attachment",
-          record.name,
-        ),
-        "Cache-Control": "private, max-age=3600",
-      });
-    });
-
-    app.delete("/api/attachments/:id", async (c) => {
-      const result = await this.controlPlane.discardAttachment(c.req.param("id"));
-      return c.json(result);
-    });
-
-    // --- Events / Outbox / Reconcile ---
-    app.get("/api/events", (c) => {
-      const sinceSeq = Number(c.req.query("sinceSeq") ?? "0");
-      const limit = Number(c.req.query("limit") ?? "200");
-      const taskId = c.req.query("taskId") || undefined;
-      const runId = c.req.query("runId") || undefined;
-      const tailParam = c.req.query("tail");
-      const tail = tailParam === "true" || tailParam === "1";
-      return c.json({
-        events: this.controlPlane.listEvents({
-          sinceSeq: Number.isFinite(sinceSeq) ? sinceSeq : 0,
-          limit: Number.isFinite(limit) ? limit : 200,
-          taskId,
-          runId,
-          tail,
-        }),
-      });
-    });
-
-    app.get("/api/outbox", (c) => {
-      const status = c.req.query("status");
-      return c.json({ commands: this.controlPlane.listOutboxCommands(status) });
-    });
-
-    app.post("/api/reconcile", async (c) => {
-      const result = await this.controlPlane.reconcileNode();
-      return c.json({ result });
-    });
-
-    // --- Same-Origin Web UI Static Hosting (packages/web/dist) ---
-    app.get("*", async (c) => {
-      if (c.req.path.startsWith("/api/") || c.req.path.startsWith("/ws/")) {
-        return c.json({ error: { code: "NOT_FOUND", message: "Endpoint not found" } }, 404);
-      }
-      if (!this.webDistDir || !existsSync(this.webDistDir)) {
-        return c.text(`${BRAND.name} Web UI not built yet. Run \`pnpm build:web\`.`, 404);
-      }
-
-      const relPath = c.req.path === "/" ? "index.html" : c.req.path.replace(/^\/+/, "");
-      const resolvedRoot = path.resolve(this.webDistDir);
-
-      // Serve any root-level iOS apple-touch-icon probe (e.g. /apple-touch-icon-180x180-precomposed.png)
-      // directly with the real PNG instead of falling through to SPA index.html.
-      const isRootAppleTouchIconProbe = /^apple-touch-icon(?:-[a-z0-9x]+)*\.png$/i.test(relPath);
-      const isReadableFile = (p: string): boolean => {
-        try {
-          return statSync(p).isFile();
-        } catch {
-          return false;
-        }
-      };
-
-      let candidate = isRootAppleTouchIconProbe
-        ? path.resolve(resolvedRoot, "icons/apple-touch-icon-v4.png")
-        : path.resolve(resolvedRoot, relPath);
-      if (
-        (candidate !== resolvedRoot && !candidate.startsWith(`${resolvedRoot}${path.sep}`)) ||
-        !isReadableFile(candidate)
-      ) {
-        // Never serve HTML for missing static image/icon probes
-        if (/\.(?:png|ico|svg|jpg|jpeg|webp|gif|avif|webmanifest)$/i.test(relPath)) {
-          return c.text("Not found", 404);
-        }
-        candidate = path.join(resolvedRoot, "index.html");
-      }
-
-      if (!isReadableFile(candidate)) {
-        return c.text("index.html not found", 404);
-      }
-      const ext = path.extname(candidate).toLowerCase();
-      const base = path.basename(candidate);
-      const body = await readFile(candidate);
-      const headers: Record<string, string> = {
-        "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream",
-      };
-      if (base === "sw.js") {
-        headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
-        headers["Service-Worker-Allowed"] = "/";
-      } else if (
-        base === "manifest.webmanifest" ||
-        base === "index.html" ||
-        relPath.startsWith("icons/") ||
-        isRootAppleTouchIconProbe
-      ) {
-        headers["Cache-Control"] = "no-cache";
-      }
-      return c.body(body, 200, headers);
-    });
+    registerSystemRoutes(app, routeCtx);
+    registerNodesAndAgentsRoutes(app, routeCtx);
+    registerTasksAndReposRoutes(app, routeCtx);
+    registerMcpRoutes(app, routeCtx);
+    registerAttachmentRoutes(app, routeCtx);
+    registerStaticWebRoutes(app, routeCtx);
 
     return app;
   }
@@ -1602,6 +428,7 @@ export class VaelServer {
         key: loaded.key,
         ...(loaded.ca ? { ca: loaded.ca } : {}),
       });
+      this.hubCertificate = loaded.leafCertificate;
       this.controlPlane.bots.updateHubCertificate(loaded.leafCertificate);
       this.tlsStatus = {
         ...loaded.metadata,
@@ -1842,6 +669,36 @@ export class VaelServer {
       });
     });
 
+    this.subscribeControlPlaneEvents();
+
+    const addr = server.address() as AddressInfo;
+    const boundHost = addr.address === "::" ? "127.0.0.1" : addr.address;
+    const httpScheme = tlsMaterial ? "https" : "http";
+    const wsScheme = tlsMaterial ? "wss" : "ws";
+    const url = `${httpScheme}://${boundHost}:${addr.port}`;
+    this.hubCertificate = tlsMaterial?.leafCertificate;
+    this.boundUrl = url;
+    this.controlPlane.setHubUrl(url);
+    if (!this.hubHandoff.getMigratedState()) {
+      this.startHubConnections();
+    }
+    this.updateService.start();
+    if (tlsMaterial) {
+      this.startTlsWatchers();
+    }
+
+    return {
+      host: boundHost,
+      port: addr.port,
+      url,
+      wsUrl: `${wsScheme}://${boundHost}:${addr.port}/ws/client`,
+    };
+  }
+
+  private subscribeControlPlaneEvents(): void {
+    this.unsubscribeEvents?.();
+    this.unsubscribeTransient?.();
+
     this.unsubscribeEvents = this.controlPlane.subscribe((event) => {
       if (this.wsClients.size === 0) return;
       // Summary events carry the records they touched so clients can apply them without a
@@ -1879,32 +736,143 @@ export class VaelServer {
         client.send(msg);
       }
     });
+  }
 
-    const addr = server.address() as AddressInfo;
-    const boundHost = addr.address === "::" ? "127.0.0.1" : addr.address;
-    const httpScheme = tlsMaterial ? "https" : "http";
-    const wsScheme = tlsMaterial ? "wss" : "ws";
-    const url = `${httpScheme}://${boundHost}:${addr.port}`;
-    this.controlPlane.setHubUrl(url);
-    if (this.authToken && ["127.0.0.1", "::1", "::", "0.0.0.0"].includes(addr.address)) {
-      const loopback = addr.address === "::1" ? "[::1]" : "127.0.0.1";
-      this.controlPlane.bots.start(
-        `${httpScheme}://${loopback}:${addr.port}`,
-        tlsMaterial?.leafCertificate,
+  private startHubConnections(): void {
+    this.outboundNodes.startAll();
+    const addr = this.httpServer?.address();
+    if (!this.authToken || !addr || typeof addr === "string") return;
+    if (!["127.0.0.1", "::1", "::", "0.0.0.0"].includes(addr.address)) return;
+    const loopback = addr.address === "::1" ? "[::1]" : "127.0.0.1";
+    const scheme = this.hubCertificate ? "https" : "http";
+    this.controlPlane.bots.start(`${scheme}://${loopback}:${addr.port}`, this.hubCertificate);
+  }
+
+  private broadcastTransientToClients(method: string, params: unknown): void {
+    if (this.wsClients.size === 0) return;
+    const msg = JSON.stringify({ jsonrpc: "2.0", method, params });
+    for (const client of this.wsClients) {
+      if (client.readyState === client.OPEN) {
+        client.send(msg);
+      }
+    }
+  }
+
+  private async importAndReloadHubBundle(
+    bundleBuffer: Buffer,
+    options: { force: boolean },
+  ): Promise<HubBundleImportResponse> {
+    if (this.reloadingControlPlane) {
+      throw new VaelError("CONFLICT", "A Hub bundle import/reload is already in progress.");
+    }
+
+    const health = this.controlPlane.getRuntimeHealth();
+    if (health.activeRuns > 0) {
+      throw new VaelError(
+        "CONFLICT",
+        `Cannot import Hub bundle while ${health.activeRuns} run(s) are active on this Hub.`,
       );
     }
-    this.outboundNodes.startAll();
-    this.updateService.start();
-    if (tlsMaterial) {
-      this.startTlsWatchers();
+
+    // Validate the entire bundle in memory BEFORE stopping the running ControlPlane so
+    // malformed bundles or force conflicts never disrupt a healthy Hub.
+    parseAndVerifyHubBundle(bundleBuffer);
+
+    const dataDir = this.controlPlane.dataDir;
+    const targetDbPath = path.join(path.resolve(dataDir), `${BRAND.cli}.db`);
+    if (existsSync(targetDbPath) && !options.force) {
+      throw new VaelError(
+        "CONFLICT",
+        `Target Hub database already exists at ${targetDbPath}. Pass force=1 to back it up and replace it.`,
+      );
     }
 
-    return {
-      host: boundHost,
-      port: addr.port,
-      url,
-      wsUrl: `${wsScheme}://${boundHost}:${addr.port}/ws/client`,
-    };
+    this.reloadingControlPlane = true;
+    const oldControlPlane = this.controlPlane;
+    const wasStarted = this.httpServer !== null;
+    let backupDbPath: string | null = null;
+
+    try {
+      // Tear down live ControlPlane and close SQLite cleanly BEFORE replacing `vael.db`
+      // (essential on Windows where open SQLite files cannot be atomically overwritten).
+      this.outboundNodes.stopAll();
+      this.wsTickets.clear();
+      this.unsubscribeEvents?.();
+      this.unsubscribeEvents = null;
+      this.unsubscribeTransient?.();
+      this.unsubscribeTransient = null;
+
+      for (const client of this.wsClients) {
+        this.clientSync.unregister(client);
+        client.close(1012, "Hub Reloading");
+      }
+      this.wsClients.clear();
+      for (const nodeWs of this.wsNodes) {
+        nodeWs.close(1012, "Hub Reloading");
+      }
+      this.wsNodes.clear();
+      this.wsNodeById.clear();
+      for (const termWs of this.wsTerminals) {
+        termWs.close(1012, "Hub Reloading");
+      }
+      this.wsTerminals.clear();
+
+      oldControlPlane.stop();
+
+      const imported = importHubBundle({
+        targetDataDir: dataDir,
+        bundleBuffer,
+        force: options.force,
+      });
+      backupDbPath = imported.backupDbPath;
+
+      const nextControlPlane = oldControlPlane.recreateForReload();
+      await nextControlPlane.start();
+      if (this.boundUrl) {
+        nextControlPlane.setHubUrl(this.boundUrl);
+      }
+
+      this.controlPlane = nextControlPlane;
+      this.hubHandoff.resetAfterImport();
+
+      if (wasStarted) {
+        this.subscribeControlPlaneEvents();
+        this.startHubConnections();
+      }
+
+      return {
+        ...imported,
+        reloaded: true,
+        restartRequired: false,
+      };
+    } catch (err) {
+      // Best-effort recovery: restore backup DB (if written) and bring the ControlPlane back online.
+      try {
+        if (backupDbPath && existsSync(backupDbPath)) {
+          copyFileSync(backupDbPath, targetDbPath);
+        }
+        const recovered = oldControlPlane.recreateForReload();
+        await recovered.start();
+        if (this.boundUrl) {
+          recovered.setHubUrl(this.boundUrl);
+        }
+        this.controlPlane = recovered;
+        if (wasStarted) {
+          this.subscribeControlPlaneEvents();
+          if (!this.hubHandoff.getMigratedState()) {
+            this.startHubConnections();
+          }
+        }
+      } catch (recoveryErr) {
+        oldControlPlane.logger.error(
+          { err: recoveryErr },
+          "Failed to recover ControlPlane after aborted Hub bundle import",
+        );
+      }
+      throw err;
+    } finally {
+      this.reloadingControlPlane = false;
+    }
   }
 
   private async handleNodeMcpProxy(rawParams: unknown): Promise<NodeMcpProxyResponse> {
@@ -2453,6 +1421,7 @@ export class VaelServer {
   }
 
   private async dispatchJsonRpc(method: string, params: unknown, ws: WebSocket): Promise<unknown> {
+    this.hubHandoff.assertJsonRpcAllowed(method);
     switch (method) {
       case "hello": {
         const p = (params ?? {}) as HelloParams;
@@ -2467,6 +1436,7 @@ export class VaelServer {
           serverVersion: this.updateService.appVersion,
           webBuildHash: this.updateService.currentWebBuildHash,
           hubCapabilities: [...HUB_CAPABILITIES],
+          migrated: this.hubHandoff.getMigratedState(),
         };
       }
       case "subscribe": {
@@ -2476,7 +1446,11 @@ export class VaelServer {
         return { ok: true, taskIds };
       }
       case "ping":
-        return { ok: true, serverTime: Date.now() };
+        return {
+          ok: true,
+          serverTime: Date.now(),
+          lastDeliveredSeq: this.clientSync.getLastDeliveredSeq(ws),
+        };
       case "inbox.get":
         return { inbox: this.controlPlane.getInbox() };
       case "nodes.list":

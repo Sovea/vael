@@ -44,7 +44,7 @@ describe("Vael M6 MVP Readiness (Interactive Permissions, Transcripts, session/l
   });
 
   afterEach(async () => {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("handles interactive ACP tool permissions, extracts usage, persists transcript, and falls back to session/load", async () => {

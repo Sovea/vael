@@ -41,6 +41,8 @@ interface ClientSyncState {
   /** Tasks whose detail events the client wants; null (never subscribed) means all of them. */
   taskScope: Set<string> | null;
   synced: boolean;
+  /** Highest event seq delivered (or confirmed via hello) on this specific connection. */
+  lastDeliveredSeq: number;
   buffer: VaelEvent[];
   overflowed: boolean;
   graceTimer: ReturnType<typeof setTimeout> | null;
@@ -78,6 +80,7 @@ export class ClientEventSync {
     const state: ClientSyncState = {
       taskScope: null,
       synced: false,
+      lastDeliveredSeq: 0,
       buffer: [],
       overflowed: false,
       graceTimer: null,
@@ -100,6 +103,11 @@ export class ClientEventSync {
   subscribe(ws: WebSocket, taskIds: readonly string[] | null): void {
     const state = this.states.get(ws);
     if (state) state.taskScope = taskIds ? new Set(taskIds) : null;
+  }
+
+  /** Returns the highest event seq delivered or confirmed via `hello` for this connection. */
+  getLastDeliveredSeq(ws: WebSocket): number {
+    return this.states.get(ws)?.lastDeliveredSeq ?? 0;
   }
 
   /** Whether the client wants detail traffic (detail events, run streams) of a task. */
@@ -125,7 +133,9 @@ export class ClientEventSync {
       }
       return;
     }
-    send(ws, frame ?? eventFrame(event));
+    if (send(ws, frame ?? eventFrame(event)) && state) {
+      state.lastDeliveredSeq = Math.max(state.lastDeliveredSeq, event.seq);
+    }
   }
 
   handleHello(ws: WebSocket, params: HelloParams): HelloResult {
@@ -164,6 +174,7 @@ export class ClientEventSync {
 
     if (state) {
       cursor = this.flushBuffered(ws, state, cursor);
+      state.lastDeliveredSeq = Math.max(state.lastDeliveredSeq, cursor);
     }
 
     return {
@@ -190,14 +201,18 @@ export class ClientEventSync {
       next = ev.seq;
       // The scope may have narrowed (hello) since the event was buffered.
       if (!this.wantsEvent(ws, ev)) continue;
-      send(ws, eventFrame(ev));
+      if (send(ws, eventFrame(ev))) {
+        state.lastDeliveredSeq = Math.max(state.lastDeliveredSeq, ev.seq);
+      }
     }
     return next;
   }
 }
 
-function send(ws: WebSocket, frame: string): void {
+function send(ws: WebSocket, frame: string): boolean {
   if (ws.readyState === ws.OPEN) {
     ws.send(frame);
+    return true;
   }
+  return false;
 }

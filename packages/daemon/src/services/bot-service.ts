@@ -155,6 +155,7 @@ export class BotService extends ControlPlaneService {
   }
 
   start(endpoint: string, certificate?: string) {
+    if (this.endpoint === endpoint && this.hubCertificate === certificate) return;
     this.endpoint = endpoint;
     this.hubCertificate = certificate;
     for (const row of this.ctx.db.select().from(botConnections).all()) {

@@ -7,6 +7,7 @@ import {
   formatPairingCodeInput,
   type HubAddressesResponse,
   type HubPairingCodeRecord,
+  isLoopbackHttpUrl,
   type NodeRecord,
   type ProbeNodeEndpointResult,
   parsePairingInput,
@@ -42,16 +43,6 @@ function formatRemaining(expiresAt: number, now: number): string {
   const mins = Math.floor(diffSec / 60);
   const secs = diffSec % 60;
   return `Expires in ${mins}m ${String(secs).padStart(2, "0")}s`;
-}
-
-function isLoopbackOrigin(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    return host === "127.0.0.1" || host === "localhost" || host === "::1";
-  } catch {
-    return false;
-  }
 }
 
 function formatEndpointHost(url: string): string {
@@ -129,7 +120,7 @@ export function ConnectMachineDialog({
     const opts: SelectOption[] = [];
     const seen = new Set<string>();
 
-    if (!isLoopbackOrigin(browserOrigin)) {
+    if (!isLoopbackHttpUrl(browserOrigin)) {
       const sec = assessTransportSecurity(browserOrigin);
       seen.add(browserOrigin);
       opts.push({
@@ -231,7 +222,7 @@ export function ConnectMachineDialog({
 
   const isIssuedExpired = issuedCode ? issuedCode.expiresAt <= nowTick : false;
   const showLoopbackWarning = Boolean(
-    hubAddresses?.loopbackOnly && isLoopbackOrigin(browserOrigin),
+    hubAddresses?.loopbackOnly && isLoopbackHttpUrl(browserOrigin),
   );
 
   async function copyText(key: string, text: string) {

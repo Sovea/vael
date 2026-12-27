@@ -1,3 +1,4 @@
+import { sanitizeCustomHttpHeaders } from "@vael/shared";
 import { requestJsonWithLoopbackHttps } from "./runtime/loopback-https.js";
 
 export interface VaelClientOptions {
@@ -5,17 +6,21 @@ export interface VaelClientOptions {
   authToken?: string;
   redirect?: RequestInit["redirect"];
   timeoutMs?: number;
+  extraHeaders?: Record<string, string>;
 }
 
 export class VaelHttpClient {
   private readonly baseUrl: string;
+  private readonly extraHeaders: Record<string, string>;
 
   constructor(private readonly options: VaelClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.extraHeaders = sanitizeCustomHttpHeaders(options.extraHeaders);
   }
 
   async request<T>(method: string, path: string, body?: unknown): Promise<T> {
     const headers: Record<string, string> = {
+      ...this.extraHeaders,
       Accept: "application/json",
     };
     if (body !== undefined) {

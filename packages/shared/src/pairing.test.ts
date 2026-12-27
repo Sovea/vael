@@ -2,12 +2,16 @@ import { describe, expect, it } from "vitest";
 import { BRAND } from "./brand.js";
 import {
   assessTransportSecurity,
+  buildHubHandoffUri,
+  buildNodeReattachCommand,
   buildPairingUri,
   formatPairingCodeInput,
   generatePairingCode,
   httpUrlToNodeWsUrl,
+  isLoopbackHttpUrl,
   normalizeNodeHttpUrl,
   normalizePairingCode,
+  parseHubHandoffInput,
   parsePairingInput,
 } from "./pairing.js";
 
@@ -124,6 +128,52 @@ describe("pairing helpers", () => {
       kind: "public_http",
       encrypted: false,
       shouldWarn: true,
+    });
+  });
+
+  it("builds valid re-attach commands, detects loopback URLs, and parses handoff URIs", () => {
+    expect(isLoopbackHttpUrl("http://127.0.0.1:7420")).toBe(true);
+    expect(isLoopbackHttpUrl("http://localhost:7420")).toBe(true);
+    expect(isLoopbackHttpUrl("http://[::1]:7420")).toBe(true);
+    expect(isLoopbackHttpUrl("http://192.168.1.50:7420")).toBe(false);
+
+    expect(
+      buildNodeReattachCommand({
+        hubUrl: "https://mac-mini.ts.net:7420",
+        pairingCode: "ABCD-EFGH-JKLM",
+        nodeId: "node_macbook_1",
+      }),
+    ).toBe(
+      `${BRAND.cli} down && ${BRAND.cli} node join https://mac-mini.ts.net:7420 --code ABCD-EFGH-JKLM --id node_macbook_1 --data-dir ~/${BRAND.dataDirName}`,
+    );
+
+    expect(
+      buildNodeReattachCommand({
+        hubUrl: "http://10.0.0.2:7420",
+        pairingCode: "ABCD-EFGH-JKLM",
+        stopLocalHub: false,
+        dataDir: "/srv/vael",
+      }),
+    ).toBe(
+      `${BRAND.cli} node join http://10.0.0.2:7420 --code ABCD-EFGH-JKLM --data-dir /srv/vael`,
+    );
+
+    const handoff = buildHubHandoffUri("https://mac-mini.ts.net:7420", "ABCD-EFGH-JKLM", [
+      "http://192.168.1.50:7420",
+    ]);
+    expect(handoff).toBe(
+      `${BRAND.cli}-handoffs://mac-mini.ts.net:7420?alt=192.168.1.50:7420#ABCD-EFGH-JKLM`,
+    );
+    expect(parseHubHandoffInput(handoff)).toEqual({
+      url: "https://mac-mini.ts.net:7420",
+      urls: ["https://mac-mini.ts.net:7420", "http://192.168.1.50:7420"],
+      code: "ABCD-EFGH-JKLM",
+      matchedCombined: true,
+    });
+    expect(parseHubHandoffInput("http://192.168.1.50:7420")).toEqual({
+      url: "http://192.168.1.50:7420",
+      urls: ["http://192.168.1.50:7420"],
+      matchedCombined: false,
     });
   });
 });

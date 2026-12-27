@@ -19,6 +19,12 @@
   scrollbar-width: none;
   padding: 6px 10px 6px 2px;
   cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+
+.scrubberRail[data-scrubbing="true"] {
+  cursor: ns-resize;
 }
 
 .scrubberRail::-webkit-scrollbar {
@@ -163,26 +169,17 @@
   max-width: min(310px, calc(100vw - 120px));
   padding: 11px 14px;
   border-radius: var(--radius-md);
-  background: var(--bg-surface);
+  background: color-mix(in srgb, var(--bg-surface) 95%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-composer);
   pointer-events: none;
   display: flex;
   flex-direction: column;
   gap: 5px;
+  margin-top: 0;
   transform: translateY(-50%);
-  animation: scrubberCardIn 110ms var(--ease-out);
-}
-
-@keyframes scrubberCardIn {
-  from {
-    opacity: 0;
-    transform: translateY(-50%) translateX(-4px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(-50%) translateX(0);
-  }
 }
 
 .previewMeta {

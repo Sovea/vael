@@ -8,7 +8,7 @@ import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { MAX_ATTACHMENT_BYTES } from "./attachments.js";
-import type { IntegrationService } from "./services/integration-service.js";
+import type { ServerRouteContext } from "./routes/context.js";
 import { hashRunToken } from "./services/support.js";
 import { constantTimeEquals, parseBearerToken } from "./ws-tickets.js";
 
@@ -23,17 +23,17 @@ function requireHubAuth(token?: string): asserts token is string {
 }
 
 /** Registered before the general Hub gate. Only these exact handlers accept a scoped bearer. */
-export function registerIntegrationRoutes(
-  app: Hono,
-  service: IntegrationService,
-  hubToken?: string,
-) {
+export function registerIntegrationRoutes(app: Hono, ctx: ServerRouteContext, hubToken?: string) {
   const authenticate = (c: Context) => {
     requireHubAuth(hubToken);
     const token = parseBearerToken(c.req.header("authorization"));
     if (constantTimeEquals(token, hubToken))
       throw new VaelError("UNAUTHORIZED", "Integration token required");
-    return service.authenticate(token);
+    const client = ctx.controlPlane.integrations.authenticate(token);
+    if (!ctx.hubHandoff.isHttpRequestAllowedWhileMigrated(c.req.method, c.req.path)) {
+      throw new VaelError("CONFLICT", "This Hub has migrated. Connect to the active Hub.");
+    }
+    return client;
   };
   app.get(`${INTEGRATION_API}/me`, (c) => c.json({ client: authenticate(c) }));
   app.get(`${INTEGRATION_API}/events`, async (c) => {
@@ -51,14 +51,21 @@ export function registerIntegrationRoutes(
     const activity = c.req.query("activity") === "1";
     const page =
       live && watch !== undefined
-        ? await service.watchReplies(client.id, cursor, watch, c.req.raw.signal, activity)
-        : service.events(client.id, cursor, live, activity);
+        ? await ctx.controlPlane.integrations.watchReplies(
+            client.id,
+            cursor,
+            watch,
+            c.req.raw.signal,
+            activity,
+          )
+        : ctx.controlPlane.integrations.events(client.id, cursor, live, activity);
     // Earlier gateways validate the page with a strict schema.
     if (c.req.query("deleted") !== "1") delete page.deletedTaskIds;
     return c.json(page);
   });
   app.post(`${INTEGRATION_API}/commands`, async (c) => {
     const client = authenticate(c);
+    const service = ctx.controlPlane.integrations;
     const command = IntegrationCommandSchema.parse(await json(c));
     return c.json(await service.command(client, command));
   });
@@ -77,6 +84,7 @@ export function registerIntegrationRoutes(
     async (c) => {
       const client = authenticate(c);
       const actorId = z.string().min(1).max(256).parse(c.req.query("actorId"));
+      const service = ctx.controlPlane.integrations;
       const form = await c.req.formData().catch(() => null);
       const file = form?.get("file");
       if (!file || typeof file === "string")
@@ -87,25 +95,21 @@ export function registerIntegrationRoutes(
 }
 
 /** Admin handlers also run behind the ordinary Hub bearer middleware. */
-export function registerIntegrationAdmin(
-  app: Hono,
-  service: IntegrationService,
-  hubToken?: string,
-) {
+export function registerIntegrationAdmin(app: Hono, ctx: ServerRouteContext, hubToken?: string) {
   app.post("/api/integration-clients", async (c) => {
     requireHubAuth(hubToken);
     const grant = IntegrationGrantInputSchema.parse(await json(c));
     if (constantTimeEquals(grant.tokenHash, hashRunToken(hubToken)))
       throw new VaelError("VALIDATION_ERROR", "Use a separate integration credential");
-    return c.json({ client: service.grant(grant) }, 201);
+    return c.json({ client: ctx.controlPlane.integrations.grant(grant) }, 201);
   });
   app.get("/api/integration-clients", (c) => {
     requireHubAuth(hubToken);
-    return c.json({ clients: service.list() });
+    return c.json({ clients: ctx.controlPlane.integrations.list() });
   });
   app.delete("/api/integration-clients/:id", (c) => {
     requireHubAuth(hubToken);
-    service.revoke(c.req.param("id"));
+    ctx.controlPlane.integrations.revoke(c.req.param("id"));
     return c.json({ ok: true });
   });
 }

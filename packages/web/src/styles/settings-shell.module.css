@@ -1,0 +1,828 @@
+/*
+ * Vael Settings — Unified Settings Index Rail, Focused Stage Shell & Hairline Ledger Sheets
+ *
+ * Designed to scale cleanly across Fleet, Preferences, and Hub sections in both
+ * dark and light modes (and all curated / custom OKLCH palettes) without card clutter.
+ */
+
+/* ── Left Rail (renders inside WorkspaceShell's .railInner) ─────────────────── */
+
+.railTopRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 44px;
+  margin: 0 -10px 6px;
+  padding: 0 12px;
+  flex-shrink: 0;
+}
+
+:global(html[data-host-titlebar="custom"]) .railTopRow {
+  padding-left: calc(12px + var(--host-inset-left, 0px));
+}
+
+.backBtn {
+  height: 28px;
+  padding: 0 8px 0 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 560;
+  letter-spacing: -0.01em;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  transition:
+    background var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
+}
+
+.backBtn:hover {
+  background: color-mix(in srgb, var(--text-primary) 5.5%, transparent);
+  color: var(--text-primary);
+}
+
+.backAttentionPill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: var(--status-decision-bg);
+  color: var(--status-decision);
+}
+
+.backAttentionPill[data-tone="approval"] {
+  background: var(--status-approval-bg);
+  color: var(--status-approval);
+}
+
+.railSearchWrap {
+  margin-bottom: 12px;
+  flex-shrink: 0;
+}
+
+.railSearchWell {
+  height: 30px;
+  padding: 0 6px 0 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: color-mix(in srgb, var(--text-primary) 4.2%, transparent);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  transition:
+    background 130ms var(--ease-out),
+    border-color 130ms var(--ease-out),
+    box-shadow 130ms var(--ease-out);
+}
+
+.railSearchWell:hover {
+  background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+}
+
+.railSearchWell:focus-within {
+  background: var(--bg-surface);
+  border-color: var(--border-focus);
+  box-shadow: var(--shadow-focus-field);
+}
+
+.railSearchIcon {
+  color: var(--text-muted);
+  opacity: 0.78;
+  flex-shrink: 0;
+}
+
+.railSearchInput {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  letter-spacing: -0.005em;
+  outline: none;
+}
+
+.railSearchInput::placeholder {
+  color: var(--text-muted);
+  opacity: 0.85;
+}
+
+.railSearchClear {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 0;
+  transition:
+    background var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
+}
+
+.railSearchClear:hover {
+  background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+  color: var(--text-primary);
+}
+
+.railSearchHint {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--text-primary) 4.5%, transparent);
+  line-height: 1.35;
+  flex-shrink: 0;
+}
+
+.railNavScroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 2px 0 12px;
+}
+
+.railGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.railGroupLabel {
+  padding: 2px 8px 4px;
+  font-size: 11.5px;
+  font-weight: 560;
+  color: var(--text-muted);
+  letter-spacing: -0.005em;
+}
+
+.railNavItem {
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 6px 8px;
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  transition:
+    background var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out);
+}
+
+.railNavItem:hover:not([data-active="true"]) {
+  background: color-mix(in srgb, var(--text-primary) 4.5%, transparent);
+  color: var(--text-primary);
+}
+
+.railNavItem[data-active="true"] {
+  background: var(--surface-selected-bg);
+  border-color: var(--surface-selected-border);
+  box-shadow: var(--surface-selected-shadow);
+  color: var(--text-primary);
+  font-weight: 580;
+}
+
+.railNavItemLead {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.railNavIcon {
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: color var(--motion-fast) var(--ease-out);
+}
+
+.railNavItem:hover .railNavIcon,
+.railNavItem[data-active="true"] .railNavIcon {
+  color: var(--text-primary);
+}
+
+.railNavLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.railNavTrail {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.railNavCount {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.railNavItem[data-active="true"] .railNavCount {
+  color: var(--text-secondary);
+}
+
+.railAlertDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--brand-gold);
+  flex-shrink: 0;
+}
+
+.railAlertDot[data-tone="error"] {
+  background: var(--status-failed);
+}
+
+/* Search results list inside Settings Rail */
+.searchResults {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.searchResultItem {
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  transition:
+    background var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
+}
+
+.searchResultItem:hover,
+.searchResultItem[data-active="true"] {
+  background: var(--surface-selected-bg);
+  border-color: var(--border-subtle);
+}
+
+.searchResultTop {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.searchResultTitle {
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.searchResultSection {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.searchResultDesc {
+  font-size: 11.5px;
+  line-height: 1.38;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.searchEmpty {
+  padding: 20px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.railFooter {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.railVersionMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 4px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.railVersionText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Main Settings Stage Container ──────────────────────────────────────────── */
+
+.stageWrap {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+  background: var(--bg-canvas);
+}
+
+/* Shown only when sidebar is collapsed, on compact viewports, or for Electron custom titlebar */
+.stageBar {
+  position: relative;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.stageBar[data-desktop-hidden="true"] {
+  display: none;
+}
+
+:global(html[data-host-titlebar="custom"]) .stageBar,
+:global(html[data-host-titlebar="custom"]) .stageBar[data-desktop-hidden="true"] {
+  display: flex;
+  min-height: 44px;
+  padding: 6px calc(16px + var(--host-inset-right, 0px)) 6px
+    calc(16px + var(--host-stage-inset-left, 0px));
+}
+
+:global(html[data-host-titlebar="custom"]) .stageBar[data-desktop-hidden="true"] {
+  border-bottom-color: transparent;
+}
+
+.stageBarLead {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.stageBarCrumb {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stageBarRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.stageAnchor {
+  position: relative;
+  z-index: 6;
+  height: 0;
+  flex-shrink: 0;
+}
+
+/* Mobile horizontal category strip so compact users can switch panes in 1 tap */
+.mobileStrip {
+  display: none;
+}
+
+.stageBody {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* ── Focused Settings Page & Hairline Ledger Sheets ─────────────────────────── */
+
+.pageScroll {
+  height: 100%;
+  overflow-y: auto;
+  scroll-behavior: smooth;
+}
+
+.pageInner {
+  width: 100%;
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 32px 32px calc(52px + var(--safe-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+.pageHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.pageHeaderCopy {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.pageTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pageTitle {
+  margin: 0;
+  font-size: 21px;
+  font-weight: 640;
+  letter-spacing: -0.025em;
+  color: var(--text-primary);
+  line-height: 1.25;
+}
+
+.scopeTag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--text-primary) 3.2%, transparent);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.pageSubtitle {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  max-width: 62ch;
+}
+
+.sectionList {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.sectionHeader {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 2px;
+  flex-wrap: wrap;
+}
+
+.sectionTitle {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.sectionHint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Hairline Ledger Sheet: quiet grouped tonal surface with inner row dividers */
+.sheet {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-surface) 74%, var(--bg-canvas));
+  overflow: hidden;
+}
+
+:global([data-theme="light"]) .sheet {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+}
+
+.sheetRow {
+  position: relative;
+  padding: 15px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+  transition: background-color 240ms var(--ease-out);
+}
+
+.sheetRowStack {
+  position: relative;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  transition: background-color 240ms var(--ease-out);
+}
+
+.sheetRow + .sheetRow,
+.sheetRow + .sheetRowStack,
+.sheetRowStack + .sheetRow,
+.sheetRowStack + .sheetRowStack {
+  border-top: 1px solid var(--border-hairline);
+}
+
+/* Brief calm highlight when jumping from Settings Search */
+.sheetRow[data-highlighted="true"],
+.sheetRowStack[data-highlighted="true"] {
+  background: var(--accent-theme-soft);
+}
+
+.rowTop {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.rowCopy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 260px;
+  max-width: 56ch;
+}
+
+.rowTitleLine {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.rowIcon {
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.rowTitle {
+  font-size: 13.5px;
+  font-weight: 590;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.rowDesc {
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--text-secondary);
+}
+
+.rowDynamicNote {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.rowControl {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.optionGridWide {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 8px;
+}
+
+.customControlsRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.customInputGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.inlineSelectGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+}
+
+.inlineFormRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tokenInputWrap {
+  position: relative;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.tokenRevealBtn {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  border-radius: 4px;
+}
+
+.tokenRevealBtn:hover {
+  color: var(--text-primary);
+}
+
+.disclosureBtn {
+  align-self: flex-start;
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 540;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: color var(--motion-fast) var(--ease-out);
+}
+
+.disclosureBtn:hover {
+  color: var(--text-primary);
+}
+
+/* ── Responsive Compact / Mobile Layout ─────────────────────────────────────── */
+
+@media (max-width: 900px) {
+  .railTopRow {
+    height: 30px;
+    margin: 0 0 10px;
+    padding: 0 2px;
+  }
+
+  .stageBar[data-desktop-hidden="true"] {
+    display: flex;
+  }
+
+  .mobileStrip {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-hairline);
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    flex-shrink: 0;
+  }
+
+  .mobileStrip::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mobilePill {
+    border: 1px solid transparent;
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: var(--text-secondary);
+    padding: 5px 11px;
+    font-size: 12.5px;
+    font-weight: 520;
+    white-space: nowrap;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition:
+      background var(--motion-fast) var(--ease-out),
+      color var(--motion-fast) var(--ease-out),
+      border-color var(--motion-fast) var(--ease-out);
+  }
+
+  .mobilePill[data-active="true"] {
+    background: var(--surface-selected-bg);
+    border-color: var(--surface-selected-border);
+    box-shadow: var(--surface-selected-shadow);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .pageInner {
+    padding: 18px 14px calc(28px + var(--safe-bottom));
+    gap: 20px;
+  }
+
+  .sheetRow,
+  .sheetRowStack {
+    padding: 14px 14px;
+  }
+}
+
+@media (max-width: 900px), (pointer: coarse) {
+  .railSearchWell {
+    height: 36px;
+    padding: 0 8px 0 11px;
+  }
+
+  .railNavItem {
+    padding: 8px 10px;
+    font-size: 13.5px;
+  }
+
+  .backBtn {
+    height: 34px;
+    font-size: 13.5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pageScroll {
+    scroll-behavior: auto;
+  }
+}

@@ -1,5 +1,4 @@
 import { Dialog } from "@base-ui/react/dialog";
-import { Popover } from "@base-ui/react/popover";
 import {
   type AgentCatalogEntry,
   type AttachmentRecord,
@@ -10,23 +9,15 @@ import {
   getTranscriptBlocks,
   isSideRunTrigger,
   type MountMode,
-  modelFamilyLabel,
   type PendingPermissionRequest,
   type PermissionMode,
-  parseCounselWeighing,
   type QueuedMessageRecord,
   type ReopenTaskSkippedMount,
   type ReviewRecord,
-  type ReviewVerdict,
   type RunRecord,
   type RunRewindPreview,
-  type RunTranscript,
-  type RunTranscriptBlock,
-  type RunTriggerKind,
-  stripMarkdownToPlainText,
   type TaskAttentionTone,
   type TaskDetail,
-  type TaskRepoRecord,
   type TaskRewindRecord,
   type UndoRewindPreview,
   type VaelEvent,
@@ -36,19 +27,16 @@ import {
   Archive,
   ArchiveX,
   ArrowDown,
-  ArrowRightLeft,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
-  Copy,
-  CornerDownRight,
   FolderGit2,
   FolderOpen,
   GitBranch,
   History,
-  Layers,
+  Info,
   Link2,
   MoreHorizontal,
   PanelLeft,
@@ -57,16 +45,15 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
-  Scale,
   Search,
-  Shield,
-  ShieldCheck,
   Sparkles,
   Terminal,
   Trash2,
   X,
 } from "lucide-react";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence } from "motion/react";
+import * as m from "motion/react-m";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, vaelApi } from "../api/client.js";
 import { deleteComposerDraft } from "../lib/composer-drafts.js";
 import { counselNeedsDecision, counselTargetRunId } from "../lib/counsel.js";
@@ -85,12 +72,10 @@ import {
   groupReposForMachine,
   nodeHasCapability,
 } from "../lib/machines.js";
-import { resolveRunScopedFileReference } from "../lib/markdown-file-links.js";
-import { extractCitedAttachmentIds, type PromptReferenceCatalog } from "../lib/prompt-tokens.js";
+import type { PromptReferenceCatalog } from "../lib/prompt-tokens.js";
 import { resolveEffectiveDefaultBaseRef, useRepoRefs } from "../lib/repo-refs-cache.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { reviewNeedsDecision } from "../lib/reviews.js";
-import { ROUTING_SOURCE_TAGS } from "../lib/routing.js";
 import {
   buildStableTimelineChunks,
   findChunkIdForItemKey,
@@ -101,6 +86,12 @@ import {
   type GroupedRunChain,
   groupRunsIntoTimelineTree,
 } from "../lib/timeline-grouping.js";
+import {
+  captureReadingAnchor,
+  createElementTopAnchor,
+  restoreReadingAnchor,
+  type TimelineScrollAnchor,
+} from "../lib/timeline-scroll-anchor.js";
 import { useViewport } from "../lib/viewport.js";
 import {
   isOptimisticRunId,
@@ -112,15 +103,14 @@ import {
   type InspectorToolId,
   useVaelStore,
 } from "../store/vael-store.js";
+import ambientStyles from "../styles/ambient-card.module.css";
 import styles from "../styles/composer.module.css";
 import layout from "../styles/layout.module.css";
-import liveSpine from "../styles/live-spine.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
-import { AlertDialog, Checkbox, toast } from "../ui/index.js";
+import { AlertDialog, Checkbox, toast, VAEL_SPRING_SNAPPY } from "../ui/index.js";
 import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
-import { RunAttachmentGallery } from "./AttachmentGallery.js";
 import {
   BranchFetchSwitch,
   BranchPickerPanel,
@@ -130,1942 +120,27 @@ import {
 import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js";
 import { ChunkedTimeline } from "./ChunkedTimeline.js";
 import { CounselCard, SeekCounsel } from "./CounselCard.js";
-import { DecisionCard } from "./DecisionCard.js";
 import { FrontierSyncIndicator } from "./FrontierSyncIndicator.js";
-import { LiveElapsedClock, LiveFrontierPill, LiveWorkSpine } from "./LiveWorkSpine.js";
+import { LiveFrontierPill } from "./LiveWorkSpine.js";
 import { MarkdownView, type ParsedFileReference } from "./MarkdownView.js";
 import { ComposerDock } from "./PageShell.js";
-import { PERMISSION_MODE_META } from "./Primitives.js";
-import { PromptRichText } from "./PromptRichText.js";
-import { resolveModelDisplayName } from "./ThinkingEffortSlider.js";
 import { TimelineScrubber, type TimelineScrubberItem } from "./TimelineScrubber.js";
 
 const EMPTY_EVENTS: VaelEvent[] = [];
 const EMPTY_DECISIONS: DecisionRecord[] = [];
 
-function formatToolPayload(val: unknown): string {
-  if (val === undefined || val === null) return "";
-  if (typeof val === "string") return val.slice(0, 4000);
-  try {
-    return JSON.stringify(val, null, 2).slice(0, 4000);
-  } catch {
-    return String(val).slice(0, 4000);
-  }
-}
-
-function PermissionApprovalCard({
-  request,
-  canSwitchToFullAuto = false,
-}: {
-  request: PendingPermissionRequest;
-  canSwitchToFullAuto?: boolean;
-}) {
-  const respondRunPermission = useVaelStore((s) => s.respondRunPermission);
-  const updateRunPermissionMode = useVaelStore((s) => s.updateRunPermissionMode);
-  const [submitting, setSubmitting] = useState(false);
-  const inputText = formatToolPayload(request.rawInput);
-
-  async function decide(payload: {
-    optionId?: string;
-    decision?: "allow_once" | "allow_always" | "reject";
-  }) {
-    setSubmitting(true);
-    try {
-      await respondRunPermission(request.runId, request.requestId, payload);
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function switchTurnToAutoAll() {
-    setSubmitting(true);
-    try {
-      const res = await updateRunPermissionMode(request.runId, "full_auto");
-      toast.success(
-        "Switched turn to Auto-All",
-        res.autoApprovedCount > 0
-          ? `${res.autoApprovedCount} pending approval${res.autoApprovedCount === 1 ? "" : "s"} auto-approved; future turns stay on Auto-All.`
-          : "Current turn and future turns are now set to Auto-All.",
-      );
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  return (
-    <div className={ui.decisionCard} data-tone="approval">
-      <div className={ui.rowBetween}>
-        <div className={ui.row} style={{ gap: 7 }}>
-          <Shield size={14} color="var(--status-approval)" />
-          <strong style={{ fontSize: 13.5 }}>Tool approval needed</strong>
-          {request.toolKind && <span className={ui.monoChip}>{request.toolKind}</span>}
-        </div>
-        <span className={ui.badge} data-tone="approval">
-          Waiting for approval
-        </span>
-      </div>
-
-      <div style={{ fontSize: 13, color: "var(--text-primary)", fontWeight: 540 }}>
-        {request.toolTitle}
-      </div>
-
-      {inputText && (
-        <pre
-          className="mono"
-          style={{
-            margin: 0,
-            padding: "8px 10px",
-            borderRadius: "var(--radius-sm)",
-            background: "var(--bg-canvas)",
-            border: "1px solid var(--border-hairline)",
-            fontSize: 11.5,
-            color: "var(--text-secondary)",
-            maxHeight: 160,
-            overflow: "auto",
-            whiteSpace: "pre-wrap",
-            wordBreak: "break-word",
-          }}
-        >
-          {inputText}
-        </pre>
-      )}
-
-      <div className={ui.row} style={{ flexWrap: "wrap", gap: 6 }}>
-        {request.options.length > 0 ? (
-          request.options.map((opt) => {
-            const isAllow = opt.kind.startsWith("allow");
-            const isReject = opt.kind.startsWith("reject");
-            return (
-              <button
-                key={opt.optionId}
-                type="button"
-                className={
-                  opt.kind === "allow_once"
-                    ? `${ui.btn} ${ui.btnPrimary}`
-                    : isReject
-                      ? `${ui.btn} ${ui.btnDanger}`
-                      : ui.btn
-                }
-                disabled={submitting}
-                onClick={() => void decide({ optionId: opt.optionId })}
-              >
-                {opt.name || (isAllow ? "Allow" : "Reject")}
-              </button>
-            );
-          })
-        ) : (
-          <>
-            <button
-              type="button"
-              className={`${ui.btn} ${ui.btnPrimary}`}
-              disabled={submitting}
-              onClick={() => void decide({ decision: "allow_once" })}
-            >
-              Allow once
-            </button>
-            <button
-              type="button"
-              className={ui.btn}
-              disabled={submitting}
-              onClick={() => void decide({ decision: "allow_always" })}
-            >
-              Allow for run
-            </button>
-            <button
-              type="button"
-              className={`${ui.btn} ${ui.btnDanger}`}
-              disabled={submitting}
-              onClick={() => void decide({ decision: "reject" })}
-            >
-              Reject
-            </button>
-          </>
-        )}
-        {canSwitchToFullAuto && (
-          <button
-            type="button"
-            className={ui.btn}
-            disabled={submitting}
-            title="Approves pending tool requests and switches this turn and future turns to Auto-All"
-            onClick={() => void switchTurnToAutoAll()}
-          >
-            <ShieldCheck size={12} color="var(--accent-interactive)" />
-            <span>Switch turn to Auto-All</span>
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function formatRunDuration(run: RunRecord): string | null {
-  if (!run.startedAt || !run.endedAt || run.endedAt < run.startedAt) return null;
-  const ms = run.endedAt - run.startedAt;
-  if (ms < 1000) return `${ms}ms`;
-  const secs = ms / 1000;
-  if (secs < 60) return `${secs.toFixed(1)}s`;
-  const mins = Math.floor(secs / 60);
-  const rem = Math.round(secs % 60);
-  return `${mins}m ${rem}s`;
-}
-
-function formatRunTokens(tokenUsage: Record<string, unknown> | null): string | null {
-  if (!tokenUsage) return null;
-  const inp = typeof tokenUsage.inputTokens === "number" ? tokenUsage.inputTokens : 0;
-  const out = typeof tokenUsage.outputTokens === "number" ? tokenUsage.outputTokens : 0;
-  const total = inp + out;
-  if (total <= 0) return null;
-  if (total >= 1000) return `${(total / 1000).toFixed(1)}k tok`;
-  return `${total} tok`;
-}
-
-function isSyntheticSystemResumeRun(run: RunRecord): boolean {
-  return run.triggerKind === "decision_resume" || run.triggerKind === "child_wakeup";
-}
-
-function formatScrubberHeadlineFromPrompt(prompt: string, triggerKind: RunTriggerKind): string {
-  const trimmed = prompt.trim();
-  if (triggerKind === "decision_resume") {
-    const match = /^Human decision for "([^"]+)"/.exec(trimmed);
-    return match?.[1] ? `Decision: ${match[1]}` : "Decision resumed";
-  }
-  if (triggerKind === "child_wakeup") {
-    return "Subagents completed";
-  }
-  return trimmed.replace(/\s+/g, " ") || "Untitled turn";
-}
-
-function formatScrubberHeadline(run: RunRecord): string {
-  const fromPrompt = formatScrubberHeadlineFromPrompt(run.prompt, run.triggerKind);
-  if (fromPrompt !== "Untitled turn") return fromPrompt;
-  const atts = run.attachments ?? [];
-  if (atts.length === 1 && atts[0]) {
-    return `Attached: ${atts[0].name}`;
-  }
-  if (atts.length > 1) {
-    return `Attached ${atts.length} files`;
-  }
-  return fromPrompt;
-}
-
-function extractRunPreviewText(
-  run: RunRecord,
-  runEvents: VaelEvent[],
-  liveTranscript: RunTranscript | undefined,
-): string {
-  let raw = "";
-  const transcript = run.transcript ?? liveTranscript;
-  if (transcript) {
-    raw = transcript.assistantText || run.summary || "";
-  } else {
-    const liveParts: string[] = [];
-    for (const ev of runEvents) {
-      if (ev.type === "run.delta" && ev.payload.channel !== "thought") {
-        const text = typeof ev.payload.text === "string" ? ev.payload.text : "";
-        if (text) liveParts.push(text);
-      }
-    }
-    raw = liveParts.join("") || run.summary || "";
-  }
-  const preview = stripMarkdownToPlainText(raw, 180);
-  if (preview) return preview;
-  if (run.status === "running" || run.status === "starting") return "Working…";
-  if (run.errorMessage) return run.errorMessage;
-  if (run.status === "cancelled") return "Run cancelled.";
-  return "";
-}
-
-function WorkspaceMountEventCard({
-  event,
-  skillPathByNamespacedName,
-  onOpenFile,
-  onOpenInspectorTool,
-}: {
-  event: VaelEvent;
-  skillPathByNamespacedName?: Map<string, string>;
-  onOpenFile?: (ref: ParsedFileReference) => void;
-  onOpenInspectorTool?: (tool: InspectorToolId) => void;
-}) {
-  const isUnmounted = event.type === "task.repo.unmounted";
-  const isRetargeted = event.type === "task.repo.retargeted";
-  const slug = String(event.payload.mountSlug ?? "");
-  const branch = String(event.payload.branchName ?? "");
-  const baseRef = String(event.payload.baseRef ?? "");
-  const mountMode = event.payload.mountMode === "direct" ? "direct" : "worktree";
-  const fallbackReason =
-    typeof event.payload.mountModeFallbackReason === "string"
-      ? event.payload.mountModeFallbackReason
-      : null;
-  const previousBaseRef = String(event.payload.previousBaseRef ?? "");
-  const strategyUsed = String(event.payload.strategyUsed ?? "");
-  const skills = Array.isArray(event.payload.discoveredSkills)
-    ? (event.payload.discoveredSkills as string[])
-    : [];
-  const instructions = Array.isArray(event.payload.discoveredInstructions)
-    ? (event.payload.discoveredInstructions as string[])
-    : [];
-  const fallbackLabel =
-    fallbackReason === "local_mount_in_use"
-      ? "Auto-switched to worktree (local checkout in use by another task)"
-      : fallbackReason === "no_local_checkout"
-        ? "Auto-switched to worktree (no local checkout on target machine)"
-        : fallbackReason === "custom_base_ref"
-          ? "Using worktree for custom base branch"
-          : fallbackReason === "node_unsupported"
-            ? "Auto-switched to worktree (node does not support local mounts)"
-            : null;
-  return (
-    <div className={ws.mountEventCard} data-kind={isUnmounted ? "unmounted" : "mounted"}>
-      <div className={ws.mountEventTop}>
-        <span className={ui.row} style={{ gap: 7 }}>
-          {isRetargeted ? (
-            <ArrowRightLeft size={13} color="var(--brand-gold)" />
-          ) : mountMode === "direct" && !isUnmounted ? (
-            <FolderOpen size={13} color="var(--status-review)" />
-          ) : (
-            <FolderGit2
-              size={13}
-              color={isUnmounted ? "var(--status-closed)" : "var(--status-review)"}
-            />
-          )}
-          <span style={{ fontWeight: 580 }}>
-            {isUnmounted ? "Unmounted" : isRetargeted ? "Switched base for" : "Mounted"}{" "}
-            {!isUnmounted && onOpenInspectorTool ? (
-              <button
-                type="button"
-                className="mono"
-                style={{
-                  border: 0,
-                  background: "transparent",
-                  color: "inherit",
-                  padding: 0,
-                  fontWeight: 580,
-                  cursor: "pointer",
-                  textDecoration: "underline",
-                  textDecorationColor: "var(--border-strong)",
-                  textUnderlineOffset: 2,
-                }}
-                title={`Browse files in repos/${slug}`}
-                onClick={() => onOpenInspectorTool("files")}
-              >
-                repos/{slug}
-              </button>
-            ) : (
-              <span className="mono">repos/{slug}</span>
-            )}
-          </span>
-          {!isUnmounted && !isRetargeted && mountMode === "direct" && (
-            <span className={ui.monoChip} style={{ fontSize: 10.5, padding: "1px 6px" }}>
-              local
-            </span>
-          )}
-        </span>
-        {branch && (
-          <span className={ui.monoChip}>
-            <GitBranch size={10} style={{ marginRight: 4, verticalAlign: "middle" }} />
-            {branch}
-          </span>
-        )}
-      </div>
-      {!isUnmounted && (
-        <div className={ws.mountEventMeta}>
-          {isRetargeted && previousBaseRef && baseRef ? (
-            <span>
-              <span className="mono">{previousBaseRef}</span> to{" "}
-              <span className="mono">{baseRef}</span>
-              {strategyUsed ? ` (${strategyUsed})` : ""}
-            </span>
-          ) : mountMode === "direct" ? (
-            <span>local checkout</span>
-          ) : (
-            baseRef && <span>from {baseRef}</span>
-          )}
-          {fallbackLabel && <span>{fallbackLabel}</span>}
-          {instructions.map((inst) =>
-            onOpenFile ? (
-              <button
-                key={inst}
-                type="button"
-                className={ui.monoChip}
-                style={{ cursor: "pointer", fontSize: 11, padding: "1px 6px" }}
-                title={`Preview ${inst}`}
-                onClick={() => onOpenFile({ path: inst })}
-              >
-                {fileBasename(inst)}
-              </button>
-            ) : (
-              <span key={inst} className="mono">
-                {fileBasename(inst)}
-              </span>
-            ),
-          )}
-          {skills.map((skillName) => {
-            const skillPath = skillPathByNamespacedName?.get(skillName);
-            return skillPath && onOpenFile ? (
-              <button
-                key={skillName}
-                type="button"
-                className={ui.monoChip}
-                style={{ cursor: "pointer", fontSize: 11, padding: "1px 6px" }}
-                title={`Preview skill ${skillName}`}
-                onClick={() => onOpenFile({ path: skillPath })}
-              >
-                ${skillName}
-              </button>
-            ) : (
-              <span key={skillName} className="mono">
-                ${skillName}
-              </span>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function parseRunErrorMessage(
-  rawMessage: string | null,
-  status: RunRecord["status"],
-  interruptedReason?: string | null,
-): { title: string; summary: string; details: string | null; rawText: string } {
-  const isCancelled = status === "cancelled";
-  const isInterrupted = Boolean(interruptedReason);
-  const title = isInterrupted
-    ? interruptedReason === "node_disconnected"
-      ? "Execution node disconnected"
-      : "Interrupted by restart"
-    : isCancelled
-      ? "Run cancelled"
-      : "Run failed";
-  const trimmed = (rawMessage ?? "").trim();
-  if (!trimmed) {
-    const fallback = isInterrupted
-      ? "The execution node restarted before this turn finished. Resume to continue with the saved session."
-      : isCancelled
-        ? "This run was stopped before completion."
-        : "The agent run exited unexpectedly.";
-    return { title, summary: fallback, details: null, rawText: fallback };
-  }
-
-  const stderrMarker = " | stderr: ";
-  const stderrIdx = trimmed.indexOf(stderrMarker);
-  if (stderrIdx !== -1) {
-    const summary = trimmed.slice(0, stderrIdx).trim() || trimmed;
-    const stderrBody = trimmed.slice(stderrIdx + stderrMarker.length).trim();
-    return {
-      title,
-      summary,
-      details: stderrBody || null,
-      rawText: trimmed,
-    };
-  }
-
-  const lines = trimmed
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length > 1 || trimmed.length > 240) {
-    const firstLine = lines[0] ?? trimmed;
-    const summary = firstLine.length > 220 ? `${firstLine.slice(0, 217)}…` : firstLine;
-    return {
-      title,
-      summary,
-      details: trimmed,
-      rawText: trimmed,
-    };
-  }
-
-  return { title, summary: trimmed, details: null, rawText: trimmed };
-}
-
-const REVIEW_VERDICT_META: Record<
-  ReviewVerdict,
-  { label: string; tone: "review" | "decision" | "failed" }
-> = {
-  clean: { label: "Clean", tone: "review" },
-  issues: { label: "Issues", tone: "decision" },
-  blocking: { label: "Blocking", tone: "failed" },
-  unknown: { label: "No verdict", tone: "decision" },
-};
-
-function shortReviewRef(ref: string): string {
-  return /^[0-9a-f]{12,}$/i.test(ref) ? ref.slice(0, 8) : ref;
-}
-
-/**
- * A read-only review run, shown as a card under the turn that produced the commits. Findings that
- * still need a decision stay open; clean and handled reviews collapse to their header.
- */
-function ReviewTurn({
-  run,
-  review,
-  reviewerLabel,
-  routingTooltip,
-  durationLabel,
-  tokenLabel,
-  isStreaming,
-  canAct,
-  leadBusy,
-  onHand,
-  onDismiss,
-  onOpenFile,
-  knownFileRefs,
-  mountedSlugs,
-  children,
-}: {
-  run: RunRecord;
-  review: ReviewRecord | null;
-  reviewerLabel: string;
-  routingTooltip: string;
-  durationLabel: string | null;
-  tokenLabel: string | null;
-  isStreaming: boolean;
-  canAct: boolean;
-  /** The Lead is mid-turn, so its session cannot take the findings yet. */
-  leadBusy: boolean;
-  onHand: (reviewId: string) => Promise<void>;
-  onDismiss: (reviewId: string) => Promise<void>;
-  onOpenFile: (ref: ParsedFileReference) => void;
-  knownFileRefs: ReadonlySet<string>;
-  mountedSlugs: readonly string[];
-  /** Activity timeline of the review run. */
-  children: React.ReactNode;
-}) {
-  const [busy, setBusy] = useState<"hand" | "dismiss" | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const cancelled = run.status === "cancelled";
-  const failed = run.status === "failed";
-  const verdict = review?.verdict ?? null;
-  const verdictMeta = verdict ? REVIEW_VERDICT_META[verdict] : null;
-  const mountSlug = review?.mountSlug ?? run.cwdScope.replace(/^repos\//, "");
-  const needsDecision = review !== null && reviewNeedsDecision(review);
-  const canDecide = canAct && needsDecision;
-  const stateKey = verdict ?? (failed ? "failed" : cancelled ? "cancelled" : "running");
-  const defaultOpen = isStreaming || failed || needsDecision || (verdict === null && !cancelled);
-  const reviewerTag = review
-    ? review.crossFamily
-      ? `${reviewerLabel} · ${modelFamilyLabel(review.reviewerFamily)}`
-      : `${reviewerLabel} · same family as the Lead`
-    : reviewerLabel;
-
-  async function act(kind: "hand" | "dismiss") {
-    if (!review) return;
-    setBusy(kind);
-    setError(null);
-    try {
-      await (kind === "hand" ? onHand(review.id) : onDismiss(review.id));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  const findings = review?.findings?.trim() ? (
-    <MarkdownView
-      content={review.findings}
-      className={styles.traceMarkdown}
-      taskId={run.taskId}
-      baseDir={run.cwdScope}
-      onOpenFile={onOpenFile}
-      knownFileRefs={knownFileRefs}
-      mountedSlugs={mountedSlugs}
-    />
-  ) : null;
-
-  return (
-    <details className={styles.reviewCard} data-verdict={stateKey} open={defaultOpen}>
-      <summary className={styles.reviewHeader}>
-        <div className={ui.row} style={{ gap: 8, minWidth: 0, flexWrap: "wrap" }}>
-          <Shield size={13} color="var(--brand-gold)" />
-          <strong style={{ color: "var(--text-primary)", fontSize: 12.5 }}>
-            Review · {mountSlug}
-          </strong>
-          {review && (
-            <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-              {review.commitCount} commit{review.commitCount === 1 ? "" : "s"} ·{" "}
-              {shortReviewRef(review.baseRef)}..{shortReviewRef(review.headSha)}
-            </span>
-          )}
-          <span className={styles.routingTag} title={routingTooltip}>
-            {reviewerTag}
-          </span>
-        </div>
-        <div className={ui.row} style={{ gap: 8, flexShrink: 0 }}>
-          {review?.outcome === "handed" && (
-            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>Handed to Lead</span>
-          )}
-          {review?.outcome === "dismissed" && (
-            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>Dismissed</span>
-          )}
-          {tokenLabel && (
-            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              {tokenLabel}
-            </span>
-          )}
-          {isStreaming ? (
-            <LiveElapsedClock startedAt={run.startedAt} createdAt={run.createdAt} active />
-          ) : (
-            durationLabel && (
-              <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                {durationLabel}
-              </span>
-            )
-          )}
-          <span
-            className={ui.badge}
-            data-tone={failed ? "failed" : cancelled ? "closed" : (verdictMeta?.tone ?? "active")}
-          >
-            {isStreaming
-              ? "Reviewing"
-              : failed
-                ? "Failed"
-                : cancelled
-                  ? "Cancelled"
-                  : (verdictMeta?.label ?? run.status.replace(/_/g, " "))}
-          </span>
-        </div>
-      </summary>
-
-      {verdict === "clean" ? (
-        <div className={styles.reviewBody} style={{ color: "var(--text-secondary)" }}>
-          {findings ?? "No issues found."}
-        </div>
-      ) : verdict !== null && findings ? (
-        <div className={styles.reviewBody}>{findings}</div>
-      ) : (failed || cancelled) && run.errorMessage ? (
-        <div
-          className={styles.reviewBody}
-          style={{ color: failed ? "var(--status-failed)" : "var(--text-secondary)" }}
-        >
-          {run.errorMessage}
-        </div>
-      ) : null}
-
-      <details className={styles.reviewActivity} open={isStreaming && !verdict}>
-        <summary>Review activity</summary>
-        {children}
-      </details>
-
-      {(canDecide || error) && (
-        <div className={styles.reviewFooter}>
-          {canDecide && (
-            <>
-              <button
-                type="button"
-                className={`${ui.btn} ${ui.btnPrimary}`}
-                style={{ fontSize: 12, padding: "4px 10px" }}
-                disabled={busy !== null || leadBusy}
-                onClick={() => void act("hand")}
-              >
-                {busy === "hand" ? "Handing…" : "Hand to Lead"}
-              </button>
-              <button
-                type="button"
-                className={`${ui.btn} ${ui.btnGhost}`}
-                style={{ fontSize: 12, padding: "4px 10px" }}
-                disabled={busy !== null}
-                onClick={() => void act("dismiss")}
-              >
-                Dismiss
-              </button>
-              {leadBusy && <span>You can hand these over when the Lead finishes its turn.</span>}
-            </>
-          )}
-          {error && <span style={{ color: "var(--status-failed)" }}>{error}</span>}
-        </div>
-      )}
-    </details>
-  );
-}
-
-/** Compact user turn for a Lead turn that received a card's contents; they live on the card. */
-function HandedPrompt({
-  icon: Icon,
-  linkLabel,
-  onShow,
-  children,
-}: {
-  icon: typeof Shield;
-  linkLabel: string;
-  onShow: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className={styles.handedPrompt}>
-      <Icon size={13} color="var(--brand-gold)" />
-      <span>{children}</span>
-      <button type="button" className={styles.handedLink} onClick={onShow}>
-        {linkLabel}
-      </button>
-    </div>
-  );
-}
-
-function RunErrorCard({
-  run,
-  canRetry,
-  onRetryRun,
-  onEditFromHere,
-}: {
-  run: RunRecord;
-  canRetry: boolean;
-  onRetryRun: (runId: string) => Promise<void>;
-  onEditFromHere?: (run: RunRecord) => void;
-}) {
-  const [retrying, setRetrying] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const isInterrupted = Boolean(run.interruptedReason);
-  const parsed = useMemo(
-    () => parseRunErrorMessage(run.errorMessage, run.status, run.interruptedReason),
-    [run.errorMessage, run.status, run.interruptedReason],
-  );
-
-  async function handleCopy() {
-    try {
-      await navigator.clipboard.writeText(parsed.rawText);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Ignore clipboard permission errors
-    }
-  }
-
-  return (
-    <div className={styles.errorCard} data-tone={isInterrupted ? "interrupted" : "error"}>
-      <div className={styles.errorCardHeader}>
-        <span className={styles.errorCardTitle}>
-          <AlertCircle
-            size={14}
-            color={isInterrupted ? "var(--brand-gold)" : "var(--status-failed)"}
-          />
-          <span>{parsed.title}</span>
-        </span>
-        <div className={ui.row} style={{ gap: 6 }}>
-          <button
-            type="button"
-            className={`${ui.btn} ${ui.btnGhost}`}
-            style={{ fontSize: 11.5, padding: "3px 7px" }}
-            onClick={() => void handleCopy()}
-          >
-            {copied ? <Check size={11} /> : <Copy size={11} />}
-            {copied ? "Copied" : "Copy"}
-          </button>
-          {canRetry &&
-            !run.parentRunId &&
-            onEditFromHere &&
-            (run.status === "failed" || run.status === "cancelled") && (
-              <button
-                type="button"
-                className={ui.btn}
-                style={{ fontSize: 11.5, padding: "3px 8px" }}
-                disabled={retrying}
-                onClick={() => onEditFromHere(run)}
-              >
-                <Pencil size={11} /> Edit &amp; Retry
-              </button>
-            )}
-          {canRetry && (run.status === "failed" || run.status === "cancelled") && (
-            <button
-              type="button"
-              className={isInterrupted ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
-              style={{ fontSize: 11.5, padding: "3px 9px" }}
-              disabled={retrying}
-              onClick={async () => {
-                setRetrying(true);
-                try {
-                  await onRetryRun(run.id);
-                } finally {
-                  setRetrying(false);
-                }
-              }}
-            >
-              <RotateCcw size={11} />{" "}
-              {retrying
-                ? isInterrupted
-                  ? "Resuming..."
-                  : "Retrying..."
-                : isInterrupted
-                  ? "Resume"
-                  : "Retry"}
-            </button>
-          )}
-        </div>
-      </div>
-
-      <p className={styles.errorCardSummary}>{parsed.summary}</p>
-
-      {parsed.details && (
-        <details className={styles.errorDetails}>
-          <summary className={styles.errorDetailsSummary}>Technical details</summary>
-          <pre className={styles.errorDetailsPre}>{parsed.details}</pre>
-        </details>
-      )}
-    </div>
-  );
-}
-
-function StoppedTurnActions({
-  run,
-  canRetry,
-  onRetryRun,
-  onEditFromHere,
-}: {
-  run: RunRecord;
-  canRetry: boolean;
-  onRetryRun: (runId: string) => Promise<void>;
-  onEditFromHere?: (run: RunRecord) => void;
-}) {
-  const [retrying, setRetrying] = useState(false);
-  if (!canRetry) return null;
-
-  return (
-    <div className={styles.quietStoppedActions}>
-      {!run.parentRunId && onEditFromHere && (
-        <button
-          type="button"
-          className={styles.quietStoppedBtn}
-          disabled={retrying}
-          onClick={() => onEditFromHere(run)}
-        >
-          <Pencil size={11} />
-          <span>Edit &amp; retry</span>
-        </button>
-      )}
-      <button
-        type="button"
-        className={styles.quietStoppedBtn}
-        disabled={retrying}
-        onClick={async () => {
-          setRetrying(true);
-          try {
-            await onRetryRun(run.id);
-          } finally {
-            setRetrying(false);
-          }
-        }}
-      >
-        <RotateCcw size={11} />
-        <span>{retrying ? "Retrying…" : "Retry"}</span>
-      </button>
-    </div>
-  );
-}
-
-function RunTranscriptTimeline({
-  run,
-  blocks,
-  runMountEvents,
-  delegatedChildren,
-  stoppedActions,
-  suppressStoppedNote = false,
-  activeSubagentCount = 0,
-  hasPendingPermission = false,
-  hasPendingDecision = false,
-  hasDeltaContext = false,
-  isStreaming,
-  idlePlaceholder,
-  taskId,
-  baseDir,
-  onOpenFile,
-  onOpenToolOutput,
-  onOpenInspectorTool,
-  knownFileRefs,
-  mountedSlugs,
-  skillPathByNamespacedName,
-}: {
-  run: Pick<
-    RunRecord,
-    | "id"
-    | "status"
-    | "startedAt"
-    | "endedAt"
-    | "createdAt"
-    | "waitingForRunIds"
-    | "cwdScope"
-    | "interruptedReason"
-    | "errorMessage"
-  >;
-  blocks: RunTranscriptBlock[];
-  runMountEvents: VaelEvent[];
-  delegatedChildren?: React.ReactNode;
-  stoppedActions?: React.ReactNode;
-  suppressStoppedNote?: boolean;
-  activeSubagentCount?: number;
-  hasPendingPermission?: boolean;
-  hasPendingDecision?: boolean;
-  hasDeltaContext?: boolean;
-  isStreaming: boolean;
-  idlePlaceholder: string;
-  taskId?: string;
-  baseDir?: string;
-  onOpenFile?: (ref: ParsedFileReference) => void;
-  onOpenToolOutput?: (payload: {
-    toolName: string;
-    status: "running" | "completed" | "failed";
-    inputText: string | null;
-    outputText: string | null;
-  }) => void;
-  onOpenInspectorTool: (tool: InspectorToolId) => void;
-  knownFileRefs?: ReadonlySet<string>;
-  mountedSlugs?: readonly string[];
-  skillPathByNamespacedName: Map<string, string>;
-}) {
-  return (
-    <LiveWorkSpine
-      run={run}
-      blocks={blocks}
-      runMountEvents={runMountEvents}
-      renderMountEvent={(ev) => (
-        <WorkspaceMountEventCard
-          event={ev}
-          skillPathByNamespacedName={skillPathByNamespacedName}
-          onOpenFile={onOpenFile}
-          onOpenInspectorTool={onOpenInspectorTool}
-        />
-      )}
-      delegatedChildren={
-        delegatedChildren ? <div className={styles.delegationStack}>{delegatedChildren}</div> : null
-      }
-      stoppedActions={stoppedActions}
-      suppressStoppedNote={suppressStoppedNote}
-      activeSubagentCount={activeSubagentCount}
-      hasPendingPermission={hasPendingPermission}
-      hasPendingDecision={hasPendingDecision}
-      hasDeltaContext={hasDeltaContext}
-      isStreaming={isStreaming}
-      idlePlaceholder={idlePlaceholder}
-      cwdScope={run.cwdScope}
-      taskId={taskId}
-      baseDir={baseDir}
-      onOpenFile={onOpenFile}
-      onOpenToolOutput={onOpenToolOutput}
-      knownFileRefs={knownFileRefs}
-      mountedSlugs={mountedSlugs}
-    />
-  );
-}
-
-function withoutWeighingLines(blocks: RunTranscriptBlock[]): RunTranscriptBlock[] {
-  const idx = blocks.findLastIndex((b) => b.kind === "text" && b.text.trim().length > 0);
-  const last = blocks[idx];
-  if (last?.kind !== "text") return blocks;
-  const { reply } = parseCounselWeighing(last.text);
-  return reply ? blocks.with(idx, { ...last, text: reply }) : blocks;
-}
-
-const RunTurn = memo(function RunTurn({
-  attempts,
-  delegatedChildren,
-  review,
-  handedReview,
-  weighedCounsel,
-  canActOnReview,
-  leadBusy,
-  onHandReview,
-  onDismissReview,
-  onShowRun,
-  prevRun,
-  rewindRecord,
-  canUndoRewind,
-  undoingRewind,
-  eventsByRun,
-  mountEventsByRunId,
-  decisionsByRun,
-  pendingPermissionsByRunId,
-  primaryPendingDecisionId,
-  agentById,
-  agentNameById,
-  profileNameById,
-  taskPrimaryNodeId,
-  nodeNameById,
-  skillPathByNamespacedName,
-  knownFileRefs,
-  mountedSlugs,
-  promptCatalog,
-  canRetry,
-  canEditFromHere,
-  editBlockedByActiveRun = false,
-  isEditingThisTurn = false,
-  canSeekCounsel,
-  seekingCounsel,
-  onToggleSeekCounsel,
-  onRetryRun,
-  onEditFromHere,
-  onUndoRewind,
-  onOpenFile,
-  onOpenToolOutput,
-  onOpenInspectorTool,
-}: {
-  attempts: [RunRecord, ...RunRecord[]];
-  delegatedChildren?: readonly GroupedRunChain[];
-  review: ReviewRecord | null;
-  /** The review whose findings this turn received through "Hand to Lead". */
-  handedReview: ReviewRecord | null;
-  /** The counsel this turn weighed. */
-  weighedCounsel: CounselRecord | null;
-  canActOnReview: boolean;
-  leadBusy: boolean;
-  onHandReview: (reviewId: string) => Promise<void>;
-  onDismissReview: (reviewId: string) => Promise<void>;
-  onShowRun: (runId: string) => void;
-  /** The previous top-level turn, used to detect a change of agent or model. */
-  prevRun: RunRecord | null;
-  rewindRecord: TaskRewindRecord | null;
-  canUndoRewind: boolean;
-  undoingRewind: boolean;
-  eventsByRun: Map<string, VaelEvent[]>;
-  mountEventsByRunId: Map<string, VaelEvent[]>;
-  decisionsByRun: Map<string, DecisionRecord[]>;
-  pendingPermissionsByRunId: ReadonlyMap<string, PendingPermissionRequest[]>;
-  primaryPendingDecisionId: string | null;
-  agentById: Map<string, AgentCatalogEntry>;
-  agentNameById: Map<string, string>;
-  profileNameById: Map<string, string>;
-  taskPrimaryNodeId: string | null;
-  nodeNameById: Map<string, string>;
-  skillPathByNamespacedName: Map<string, string>;
-  knownFileRefs: ReadonlySet<string>;
-  mountedSlugs: readonly string[];
-  promptCatalog: PromptReferenceCatalog;
-  canRetry: boolean;
-  canEditFromHere: boolean;
-  editBlockedByActiveRun?: boolean;
-  isEditingThisTurn?: boolean;
-  canSeekCounsel?: boolean;
-  seekingCounsel?: boolean;
-  onToggleSeekCounsel?: () => void;
-  onRetryRun: (runId: string) => Promise<void>;
-  onEditFromHere: (run: RunRecord) => void;
-  onUndoRewind: (rewindId: string) => Promise<void>;
-  onOpenFile: (ref: ParsedFileReference) => void;
-  onOpenToolOutput: (payload: {
-    toolName: string;
-    status: "running" | "completed" | "failed";
-    inputText: string | null;
-    outputText: string | null;
-  }) => void;
-  onOpenInspectorTool: (tool: InspectorToolId) => void;
-}) {
-  const latestIndex = attempts.length - 1;
-  const [selectedAttemptIdx, setSelectedAttemptIdx] = useState(latestIndex);
-  const [copiedPrompt, setCopiedPrompt] = useState(false);
-  const [copiedRunLink, setCopiedRunLink] = useState(false);
-  const [copiedAnswer, setCopiedAnswer] = useState(false);
-
-  useEffect(() => {
-    setSelectedAttemptIdx(latestIndex);
-  }, [latestIndex]);
-
-  const safeIdx = Math.min(selectedAttemptIdx, latestIndex);
-  const run = attempts[safeIdx] ?? attempts[0];
-
-  const handleOpenRunFile = useCallback(
-    (ref: ParsedFileReference) => {
-      onOpenFile(resolveRunScopedFileReference(ref, run.cwdScope));
-    },
-    [onOpenFile, run.cwdScope],
-  );
-
-  const handleCopyPrompt = useCallback(() => {
-    if (!navigator.clipboard) return;
-    void navigator.clipboard.writeText(run.prompt).then(() => {
-      setCopiedPrompt(true);
-      window.setTimeout(() => setCopiedPrompt(false), 1500);
-    });
-  }, [run.prompt]);
-
-  const handleCopyRunLink = useCallback(() => {
-    if (!navigator.clipboard) return;
-    const url = `${window.location.origin}/?task=${encodeURIComponent(run.taskId)}&run=${encodeURIComponent(run.id)}`;
-    void navigator.clipboard.writeText(url).then(() => {
-      setCopiedRunLink(true);
-      window.setTimeout(() => setCopiedRunLink(false), 1500);
-    });
-  }, [run.taskId, run.id]);
-  const isLatestAttempt = safeIdx === latestIndex;
-  const runEvents = eventsByRun.get(run.id) ?? EMPTY_EVENTS;
-  const liveTranscript = useVaelStore((s) => s.liveTranscripts[run.id]);
-  const runMountEvents = mountEventsByRunId.get(run.id) ?? EMPTY_EVENTS;
-  const decisions = decisionsByRun.get(run.id) ?? EMPTY_DECISIONS;
-  const agentDisplayName = agentNameById.get(run.agentId) ?? run.agentId;
-  const modelDisplayName =
-    run.model !== "default" ? resolveModelDisplayName(agentById.get(run.agentId), run.model) : null;
-  const profileDisplayName = run.profileId
-    ? (profileNameById.get(run.profileId) ?? run.profileId)
-    : null;
-  const sessionFallback = useMemo(() => {
-    const ev = runEvents.find((e) => e.type === "run.session_fallback");
-    if (!ev) return null;
-    return {
-      requested: ev.payload.requested === "fork" ? "fork" : "resume",
-      reason: typeof ev.payload.reason === "string" ? ev.payload.reason : null,
-    };
-  }, [runEvents]);
-  const { blocks, hasDeltaContext, handoffMeta } = useMemo(() => {
-    const startedEvent = runEvents.find((ev) => ev.type === "run.started");
-    const deltaSynced = startedEvent?.payload.hasDeltaContext === true;
-    const rawHandoff = startedEvent?.payload.handoff as
-      | {
-          mode?: "full" | "delta";
-          totalPriorTurns?: number;
-          includedTurnNumbers?: number[];
-          omittedTurnCount?: number;
-          eventCount?: number;
-          charCount?: number;
-          truncated?: boolean;
-        }
-      | undefined;
-    const handoff =
-      rawHandoff && (rawHandoff.mode === "full" || rawHandoff.mode === "delta")
-        ? {
-            mode: rawHandoff.mode,
-            totalPriorTurns: rawHandoff.totalPriorTurns ?? 0,
-            includedTurnNumbers: Array.isArray(rawHandoff.includedTurnNumbers)
-              ? rawHandoff.includedTurnNumbers
-              : [],
-            omittedTurnCount: rawHandoff.omittedTurnCount ?? 0,
-            eventCount: rawHandoff.eventCount ?? 0,
-            charCount: rawHandoff.charCount ?? 0,
-            truncated: Boolean(rawHandoff.truncated),
-          }
-        : null;
-    // Settled runs carry their transcript; live runs are projected from the run stream. Runs
-    // recorded before the stream existed are rebuilt from their `run.delta` events.
-    const transcript =
-      run.transcript ??
-      liveTranscript ??
-      buildTranscriptFromEvents(runEvents, run.summary ?? undefined);
-    const allBlocks = getTranscriptBlocks(transcript, run.summary ?? undefined);
-    return {
-      // The counsel card shows the closing lines of a turn that weighed it.
-      blocks: weighedCounsel?.position ? withoutWeighingLines(allBlocks) : allBlocks,
-      hasDeltaContext: deltaSynced,
-      handoffMeta: handoff,
-    };
-  }, [runEvents, run.summary, run.transcript, liveTranscript, weighedCounsel?.position]);
-
-  const isOptimisticRun = isOptimisticRunId(run.id);
-  const isStreaming =
-    run.status === "queued" || run.status === "running" || run.status === "starting";
-  const hasPendingPermission = (pendingPermissionsByRunId.get(run.id)?.length ?? 0) > 0;
-  const hasPendingDecision = decisions.some((d) => d.status === "pending");
-  const activeSubagentCount = useMemo(
-    () =>
-      (delegatedChildren ?? []).filter(
-        (child) =>
-          child.run.status === "queued" ||
-          child.run.status === "starting" ||
-          child.run.status === "running" ||
-          child.run.status === "waiting_children",
-      ).length,
-    [delegatedChildren],
-  );
-  const runLiveState = useMemo(
-    () =>
-      deriveRunLiveState({
-        run,
-        blocks,
-        mountEventCount: runMountEvents.length,
-        activeSubagentCount,
-        hasPendingPermission,
-        hasPendingDecision,
-        hasDeltaContext,
-      }),
-    [
-      run,
-      blocks,
-      runMountEvents.length,
-      activeSubagentCount,
-      hasPendingPermission,
-      hasPendingDecision,
-      hasDeltaContext,
-    ],
-  );
-  const showLiveClock =
-    isStreaming ||
-    hasPendingPermission ||
-    hasPendingDecision ||
-    run.status === "waiting_decision" ||
-    run.status === "waiting_children";
-  const clockPaused =
-    hasPendingPermission || hasPendingDecision || run.status === "waiting_decision";
-  const assistantTextForCopy = useMemo(
-    () =>
-      blocks
-        .filter((b): b is Extract<(typeof blocks)[number], { kind: "text" }> => b.kind === "text")
-        .map((b) => b.text.trim())
-        .filter(Boolean)
-        .join("\n\n"),
-    [blocks],
-  );
-  const handleCopyAnswer = useCallback(() => {
-    if (!navigator.clipboard || !assistantTextForCopy) return;
-    void navigator.clipboard.writeText(assistantTextForCopy).then(() => {
-      setCopiedAnswer(true);
-      window.setTimeout(() => setCopiedAnswer(false), 1500);
-    });
-  }, [assistantTextForCopy]);
-  const isDelegatedChild = Boolean(run.parentRunId);
-  const crossMachineName =
-    taskPrimaryNodeId && run.nodeId && run.nodeId !== taskPrimaryNodeId
-      ? (nodeNameById.get(run.nodeId) ?? run.nodeId)
-      : null;
-  const durationLabel = formatRunDuration(run);
-  const tokenLabel = formatRunTokens(run.tokenUsage);
-  const optionEntries = Object.entries(run.providerOptions ?? {});
-  const optionValues = Object.values(run.providerOptions ?? {}).filter(Boolean);
-  const primarySpeakerLabel = profileDisplayName ?? modelDisplayName ?? agentDisplayName;
-  const runConfigTooltip = [
-    profileDisplayName ? `Preset: ${profileDisplayName}` : null,
-    agentDisplayName,
-    run.model !== "default" ? run.model : null,
-    run.readOnly ? "Read-only" : PERMISSION_MODE_META[run.permissionMode].shortLabel,
-    run.cwdScope !== "." ? run.cwdScope : null,
-    ...optionEntries.map(([k, v]) => `${k}=${v}`),
-  ]
-    .filter(Boolean)
-    .join(" · ");
-  const routingTooltip = run.routingReason
-    ? `${ROUTING_SOURCE_TAGS[run.routingSource]}: ${run.routingReason}`
-    : ROUTING_SOURCE_TAGS[run.routingSource];
-  const brainChanged =
-    !isDelegatedChild &&
-    prevRun !== null &&
-    (prevRun.agentId !== run.agentId ||
-      prevRun.model !== run.model ||
-      (prevRun.profileId ?? null) !== (run.profileId ?? null));
-  const showHandoffDivider = !isDelegatedChild && brainChanged;
-  const hideSyntheticUserTurn = isSyntheticSystemResumeRun(run);
-
-  const renderedDelegatedChildren =
-    delegatedChildren && delegatedChildren.length > 0
-      ? delegatedChildren.map((child) => (
-          <RunTurn
-            key={child.rootRunId}
-            attempts={child.attempts}
-            delegatedChildren={child.delegatedChildren}
-            review={null}
-            handedReview={null}
-            weighedCounsel={null}
-            canActOnReview={canActOnReview}
-            leadBusy={leadBusy}
-            onHandReview={onHandReview}
-            onDismissReview={onDismissReview}
-            onShowRun={onShowRun}
-            prevRun={null}
-            rewindRecord={null}
-            canUndoRewind={false}
-            undoingRewind={false}
-            eventsByRun={eventsByRun}
-            mountEventsByRunId={mountEventsByRunId}
-            decisionsByRun={decisionsByRun}
-            pendingPermissionsByRunId={pendingPermissionsByRunId}
-            primaryPendingDecisionId={primaryPendingDecisionId}
-            agentById={agentById}
-            agentNameById={agentNameById}
-            profileNameById={profileNameById}
-            taskPrimaryNodeId={taskPrimaryNodeId}
-            nodeNameById={nodeNameById}
-            skillPathByNamespacedName={skillPathByNamespacedName}
-            knownFileRefs={knownFileRefs}
-            mountedSlugs={mountedSlugs}
-            promptCatalog={promptCatalog}
-            canRetry={canRetry}
-            canEditFromHere={false}
-            onRetryRun={onRetryRun}
-            onEditFromHere={onEditFromHere}
-            onUndoRewind={onUndoRewind}
-            onOpenFile={onOpenFile}
-            onOpenToolOutput={onOpenToolOutput}
-            onOpenInspectorTool={onOpenInspectorTool}
-          />
-        ))
-      : null;
-
-  if (run.triggerKind === "review") {
-    return (
-      <ReviewTurn
-        run={run}
-        review={review}
-        reviewerLabel={modelDisplayName ?? agentDisplayName}
-        routingTooltip={routingTooltip}
-        durationLabel={durationLabel}
-        tokenLabel={tokenLabel}
-        isStreaming={isStreaming}
-        canAct={canActOnReview}
-        leadBusy={leadBusy}
-        onHand={onHandReview}
-        onDismiss={onDismissReview}
-        onOpenFile={handleOpenRunFile}
-        knownFileRefs={knownFileRefs}
-        mountedSlugs={mountedSlugs}
-      >
-        <RunTranscriptTimeline
-          run={run}
-          blocks={blocks}
-          runMountEvents={runMountEvents}
-          hasPendingPermission={hasPendingPermission}
-          hasPendingDecision={hasPendingDecision}
-          hasDeltaContext={hasDeltaContext}
-          isStreaming={isStreaming}
-          idlePlaceholder="Reading the changes"
-          taskId={run.taskId}
-          baseDir={run.cwdScope}
-          onOpenFile={handleOpenRunFile}
-          onOpenToolOutput={onOpenToolOutput}
-          onOpenInspectorTool={onOpenInspectorTool}
-          knownFileRefs={knownFileRefs}
-          mountedSlugs={mountedSlugs}
-          skillPathByNamespacedName={skillPathByNamespacedName}
-        />
-      </ReviewTurn>
-    );
-  }
-
-  if (isDelegatedChild) {
-    return (
-      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <details
-          className={styles.delegationCard}
-          data-status={run.status}
-          open={isStreaming || run.status === "failed" || decisions.length > 0}
-        >
-          <summary className={styles.delegationSummary}>
-            <div className={ui.row} style={{ gap: 8, minWidth: 0, flexWrap: "wrap" }}>
-              <Layers size={13} color="var(--brand-gold)" />
-              <strong style={{ color: "var(--text-primary)", fontSize: 12.5 }}>
-                {profileDisplayName ?? run.alias}
-              </strong>
-              <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                {agentDisplayName}
-                {run.model !== "default" ? ` · ${run.model}` : ""}
-                {optionValues.length > 0 ? ` · ${optionValues.join(" · ")}` : ""}
-              </span>
-              {run.readOnly && (
-                <span className="mono" style={{ fontSize: 11, color: "var(--brand-gold)" }}>
-                  Read-only
-                </span>
-              )}
-              {run.cwdScope !== "." && (
-                <span className="mono" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
-                  {run.cwdScope}
-                </span>
-              )}
-              {crossMachineName && (
-                <span className={styles.crossMachineTag}>Ran on {crossMachineName}</span>
-              )}
-              {run.routingSource !== "legacy" && (
-                <span className={styles.routingTag} title={routingTooltip}>
-                  {ROUTING_SOURCE_TAGS[run.routingSource]}
-                </span>
-              )}
-              {showLiveClock && (
-                <span className={liveSpine.subagentLivePreview}>
-                  <span
-                    className={liveSpine.subagentLiveDot}
-                    data-tone={runLiveState.tone === "blocked" ? "blocked" : "live"}
-                    data-blocked-kind={
-                      runLiveState.tone === "blocked"
-                        ? (runLiveState.blockedReason ?? undefined)
-                        : undefined
-                    }
-                    aria-hidden="true"
-                  />
-                  <span>{runLiveState.frontierLabel}</span>
-                </span>
-              )}
-            </div>
-            <div className={ui.row} style={{ gap: 8, flexShrink: 0 }}>
-              {tokenLabel && (
-                <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  {tokenLabel}
-                </span>
-              )}
-              {showLiveClock ? (
-                <LiveElapsedClock
-                  startedAt={run.startedAt}
-                  createdAt={run.createdAt}
-                  active
-                  paused={clockPaused}
-                  showDot={false}
-                />
-              ) : (
-                durationLabel && (
-                  <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                    {durationLabel}
-                  </span>
-                )
-              )}
-              {!isStreaming && (
-                <span
-                  className={ui.badge}
-                  data-tone={
-                    run.status === "completed"
-                      ? "review"
-                      : run.status === "failed"
-                        ? "failed"
-                        : run.status === "waiting_decision" || run.status === "waiting_children"
-                          ? "decision"
-                          : "active"
-                  }
-                >
-                  {run.status.replace(/_/g, " ")}
-                </span>
-              )}
-            </div>
-          </summary>
-
-          <div className={styles.delegationBody}>
-            {run.routingSource !== "legacy" && run.routingReason && (
-              <div className={styles.routingReason}>{run.routingReason}</div>
-            )}
-            <div className={styles.delegationBrief}>
-              {(() => {
-                const allAtts = run.attachments ?? [];
-                const citedIds = extractCitedAttachmentIds(run.prompt, allAtts);
-                const unreferencedAtts = allAtts.filter((a) => !citedIds.has(a.id));
-                return (
-                  <>
-                    {run.prompt.trim().length > 0 && (
-                      <PromptRichText
-                        text={run.prompt}
-                        catalog={promptCatalog}
-                        attachments={allAtts}
-                        onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-                        onOpenRepoFiles={() => onOpenInspectorTool("files")}
-                      />
-                    )}
-                    {unreferencedAtts.length > 0 && (
-                      <RunAttachmentGallery
-                        attachments={unreferencedAtts}
-                        allTurnAttachments={allAtts}
-                        hasPromptText={run.prompt.trim().length > 0}
-                        align="start"
-                        onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-                      />
-                    )}
-                  </>
-                );
-              })()}
-            </div>
-
-            <RunTranscriptTimeline
-              run={run}
-              blocks={blocks}
-              runMountEvents={runMountEvents}
-              delegatedChildren={renderedDelegatedChildren}
-              stoppedActions={
-                isUserStoppedRun(run) ? (
-                  <StoppedTurnActions
-                    run={run}
-                    canRetry={canRetry && isLatestAttempt}
-                    onRetryRun={onRetryRun}
-                  />
-                ) : undefined
-              }
-              activeSubagentCount={activeSubagentCount}
-              hasPendingPermission={hasPendingPermission}
-              hasPendingDecision={hasPendingDecision}
-              hasDeltaContext={hasDeltaContext}
-              isStreaming={isStreaming}
-              idlePlaceholder="Waking subagent"
-              taskId={run.taskId}
-              baseDir={run.cwdScope}
-              onOpenFile={handleOpenRunFile}
-              onOpenToolOutput={onOpenToolOutput}
-              onOpenInspectorTool={onOpenInspectorTool}
-              knownFileRefs={knownFileRefs}
-              mountedSlugs={mountedSlugs}
-              skillPathByNamespacedName={skillPathByNamespacedName}
-            />
-
-            {!isUserStoppedRun(run) &&
-              (Boolean(run.errorMessage?.trim()) ||
-                run.status === "failed" ||
-                (run.status === "cancelled" && run.interruptedReason !== "steered")) && (
-                <RunErrorCard
-                  run={run}
-                  canRetry={canRetry && isLatestAttempt}
-                  onRetryRun={onRetryRun}
-                />
-              )}
-          </div>
-        </details>
-
-        {decisions.map((d) => (
-          <DecisionCard
-            key={d.id}
-            decision={d}
-            isPrimaryPending={d.id === primaryPendingDecisionId}
-          />
-        ))}
-      </div>
-    );
-  }
-
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      {showHandoffDivider && (
-        <div className={styles.handoffDivider}>
-          {handoffMeta ? (
-            <Popover.Root>
-              <Popover.Trigger className={styles.handoffBadgeBtn}>
-                <ArrowRightLeft size={11} color="var(--brand-gold)" />
-                <span>
-                  {handoffMeta.mode === "full" ? "Handed off to" : "Context synced to"}{" "}
-                  {profileDisplayName
-                    ? `${profileDisplayName} · ${modelDisplayName ?? agentDisplayName}`
-                    : (modelDisplayName ?? agentDisplayName)}
-                </span>
-                <span className={styles.handoffMetaPill}>
-                  {handoffMeta.includedTurnNumbers.length > 0
-                    ? handoffMeta.omittedTurnCount > 0
-                      ? `${handoffMeta.includedTurnNumbers.length}/${handoffMeta.includedTurnNumbers.length + handoffMeta.omittedTurnCount} turns`
-                      : `${handoffMeta.includedTurnNumbers.length} turn${handoffMeta.includedTurnNumbers.length === 1 ? "" : "s"}`
-                    : `${handoffMeta.eventCount} event${handoffMeta.eventCount === 1 ? "" : "s"}`}
-                </span>
-              </Popover.Trigger>
-              <Popover.Portal>
-                <Popover.Positioner sideOffset={6} align="center">
-                  <Popover.Popup
-                    className={styles.handoffPopup}
-                    initialFocus={skipTouchInitialFocus}
-                  >
-                    <div className={styles.handoffPopupTitle}>
-                      {handoffMeta.mode === "full"
-                        ? "Provider context handoff"
-                        : "Incremental delta sync"}
-                    </div>
-                    <div className={styles.handoffPopupRow}>
-                      <span>Included turns</span>
-                      <span className="mono">
-                        {handoffMeta.includedTurnNumbers.length > 0
-                          ? handoffMeta.includedTurnNumbers.map((n) => `#${n}`).join(", ")
-                          : "None"}
-                      </span>
-                    </div>
-                    {handoffMeta.omittedTurnCount > 0 && (
-                      <div className={styles.handoffPopupRow}>
-                        <span>Omitted (on-demand via MCP)</span>
-                        <span className="mono">{handoffMeta.omittedTurnCount}</span>
-                      </div>
-                    )}
-                    {handoffMeta.eventCount > 0 && (
-                      <div className={styles.handoffPopupRow}>
-                        <span>Workspace events</span>
-                        <span className="mono">{handoffMeta.eventCount}</span>
-                      </div>
-                    )}
-                    <div className={styles.handoffPopupRow}>
-                      <span>Payload size</span>
-                      <span className="mono">
-                        {handoffMeta.charCount >= 1000
-                          ? `${(handoffMeta.charCount / 1000).toFixed(1)}k chars`
-                          : `${handoffMeta.charCount} chars`}
-                      </span>
-                    </div>
-                  </Popover.Popup>
-                </Popover.Positioner>
-              </Popover.Portal>
-            </Popover.Root>
-          ) : (
-            <span className={styles.handoffBadge}>
-              <ArrowRightLeft size={11} color="var(--brand-gold)" />
-              {hasDeltaContext ? "Context synced to" : "Switched to"}{" "}
-              {profileDisplayName
-                ? `${profileDisplayName} · ${modelDisplayName ?? agentDisplayName}`
-                : (modelDisplayName ?? agentDisplayName)}
-            </span>
-          )}
-        </div>
-      )}
-
-      {sessionFallback && (
-        <div className={styles.handoffDivider}>
-          <span className={styles.handoffBadge} title={sessionFallback.reason ?? undefined}>
-            <RefreshCw size={11} color="var(--brand-gold)" />
-            {sessionFallback.requested === "fork"
-              ? "Could not fork the agent session · started fresh with a context handoff"
-              : "Could not resume the agent session · started fresh with a context handoff"}
-          </span>
-        </div>
-      )}
-
-      {rewindRecord && (rewindRecord.codeRestored || rewindRecord.supersededCount > 1) && (
-        <div className={styles.rewindDivider}>
-          <span className={styles.rewindDividerInner}>
-            <History size={11} style={{ flexShrink: 0, opacity: 0.8 }} />
-            <span>
-              Rewound {rewindRecord.supersededCount} turn
-              {rewindRecord.supersededCount === 1 ? "" : "s"}
-              {rewindRecord.codeRestored ? ", restored code" : ""}
-            </span>
-            {canUndoRewind && (
-              <button
-                type="button"
-                className={styles.rewindUndoLink}
-                disabled={undoingRewind}
-                onClick={() => void onUndoRewind(rewindRecord.id)}
-              >
-                {undoingRewind ? "Undoing…" : "Undo"}
-              </button>
-            )}
-          </span>
-        </div>
-      )}
-
-      {/* Right-aligned User Turn (hidden for automated decision/child-wakeup resumes) */}
-      {!hideSyntheticUserTurn &&
-        (() => {
-          const hasUserPromptBubble = Boolean(
-            handedReview || weighedCounsel || run.prompt.trim().length > 0,
-          );
-          const allUserAttachments = run.attachments ?? [];
-          const citedAttachmentIds = extractCitedAttachmentIds(run.prompt, allUserAttachments);
-          const unreferencedUserAttachments = allUserAttachments.filter(
-            (a) => !citedAttachmentIds.has(a.id),
-          );
-          const hasUserAttachments = unreferencedUserAttachments.length > 0;
-          return (
-            <div className={styles.userTurnBlock}>
-              {hasUserAttachments && (
-                <div
-                  className={styles.userTurnAttachments}
-                  data-editing={isEditingThisTurn && !hasUserPromptBubble ? "true" : undefined}
-                >
-                  <RunAttachmentGallery
-                    attachments={unreferencedUserAttachments}
-                    allTurnAttachments={allUserAttachments}
-                    align="end"
-                    onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-                  />
-                  {isEditingThisTurn && !hasUserPromptBubble && (
-                    <span className={styles.userTurnEditingBadge}>
-                      <Pencil size={10} />
-                      <span>Editing</span>
-                    </span>
-                  )}
-                </div>
-              )}
-
-              {hasUserPromptBubble && (
-                <div
-                  className={styles.userTurn}
-                  data-editing={isEditingThisTurn ? "true" : undefined}
-                >
-                  <div className={styles.userTurnContent}>
-                    {handedReview ? (
-                      <HandedPrompt
-                        icon={Shield}
-                        linkLabel="Show findings"
-                        onShow={() => onShowRun(handedReview.runId)}
-                      >
-                        Handed the review of <span className="mono">{handedReview.mountSlug}</span>{" "}
-                        to the Lead
-                      </HandedPrompt>
-                    ) : weighedCounsel ? (
-                      <HandedPrompt
-                        icon={Scale}
-                        linkLabel="Show counsel"
-                        onShow={() => onShowRun(weighedCounsel.targetRunId)}
-                      >
-                        Asked the Lead to weigh the counsel on its answer
-                      </HandedPrompt>
-                    ) : (
-                      <div className={styles.userTurnText}>
-                        <PromptRichText
-                          text={run.prompt}
-                          catalog={promptCatalog}
-                          attachments={allUserAttachments}
-                          onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-                          onOpenRepoFiles={() => onOpenInspectorTool("files")}
-                        />
-                      </div>
-                    )}
-                  </div>
-                  {isEditingThisTurn && (
-                    <span className={styles.userTurnEditingBadge}>
-                      <Pencil size={10} />
-                      <span>Editing</span>
-                    </span>
-                  )}
-                </div>
-              )}
-
-              <div className={styles.userTurnFooter}>
-                <div
-                  className={styles.userTurnActions}
-                  data-visible={copiedPrompt || copiedRunLink ? "true" : undefined}
-                >
-                  {(canEditFromHere || editBlockedByActiveRun) &&
-                    !isOptimisticRun &&
-                    !isEditingThisTurn && (
-                      <button
-                        type="button"
-                        className={styles.userTurnIconBtn}
-                        disabled={!canEditFromHere}
-                        title={
-                          canEditFromHere ? "Edit from here" : "Stop the current run before editing"
-                        }
-                        aria-label={
-                          canEditFromHere ? "Edit from here" : "Stop the current run before editing"
-                        }
-                        onClick={() => {
-                          if (canEditFromHere) onEditFromHere(run);
-                        }}
-                      >
-                        <Pencil size={13} />
-                      </button>
-                    )}
-                  {!isOptimisticRun && (
-                    <button
-                      type="button"
-                      className={styles.userTurnIconBtn}
-                      data-copied={copiedRunLink ? "true" : undefined}
-                      title={copiedRunLink ? "Link copied" : "Copy turn link"}
-                      aria-label="Copy turn link"
-                      onClick={handleCopyRunLink}
-                    >
-                      {copiedRunLink ? <Check size={13} /> : <Link2 size={13} />}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className={styles.userTurnIconBtn}
-                    data-copied={copiedPrompt ? "true" : undefined}
-                    title={copiedPrompt ? "Copied" : "Copy message"}
-                    aria-label="Copy message"
-                    onClick={handleCopyPrompt}
-                  >
-                    {copiedPrompt ? <Check size={13} /> : <Copy size={13} />}
-                  </button>
-                </div>
-
-                <div className={styles.userTurnMeta}>
-                  {run.steeredFromRunId && (
-                    <span className={styles.userTurnSteeredMeta}>
-                      <CornerDownRight size={11} />
-                      <span>Steered</span>
-                    </span>
-                  )}
-                  {run.cwdScope !== "." && <span className="mono">{run.cwdScope}</span>}
-                  {rewindRecord &&
-                    !rewindRecord.codeRestored &&
-                    rewindRecord.supersededCount <= 1 && (
-                      <span className={styles.userTurnEditedMeta}>
-                        <span>Edited</span>
-                        {canUndoRewind && (
-                          <button
-                            type="button"
-                            className={styles.rewindUndoLink}
-                            disabled={undoingRewind}
-                            onClick={() => void onUndoRewind(rewindRecord.id)}
-                          >
-                            {undoingRewind ? "Undoing…" : "Undo"}
-                          </button>
-                        )}
-                      </span>
-                    )}
-                </div>
-              </div>
-            </div>
-          );
-        })()}
-
-      {/* Borderless Editorial Agent Turn */}
-      <div className={styles.agentTurn}>
-        <div className={styles.agentTurnHeader}>
-          <div className={ui.row} style={{ gap: 8 }}>
-            <strong
-              style={{ color: "var(--text-primary)", fontSize: 13 }}
-              title={
-                run.routingSource === "legacy"
-                  ? runConfigTooltip
-                  : `${runConfigTooltip}\n${routingTooltip}`
-              }
-            >
-              {primarySpeakerLabel}
-            </strong>
-            {crossMachineName && (
-              <span className={styles.crossMachineTag}>Ran on {crossMachineName}</span>
-            )}
-            {run.status !== "completed" &&
-              !(run.status === "cancelled" && run.interruptedReason === "steered") &&
-              !isUserStoppedRun(run) &&
-              !isStreaming && (
-                <span
-                  className={ui.badge}
-                  data-tone={
-                    run.status === "waiting_decision" ||
-                    run.status === "waiting_children" ||
-                    run.interruptedReason
-                      ? "decision"
-                      : run.status === "failed"
-                        ? "failed"
-                        : "closed"
-                  }
-                >
-                  {run.interruptedReason
-                    ? "interrupted"
-                    : run.status === "waiting_children" && run.waitingForRunIds.length > 0
-                      ? `Waiting on ${run.waitingForRunIds.length} subagent${run.waitingForRunIds.length > 1 ? "s" : ""}`
-                      : run.status.replace(/_/g, " ")}
-                </span>
-              )}
-          </div>
-          <div className={ui.row} style={{ gap: 8 }}>
-            {attempts.length > 1 && (
-              <span className={styles.attemptPager} title="Switch between retry attempts">
-                <button
-                  type="button"
-                  className={styles.attemptPagerBtn}
-                  disabled={safeIdx === 0}
-                  aria-label="Previous attempt"
-                  onClick={() => setSelectedAttemptIdx((i) => Math.max(0, i - 1))}
-                >
-                  <ChevronLeft size={11} />
-                </button>
-                <span>
-                  {safeIdx + 1}/{attempts.length}
-                </span>
-                <button
-                  type="button"
-                  className={styles.attemptPagerBtn}
-                  disabled={safeIdx >= latestIndex}
-                  aria-label="Next attempt"
-                  onClick={() => setSelectedAttemptIdx((i) => Math.min(latestIndex, i + 1))}
-                >
-                  <ChevronRight size={11} />
-                </button>
-              </span>
-            )}
-            {tokenLabel && (
-              <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                {tokenLabel}
-              </span>
-            )}
-            {showLiveClock ? (
-              <LiveElapsedClock
-                startedAt={run.startedAt}
-                createdAt={run.createdAt}
-                active
-                paused={clockPaused}
-              />
-            ) : (
-              durationLabel && (
-                <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  {durationLabel}
-                </span>
-              )
-            )}
-            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              {new Date(run.createdAt).toLocaleTimeString([], {
-                hour: "2-digit",
-                minute: "2-digit",
-              })}
-            </span>
-          </div>
-        </div>
-
-        <RunTranscriptTimeline
-          run={run}
-          blocks={blocks}
-          runMountEvents={runMountEvents}
-          delegatedChildren={renderedDelegatedChildren}
-          stoppedActions={
-            isUserStoppedRun(run) && !isEditingThisTurn ? (
-              <StoppedTurnActions
-                run={run}
-                canRetry={canRetry && isLatestAttempt}
-                onRetryRun={onRetryRun}
-                onEditFromHere={canEditFromHere ? onEditFromHere : undefined}
-              />
-            ) : undefined
-          }
-          suppressStoppedNote={isEditingThisTurn}
-          activeSubagentCount={activeSubagentCount}
-          hasPendingPermission={hasPendingPermission}
-          hasPendingDecision={hasPendingDecision}
-          hasDeltaContext={hasDeltaContext}
-          isStreaming={isStreaming}
-          idlePlaceholder="Waking session"
-          taskId={run.taskId}
-          baseDir={run.cwdScope}
-          onOpenFile={handleOpenRunFile}
-          onOpenToolOutput={onOpenToolOutput}
-          onOpenInspectorTool={onOpenInspectorTool}
-          knownFileRefs={knownFileRefs}
-          mountedSlugs={mountedSlugs}
-          skillPathByNamespacedName={skillPathByNamespacedName}
-        />
-
-        {isEditingThisTurn && (run.status === "cancelled" || run.status === "failed") ? (
-          <div className={styles.editingTurnPlaceholder}>
-            <Pencil size={12} />
-            <span>Rewriting in composer below…</span>
-          </div>
-        ) : (
-          !isUserStoppedRun(run) &&
-          (Boolean(run.errorMessage?.trim()) ||
-            run.status === "failed" ||
-            (run.status === "cancelled" && run.interruptedReason !== "steered")) && (
-            <RunErrorCard
-              run={run}
-              canRetry={canRetry && isLatestAttempt}
-              onRetryRun={onRetryRun}
-              onEditFromHere={canEditFromHere ? onEditFromHere : undefined}
-            />
-          )
-        )}
-
-        {!isStreaming && (canSeekCounsel || assistantTextForCopy.length > 0) && (
-          <div className={styles.agentTurnFooter}>
-            <div
-              className={styles.agentTurnActions}
-              data-visible={copiedAnswer || canSeekCounsel || seekingCounsel ? "true" : undefined}
-            >
-              {canSeekCounsel && onToggleSeekCounsel && (
-                <button
-                  type="button"
-                  className={styles.userTurnIconBtn}
-                  data-active={seekingCounsel ? "true" : undefined}
-                  title="Seek counsel from other models"
-                  aria-label="Seek counsel"
-                  aria-expanded={Boolean(seekingCounsel)}
-                  onClick={onToggleSeekCounsel}
-                >
-                  <Scale size={13} />
-                </button>
-              )}
-              {assistantTextForCopy.length > 0 && (
-                <button
-                  type="button"
-                  className={styles.userTurnIconBtn}
-                  data-copied={copiedAnswer ? "true" : undefined}
-                  title={copiedAnswer ? "Copied" : "Copy response"}
-                  aria-label="Copy response"
-                  onClick={handleCopyAnswer}
-                >
-                  {copiedAnswer ? <Check size={13} /> : <Copy size={13} />}
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-      </div>
-
-      {decisions.map((d) => (
-        <DecisionCard
-          key={d.id}
-          decision={d}
-          isPrimaryPending={d.id === primaryPendingDecisionId}
-        />
-      ))}
-    </div>
-  );
-});
+import { DecisionCard } from "./task/DecisionCard.js";
+import { MountedRepoActions, MountedRepoChip } from "./task/MountedRepoActions.js";
+import { PermissionApprovalCard } from "./task/PermissionApprovalCard.js";
+import {
+  extractRunPreviewText,
+  formatScrubberHeadline,
+  parseRunErrorMessage,
+  RunTranscriptTimeline,
+  RunTurn,
+} from "./task/RunTurn.js";
+import { type AmbientRepoDiffStats, TaskAmbientCard } from "./task/TaskAmbientCard.js";
+import { WorkspaceMountEventCard } from "./task/WorkspaceMountEventCard.js";
 
 export function TaskDetailView({
   task,
@@ -2187,6 +262,8 @@ export function TaskDetailView({
   }
   const [titleDraft, setTitleDraft] = useState(task.title);
   const [regeneratingTitle, setRegeneratingTitle] = useState(false);
+  const titleDirtyRef = useRef(false);
+  const regeneratingTitleRef = useRef(false);
   const [repoRef, setRepoRef] = useState("");
   const [mountMode, setMountMode] = useState<MountMode>(settings.defaultMountMode);
   const [mountBaseRef, setMountBaseRef] = useState("");
@@ -2249,6 +326,10 @@ export function TaskDetailView({
 
   const timelineViewportRef = useRef<HTMLDivElement | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const rewindPreviewRequestRef = useRef<{
+    runId: string;
+    promise: Promise<RunRewindPreview>;
+  } | null>(null);
   const timelineInnerRef = useRef<HTMLDivElement | null>(null);
   const prevTimelineCountRef = useRef<number>(0);
   const prevFirstItemKeyRef = useRef<string | null>(null);
@@ -2266,6 +347,10 @@ export function TaskDetailView({
     })(),
   );
   const prevScrollTopRef = useRef(0);
+  const lastInnerWidthRef = useRef(0);
+  const readingAnchorRef = useRef<TimelineScrollAnchor | null>(null);
+  const lastTimelinePointerTargetRef = useRef<{ element: HTMLElement; at: number } | null>(null);
+  const anchorOnPreviewOpenRef = useRef<() => void>(() => {});
   const isProgrammaticScrollRef = useRef(false);
   const programmaticScrollTimerRef = useRef<number | null>(null);
   const lastUserDownwardGestureAtRef = useRef(0);
@@ -2321,11 +406,13 @@ export function TaskDetailView({
   useEffect(() => {
     if (lastTitleTaskIdRef.current !== task.id) {
       lastTitleTaskIdRef.current = task.id;
+      titleDirtyRef.current = false;
       setEditingTitle(false);
       setTitleDraft(task.title);
       return;
     }
-    if (!editingTitle) {
+    if (!editingTitle || !titleDirtyRef.current) {
+      titleDirtyRef.current = false;
       setTitleDraft(task.title);
     }
   }, [task.id, task.title, editingTitle]);
@@ -2339,10 +426,29 @@ export function TaskDetailView({
   const activeMounts = task.mounts.filter((m) => m.status === "mounted");
   const activeMountSlugs = useMemo(() => activeMounts.map((m) => m.mountSlug), [activeMounts]);
   const [diffKnownPaths, setDiffKnownPaths] = useState<string[]>([]);
+  const [diffStatsBySlug, setDiffStatsBySlug] = useState<Map<string, AmbientRepoDiffStats>>(
+    () => new Map(),
+  );
+  const [ambientPopoverOpen, setAmbientPopoverOpen] = useState(false);
+
+  const runningWorkerBySlug = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of task.runs) {
+      if (r.status !== "running" && r.status !== "starting") continue;
+      if (r.cwdScope.startsWith("repos/")) {
+        const slug = r.cwdScope.slice("repos/".length).split("/")[0];
+        if (slug && !map.has(slug)) {
+          map.set(slug, r.alias);
+        }
+      }
+    }
+    return map;
+  }, [task.runs]);
 
   useEffect(() => {
     if (activeMounts.length === 0 || task.updatedAt < 0) {
       setDiffKnownPaths([]);
+      setDiffStatsBySlug(new Map());
       return;
     }
     let active = true;
@@ -2351,15 +457,25 @@ export function TaskDetailView({
       .then((res) => {
         if (!active) return;
         const paths: string[] = [];
+        const stats = new Map<string, AmbientRepoDiffStats>();
         for (const repo of res.diffs) {
+          stats.set(repo.mountSlug, {
+            additions: repo.totalAdditions,
+            deletions: repo.totalDeletions,
+            filesCount: repo.files.length,
+          });
           for (const f of repo.files) {
             paths.push(f.path, `repos/${repo.mountSlug}/${f.path}`);
           }
         }
         setDiffKnownPaths(paths);
+        setDiffStatsBySlug(stats);
       })
       .catch(() => {
-        if (active) setDiffKnownPaths([]);
+        if (active) {
+          setDiffKnownPaths([]);
+          setDiffStatsBySlug(new Map());
+        }
       });
     return () => {
       active = false;
@@ -2396,6 +512,7 @@ export function TaskDetailView({
 
   const handleOpenFilePreview = useCallback(
     (ref: ParsedFileReference) => {
+      anchorOnPreviewOpenRef.current();
       const label = fileBasename(ref.path) || ref.path;
       onOpenPreview({
         kind: "file",
@@ -2416,6 +533,7 @@ export function TaskDetailView({
       inputText: string | null;
       outputText: string | null;
     }) => {
+      anchorOnPreviewOpenRef.current();
       onOpenPreview({
         kind: "tool_output",
         taskId: task.id,
@@ -2804,10 +922,19 @@ export function TaskDetailView({
     [refreshTasks],
   );
 
+  function startEditingTitle() {
+    titleDirtyRef.current = false;
+    setTitleDraft(task.title);
+    setEditingTitle(true);
+  }
+
   async function commitTitle() {
+    if (regeneratingTitleRef.current) return;
+    const wasDirty = titleDirtyRef.current;
     const trimmed = titleDraft.trim();
+    titleDirtyRef.current = false;
     setEditingTitle(false);
-    if (!trimmed || trimmed === task.title) {
+    if (!wasDirty || !trimmed || trimmed === task.title) {
       setTitleDraft(task.title);
       return;
     }
@@ -2816,16 +943,20 @@ export function TaskDetailView({
   }
 
   async function handleRegenerateTitle() {
-    if (regeneratingTitle) return;
+    if (regeneratingTitleRef.current) return;
+    regeneratingTitleRef.current = true;
     setRegeneratingTitle(true);
     try {
       const res = await vaelApi.regenerateTaskTitle(task.id);
       upsertTaskDetail(res.task);
+      titleDirtyRef.current = false;
       setTitleDraft(res.task.title);
       setEditingTitle(false);
-    } catch {
-      // Keep current title if utility completion is disabled or unavailable
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      toast.error("Failed to regenerate task title", message);
     } finally {
+      regeneratingTitleRef.current = false;
       setRegeneratingTitle(false);
     }
   }
@@ -2865,6 +996,7 @@ export function TaskDetailView({
 
   useEffect(() => {
     if (!task.id) return;
+    rewindPreviewRequestRef.current = null;
     setEditingTurn(null);
     setPendingRewindConfirm(null);
     setPendingUndoConfirm(null);
@@ -2876,6 +1008,7 @@ export function TaskDetailView({
     if (!editingTurn) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !pendingRewindConfirm) {
+        rewindPreviewRequestRef.current = null;
         setEditingTurn(null);
         setRewindError(null);
       }
@@ -2883,6 +1016,21 @@ export function TaskDetailView({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [editingTurn, pendingRewindConfirm]);
+
+  const loadRunRewindPreview = useCallback((runId: string): Promise<RunRewindPreview> => {
+    const inflight = rewindPreviewRequestRef.current;
+    if (inflight && inflight.runId === runId) {
+      return inflight.promise;
+    }
+    const promise = vaelApi.getRunRewindPreview(runId).then(({ preview }) => preview);
+    rewindPreviewRequestRef.current = { runId, promise };
+    void promise.finally(() => {
+      if (rewindPreviewRequestRef.current?.promise === promise) {
+        rewindPreviewRequestRef.current = null;
+      }
+    });
+    return promise;
+  }, []);
 
   const handleStartEditFromHere = useCallback(
     (run: RunRecord) => {
@@ -2892,9 +1040,8 @@ export function TaskDetailView({
       setEditingTurn({ run, preview: null, loadingPreview: true });
       setPrefillPrompt(run.prompt);
       setPrefillAttachments(run.attachments ?? []);
-      void vaelApi
-        .getRunRewindPreview(run.id)
-        .then(({ preview }) => {
+      void loadRunRewindPreview(run.id)
+        .then((preview) => {
           setEditingTurn((curr) =>
             curr && curr.run.id === run.id ? { ...curr, preview, loadingPreview: false } : curr,
           );
@@ -2906,7 +1053,7 @@ export function TaskDetailView({
           setRewindError(err instanceof Error ? err.message : String(err));
         });
     },
-    [activeRun],
+    [activeRun, loadRunRewindPreview],
   );
 
   const executeRewindSubmit = useCallback(
@@ -2990,8 +1137,7 @@ export function TaskDetailView({
       let preview = editingTurn.preview;
       if (!preview) {
         try {
-          const res = await vaelApi.getRunRewindPreview(editingTurn.run.id);
-          preview = res.preview;
+          preview = await loadRunRewindPreview(editingTurn.run.id);
         } catch (err) {
           setRewindError(err instanceof Error ? err.message : String(err));
           return false;
@@ -3550,6 +1696,7 @@ export function TaskDetailView({
 
   const enterFollowing = useCallback(() => {
     scrollModeRef.current = "following_bottom";
+    readingAnchorRef.current = null;
     setShowScrollToBottom(false);
     setHasUnreadBelow(false);
     if (timelineScrollRef.current) {
@@ -3563,9 +1710,63 @@ export function TaskDetailView({
   const detachFromBottom = useCallback(() => {
     scrollModeRef.current = "user_reading";
     cancelPendingFollowFrames();
+    const scrollEl = timelineScrollRef.current;
+    if (scrollEl) {
+      readingAnchorRef.current = captureReadingAnchor(scrollEl);
+    }
     const dist = getDistanceFromBottom();
     setShowScrollToBottom(dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
   }, [cancelPendingFollowFrames, getDistanceFromBottom]);
+
+  anchorOnPreviewOpenRef.current = () => {
+    const scrollEl = timelineScrollRef.current;
+    if (!scrollEl) return;
+    const recent = lastTimelinePointerTargetRef.current;
+    const pointerTarget =
+      recent && performance.now() - recent.at < 800 && recent.element.isConnected
+        ? recent.element
+        : null;
+    const activeTarget =
+      document.activeElement instanceof HTMLElement && scrollEl.contains(document.activeElement)
+        ? document.activeElement
+        : null;
+    const target = pointerTarget && scrollEl.contains(pointerTarget) ? pointerTarget : activeTarget;
+    if (!target) return;
+
+    if (scrollModeRef.current === "user_reading") {
+      readingAnchorRef.current = captureReadingAnchor(scrollEl, target);
+      return;
+    }
+
+    if (scrollModeRef.current === "following_bottom") {
+      const containerRect = scrollEl.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      const overflows = scrollEl.scrollHeight > scrollEl.clientHeight + 40;
+      const inUpperPortion = targetRect.top - containerRect.top < containerRect.height * 0.65;
+      // When idle or when clicking a citation/tool card in the upper portion of a tall view,
+      // anchor on that clicked block so opening the side preview never pushes it out of view.
+      if (overflows && (!activeRunRef.current || inUpperPortion)) {
+        readingAnchorRef.current = captureReadingAnchor(scrollEl, target);
+        scrollModeRef.current = "user_reading";
+        cancelPendingFollowFrames();
+        const dist = getDistanceFromBottom();
+        setShowScrollToBottom(dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
+      }
+    }
+  };
+
+  const handleAboveViewportChunkShift = useCallback(
+    (deltaPx: number) => {
+      const el = timelineScrollRef.current;
+      if (!el || deltaPx === 0) return;
+      markProgrammaticScroll();
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      el.scrollTop = Math.max(0, Math.min(maxTop, el.scrollTop + deltaPx));
+      prevScrollTopRef.current = el.scrollTop;
+      lastScrollHeightRef.current = el.scrollHeight;
+    },
+    [markProgrammaticScroll],
+  );
 
   // Explicit user-intent listeners (wheel, touch, scrollbar pointer drag, keyboard nav, <details> toggle)
   useEffect(() => {
@@ -3579,6 +1780,7 @@ export function TaskDetailView({
       scrollModeRef.current = "user_reading";
       isProgrammaticScrollRef.current = false;
       cancelPendingFollowFrames();
+      readingAnchorRef.current = captureReadingAnchor(scrollEl);
     };
 
     const onWheel = (e: WheelEvent) => {
@@ -3615,9 +1817,15 @@ export function TaskDetailView({
       dismissedKeyboardThisTouch = false;
     };
 
-    const onPointerDown = () => {
+    const onPointerDown = (e: PointerEvent) => {
       // Covers native scrollbar thumb dragging in either direction
       lastUserDownwardGestureAtRef.current = performance.now();
+      if (e.target instanceof HTMLElement) {
+        lastTimelinePointerTargetRef.current = {
+          element: e.target,
+          at: performance.now(),
+        };
+      }
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -3649,7 +1857,7 @@ export function TaskDetailView({
     scrollEl.addEventListener("touchstart", onTouchStart, { passive: true });
     scrollEl.addEventListener("touchmove", onTouchMove, { passive: true });
     scrollEl.addEventListener("touchend", onTouchEnd, { passive: true });
-    scrollEl.addEventListener("pointerdown", onPointerDown, { passive: true });
+    scrollEl.addEventListener("pointerdown", onPointerDown, { capture: true, passive: true });
     scrollEl.addEventListener("keydown", onKeyDown);
     scrollEl.addEventListener("toggle", onDetailsToggleCapture, true);
 
@@ -3658,44 +1866,68 @@ export function TaskDetailView({
       scrollEl.removeEventListener("touchstart", onTouchStart);
       scrollEl.removeEventListener("touchmove", onTouchMove);
       scrollEl.removeEventListener("touchend", onTouchEnd);
-      scrollEl.removeEventListener("pointerdown", onPointerDown);
+      scrollEl.removeEventListener("pointerdown", onPointerDown, true);
       scrollEl.removeEventListener("keydown", onKeyDown);
       scrollEl.removeEventListener("toggle", onDetailsToggleCapture, true);
     };
   }, [cancelPendingFollowFrames]);
 
-  // Single persistent ResizeObserver keeps bottom anchored synchronously before paint
-  // during streaming growth, image decodes, webfont swaps, or viewport resizes.
+  // Single persistent ResizeObserver keeps either the bottom frontier (in `following_bottom`
+  // mode) or the captured block-level reading anchor (in `user_reading` mode) pinned
+  // synchronously before paint during streaming growth, inspector/sidebar resizes, or reflows.
   useEffect(() => {
     const scrollEl = timelineScrollRef.current;
     const innerEl = timelineInnerRef.current;
     if (!scrollEl || !innerEl || typeof ResizeObserver === "undefined") return;
 
     let prevInnerHeight = innerEl.offsetHeight;
+    let prevInnerWidth = innerEl.clientWidth;
+    lastInnerWidthRef.current = prevInnerWidth;
+
     const ro = new ResizeObserver(() => {
       const nextInnerHeight = innerEl.offsetHeight;
+      const nextInnerWidth = innerEl.clientWidth;
+      const widthChanged = Math.abs(nextInnerWidth - prevInnerWidth) > 0.5;
       const contentGrew = nextInnerHeight > prevInnerHeight + 1;
       prevInnerHeight = nextInnerHeight;
+      prevInnerWidth = nextInnerWidth;
+      lastInnerWidthRef.current = nextInnerWidth;
       lastScrollHeightRef.current = scrollEl.scrollHeight;
 
       const now = performance.now();
-      if (now < detailsToggleSuppressedUntilRef.current) return;
+      if (!widthChanged && now < detailsToggleSuppressedUntilRef.current) return;
 
-      const dist = getDistanceFromBottom();
       if (suppressUnreadOnPrependRef.current) {
         suppressUnreadOnPrependRef.current = false;
+        const dist = getDistanceFromBottom();
         setShowScrollToBottom(
           scrollModeRef.current !== "following_bottom" && dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX,
         );
         return;
       }
+
       if (scrollModeRef.current === "following_bottom") {
+        const dist = getDistanceFromBottom();
         if (dist > 1) {
           snapToBottomSync();
         }
+        if (widthChanged) {
+          scheduleSyncVisibleRunIds();
+        }
       } else {
+        if (widthChanged) {
+          if (!readingAnchorRef.current) {
+            readingAnchorRef.current = captureReadingAnchor(scrollEl);
+          }
+          if (restoreReadingAnchor(scrollEl, readingAnchorRef.current)) {
+            markProgrammaticScroll();
+            prevScrollTopRef.current = scrollEl.scrollTop;
+          }
+          scheduleSyncVisibleRunIds();
+        }
+        const dist = getDistanceFromBottom();
         setShowScrollToBottom(dist > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
-        if (contentGrew && activeRunRef.current) {
+        if (!widthChanged && contentGrew && activeRunRef.current) {
           setHasUnreadBelow(true);
         }
       }
@@ -3704,19 +1936,28 @@ export function TaskDetailView({
     ro.observe(innerEl);
     ro.observe(scrollEl);
     return () => ro.disconnect();
-  }, [getDistanceFromBottom, snapToBottomSync]);
+  }, [getDistanceFromBottom, markProgrammaticScroll, scheduleSyncVisibleRunIds, snapToBottomSync]);
 
   const handleTimelineScroll = useCallback(() => {
     const el = timelineScrollRef.current;
     if (!el) return;
+    const innerEl = timelineInnerRef.current;
     const currentTop = el.scrollTop;
     const dist = getDistanceFromBottom();
     const wasScrollingUp = currentTop < prevScrollTopRef.current - 1;
     prevScrollTopRef.current = currentTop;
 
+    // If a width change caused the browser to clamp `scrollTop` before ResizeObserver
+    // ran, do not treat it as a user scroll gesture or overwrite the reading anchor.
+    const widthPendingReflow = Boolean(
+      innerEl &&
+        lastInnerWidthRef.current > 0 &&
+        Math.abs(innerEl.clientWidth - lastInnerWidthRef.current) > 0.5,
+    );
+
     const now = performance.now();
 
-    if (!isProgrammaticScrollRef.current) {
+    if (!isProgrammaticScrollRef.current && !widthPendingReflow) {
       if (wasScrollingUp && dist > UPWARD_DETACH_IGNORE_BOTTOM_PX) {
         scrollModeRef.current = "user_reading";
       } else if (
@@ -3725,7 +1966,12 @@ export function TaskDetailView({
         now - lastUserDownwardGestureAtRef.current < USER_GESTURE_REATTACH_WINDOW_MS
       ) {
         scrollModeRef.current = "following_bottom";
+        readingAnchorRef.current = null;
         setHasUnreadBelow(false);
+      }
+
+      if (scrollModeRef.current === "user_reading") {
+        readingAnchorRef.current = captureReadingAnchor(el);
       }
     }
 
@@ -3738,6 +1984,7 @@ export function TaskDetailView({
       wasScrollingUp &&
       scrollModeRef.current !== "following_bottom" &&
       !isProgrammaticScrollRef.current &&
+      !widthPendingReflow &&
       detailLoaded &&
       hasMoreRuns &&
       !loadingOlderRuns
@@ -3770,6 +2017,11 @@ export function TaskDetailView({
       markProgrammaticScroll();
       targetEl.scrollIntoView({ behavior: "auto", block: "start" });
       prevScrollTopRef.current = scrollEl.scrollTop;
+      const actualOffset = Math.max(
+        0,
+        targetEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top,
+      );
+      readingAnchorRef.current = createElementTopAnchor(targetEl, itemKey, actualOffset);
       setShowScrollToBottom(getDistanceFromBottom() > SHOW_JUMP_BOTTOM_THRESHOLD_PX);
       syncVisibleRunIds();
       triggerRunHighlight(highlightId);
@@ -4772,10 +3024,10 @@ export function TaskDetailView({
   }
 
   return (
-    <div className={styles.threadShell}>
+    <div className={styles.threadShell} data-inspector-open={inspectorOpen ? "true" : "false"}>
       {/* Two-Tier Precision Instrument Header */}
       <header className={styles.threadHeader}>
-        <div className={styles.threadHeaderTop}>
+        <div className={styles.threadHeaderTop} data-titlebar-drag="true">
           <div className={styles.headerIdentity}>
             {sidebarCollapsed && (
               <button
@@ -4803,11 +3055,15 @@ export function TaskDetailView({
                   className={ui.input}
                   style={{ maxWidth: 460, padding: "3px 8px", fontSize: 14.5, fontWeight: 600 }}
                   value={titleDraft}
-                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onChange={(e) => {
+                    titleDirtyRef.current = true;
+                    setTitleDraft(e.target.value);
+                  }}
                   onBlur={() => void commitTitle()}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") void commitTitle();
                     if (e.key === "Escape") {
+                      titleDirtyRef.current = false;
                       setTitleDraft(task.title);
                       setEditingTitle(false);
                     }
@@ -4836,7 +3092,7 @@ export function TaskDetailView({
                   title={isNarrow ? task.title : "Click to rename task"}
                   onClick={() => {
                     if (!isCoarsePointerDevice()) {
-                      setEditingTitle(true);
+                      startEditingTitle();
                     }
                   }}
                 >
@@ -4858,10 +3114,71 @@ export function TaskDetailView({
               </div>
             )}
 
-            {!isNarrow && hostStatusControl}
+            {!isNarrow && <span className={styles.headerHostWrap}>{hostStatusControl}</span>}
           </div>
 
           <div className={styles.headerActions}>
+            <AdaptiveOverlay.Root open={ambientPopoverOpen} onOpenChange={setAmbientPopoverOpen}>
+              <AdaptiveOverlay.Trigger
+                className={ambientStyles.headerContextBtn}
+                data-inspector-open={inspectorOpen ? "true" : "false"}
+                title="Task context"
+              >
+                <Info size={13} />
+                <span>Context</span>
+              </AdaptiveOverlay.Trigger>
+              <AdaptiveOverlay.Content
+                title="Task context"
+                side="bottom"
+                align="end"
+                sideOffset={6}
+                className={prim.menuPopup}
+                style={{ width: 280, padding: 0 }}
+                initialFocus={skipTouchInitialFocus}
+              >
+                <TaskAmbientCard
+                  task={task}
+                  primaryNode={primaryNode ?? null}
+                  activeMounts={activeMounts}
+                  repos={repos}
+                  relatedSuggestions={relatedSuggestions}
+                  diffStatsBySlug={diffStatsBySlug}
+                  runningWorkerBySlug={runningWorkerBySlug}
+                  defaultFetchRemote={settings.fetchRemoteOnMount}
+                  isClosed={isClosed}
+                  mountingSlug={mountingSlug}
+                  unmountingSlug={unmountingSlug}
+                  inPopover
+                  renderQuickMountContent={renderQuickMountContent}
+                  quickMountTitle={
+                    quickMountBranchRepo
+                      ? `Base branch · ${quickMountBranchRepo.slug}`
+                      : "Mount repository"
+                  }
+                  onQuickMountOpenChange={(open) => {
+                    if (open) {
+                      setQuickMountFetchRemote(settings.fetchRemoteOnMount);
+                    } else {
+                      setQuickMountSearch("");
+                      setQuickMountBranchRepo(null);
+                    }
+                  }}
+                  onJumpToRun={handleJumpToRun}
+                  onFocusScope={setPreferredCwdScope}
+                  onOpenInspectorTool={onOpenInspectorTool}
+                  onQuickMountRepo={(slug) => void handleQuickMountRepo(slug)}
+                  onOpenMountPicker={() => {
+                    setMountFetchRemote(settings.fetchRemoteOnMount);
+                    setMountDialogError(null);
+                    setMountOpen(true);
+                  }}
+                  onUnmountRepo={(slug) => void handleUnmountRepo(slug)}
+                  onRefreshTasks={refreshTasks}
+                  onCloseParentPopover={() => setAmbientPopoverOpen(false)}
+                />
+              </AdaptiveOverlay.Content>
+            </AdaptiveOverlay.Root>
+
             {!isCompact && (
               <>
                 <button
@@ -4969,7 +3286,7 @@ export function TaskDetailView({
                   className={prim.menuItem}
                   onClick={() => {
                     setMenuOpen(false);
-                    setEditingTitle(true);
+                    startEditingTitle();
                   }}
                 >
                   <span className={ui.row} style={{ gap: 8 }}>
@@ -5504,360 +3821,435 @@ export function TaskDetailView({
         <FrontierSyncIndicator context="conversation" />
       </header>
 
-      {/* Editorial Conversation Timeline */}
-      <div ref={timelineViewportRef} className={styles.timelineViewport}>
-        <TimelineScrubber
-          items={detailLoaded ? scrubberItems : []}
-          viewportRef={timelineViewportRef}
-          visibleRunIds={visibleRunIds}
-          onSelectRun={handleJumpToRun}
-          hasMoreEarlier={detailLoaded && hasMoreRuns}
-          earlierCount={earlierTopLevelCount}
-          loadingEarlier={loadingOlderRuns}
-          onLoadEarlier={() => {
-            void handleLoadOlder();
-          }}
-        />
-        <div
-          ref={timelineScrollRef}
-          className={styles.timelineScroll}
-          onScroll={handleTimelineScroll}
-        >
-          <div ref={timelineInnerRef} className={styles.timelineInner}>
-            <div className={styles.timelineTop}>
-              {detailLoaded && hasMoreRuns && (
-                <div className={styles.loadEarlierRow}>
-                  <button
-                    type="button"
-                    className={styles.loadEarlierBtn}
-                    disabled={loadingOlderRuns}
-                    onClick={() => void handleLoadOlder()}
-                  >
-                    <ChevronUp size={13} />
-                    {loadingOlderRuns
-                      ? "Loading earlier turns…"
-                      : remainingOlderCount > 0
-                        ? `Load earlier turns (${remainingOlderCount} more)`
-                        : "Load earlier turns"}
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {!detailLoaded ? (
-              detailError ? (
-                <div className={styles.timelineLoadError} role="alert">
-                  <div className={styles.timelineLoadErrorBody}>
-                    <div className={styles.timelineLoadErrorTitle}>
-                      <AlertCircle size={14} color="var(--status-failed)" />
-                      <span>Couldn&apos;t load conversation</span>
-                    </div>
-                    <p className={styles.timelineLoadErrorDesc}>
-                      The hub request failed or timed out. Check your connection and try again.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    className={ui.btn}
-                    onClick={() => void hydrateTask(task.id, { force: true })}
-                  >
-                    <RefreshCw size={12.5} />
-                    <span>Retry</span>
-                  </button>
-                </div>
-              ) : (
-                <div
-                  className={styles.timelineSkeleton}
-                  role="status"
-                  aria-live="polite"
-                  aria-label="Loading conversation"
-                >
-                  <div className={styles.timelineSkelStatus}>
-                    <span className={styles.timelineSkelTrack} aria-hidden="true">
-                      <span className={styles.timelineSkelSweep} />
-                    </span>
-                    <span>Loading conversation</span>
-                  </div>
-
-                  <div className={styles.timelineSkelCanvas} aria-hidden="true">
-                    {/* Ghost Turn 1: User Prompt + Editorial Work Spine + Response Prose */}
-                    <div className={styles.timelineSkelTurn}>
-                      <div className={styles.timelineSkelUserCard}>
-                        <span className={styles.timelineSkelBar} style={{ width: "76%" }} />
-                        <span className={styles.timelineSkelBar} style={{ width: "42%" }} />
-                      </div>
-
-                      <div className={styles.timelineSkelSpine}>
-                        <span className={styles.timelineSkelMetaBar} style={{ width: "38%" }} />
-                        <span className={styles.timelineSkelMetaBar} style={{ width: "26%" }} />
-                      </div>
-
-                      <div className={styles.timelineSkelProse}>
-                        <span className={styles.timelineSkelBar} style={{ width: "92%" }} />
-                        <span className={styles.timelineSkelBar} style={{ width: "84%" }} />
-                        <span className={styles.timelineSkelBar} style={{ width: "58%" }} />
-                      </div>
-                    </div>
-
-                    {/* Ghost Turn 2: Fades softly into canvas */}
-                    <div className={styles.timelineSkelTurn}>
-                      <div className={styles.timelineSkelUserCard}>
-                        <span className={styles.timelineSkelBar} style={{ width: "56%" }} />
-                      </div>
-
-                      <div className={styles.timelineSkelProse}>
-                        <span className={styles.timelineSkelBar} style={{ width: "88%" }} />
-                        <span className={styles.timelineSkelBar} style={{ width: "64%" }} />
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              )
-            ) : timelineItems.length === 0 ? (
-              <div style={{ padding: "12px 0", color: "var(--text-secondary)", fontSize: 13.5 }}>
-                {task.specMd ? (
-                  <MarkdownView
-                    content={task.specMd}
-                    taskId={task.id}
-                    onOpenFile={handleOpenFilePreview}
-                    knownFileRefs={knownFileRefs}
-                    mountedSlugs={activeMountSlugs}
-                  />
-                ) : (
-                  <span>Send a message below to launch the agent in this workspace.</span>
-                )}
-              </div>
-            ) : (
-              <ChunkedTimeline
-                chunks={timelineChunks}
-                scrollRef={timelineScrollRef}
-                pinnedChunkIds={pinnedChunkIds}
-                renderItem={renderTimelineItem}
-              />
-            )}
-
-            <div className={styles.timelineTail}>
-              {tailDecisions.map((d) => (
-                <DecisionCard
-                  key={d.id}
-                  decision={d}
-                  isPrimaryPending={d.id === primaryPendingDecisionId}
-                />
-              ))}
-
-              {taskPermissions.map((perm) => {
-                const owningRun = task.runs.find((r) => r.id === perm.runId);
-                return (
-                  <PermissionApprovalCard
-                    key={perm.requestId}
-                    request={perm}
-                    canSwitchToFullAuto={Boolean(
-                      owningRun && !owningRun.readOnly && !owningRun.permissionModeLocked,
-                    )}
-                  />
-                );
-              })}
-
-              {closeWarning && (
-                <div className={ui.decisionCard}>
-                  <div className={ui.rowBetween}>
-                    <strong style={{ fontSize: 13.5 }}>
-                      {closeWarning.dirty ? "Uncommitted changes detected" : "Action failed"}
-                    </strong>
-                    <button
-                      type="button"
-                      className={`${ui.btn} ${ui.btnGhost}`}
-                      style={{ padding: "3px 8px", fontSize: 12 }}
-                      onClick={() => setCloseWarning(null)}
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                  <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-                    {closeWarning.message}
-                  </span>
-                  {closeWarning.dirty && (
-                    <div className={ui.row}>
+      {/* Main Thread Stage + Responsive Ambient Margin Rail (Option B) */}
+      <div className={ambientStyles.threadBodyStage}>
+        <div className={ambientStyles.threadMainColumn}>
+          {/* Editorial Conversation Timeline */}
+          <div ref={timelineViewportRef} className={styles.timelineViewport}>
+            <TimelineScrubber
+              items={detailLoaded ? scrubberItems : []}
+              viewportRef={timelineViewportRef}
+              visibleRunIds={visibleRunIds}
+              onSelectRun={handleJumpToRun}
+              hasMoreEarlier={detailLoaded && hasMoreRuns}
+              earlierCount={earlierTopLevelCount}
+              loadingEarlier={loadingOlderRuns}
+              onLoadEarlier={() => {
+                void handleLoadOlder();
+              }}
+            />
+            <div
+              ref={timelineScrollRef}
+              className={styles.timelineScroll}
+              onScroll={handleTimelineScroll}
+            >
+              <div ref={timelineInnerRef} className={styles.timelineInner}>
+                <div className={styles.timelineTop}>
+                  {detailLoaded && hasMoreRuns && (
+                    <div className={styles.loadEarlierRow}>
                       <button
                         type="button"
-                        className={`${ui.btn} ${ui.btnPrimary}`}
-                        onClick={() => {
-                          setCloseWarning(null);
-                          onOpenInspectorTool("diff");
-                        }}
+                        className={styles.loadEarlierBtn}
+                        disabled={loadingOlderRuns}
+                        onClick={() => void handleLoadOlder()}
                       >
-                        Review diff
-                      </button>
-                      <button
-                        type="button"
-                        className={`${ui.btn} ${ui.btnDanger}`}
-                        disabled={closing}
-                        onClick={() => void handleClose("completed", true)}
-                      >
-                        Discard uncommitted &amp; archive
+                        <ChevronUp size={13} />
+                        {loadingOlderRuns
+                          ? "Loading earlier turns…"
+                          : remainingOlderCount > 0
+                            ? `Load earlier turns (${remainingOlderCount} more)`
+                            : "Load earlier turns"}
                       </button>
                     </div>
                   )}
                 </div>
-              )}
 
-              {reopenNotice && (
-                <div className={styles.closedBanner} style={{ marginTop: 6 }}>
-                  <span>{reopenNotice}</span>
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${ui.btnGhost}`}
-                    style={{ padding: "3px 8px", fontSize: 12, flexShrink: 0 }}
-                    onClick={() => setReopenNotice(null)}
+                {!detailLoaded ? (
+                  detailError ? (
+                    <div className={styles.timelineLoadError} role="alert">
+                      <div className={styles.timelineLoadErrorBody}>
+                        <div className={styles.timelineLoadErrorTitle}>
+                          <AlertCircle size={14} color="var(--status-failed)" />
+                          <span>Couldn&apos;t load conversation</span>
+                        </div>
+                        <p className={styles.timelineLoadErrorDesc}>
+                          The hub request failed or timed out. Check your connection and try again.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className={ui.btn}
+                        onClick={() => void hydrateTask(task.id, { force: true })}
+                      >
+                        <RefreshCw size={12.5} />
+                        <span>Retry</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div
+                      className={styles.timelineSkeleton}
+                      role="status"
+                      aria-live="polite"
+                      aria-label="Loading conversation"
+                    >
+                      <div className={styles.timelineSkelStatus}>
+                        <span className={styles.timelineSkelTrack} aria-hidden="true">
+                          <span className={styles.timelineSkelSweep} />
+                        </span>
+                        <span>Loading conversation</span>
+                      </div>
+
+                      <div className={styles.timelineSkelCanvas} aria-hidden="true">
+                        {/* Ghost Turn 1: User Prompt + Editorial Work Spine + Response Prose */}
+                        <div className={styles.timelineSkelTurn}>
+                          <div className={styles.timelineSkelUserCard}>
+                            <span className={styles.timelineSkelBar} style={{ width: "76%" }} />
+                            <span className={styles.timelineSkelBar} style={{ width: "42%" }} />
+                          </div>
+
+                          <div className={styles.timelineSkelSpine}>
+                            <span className={styles.timelineSkelMetaBar} style={{ width: "38%" }} />
+                            <span className={styles.timelineSkelMetaBar} style={{ width: "26%" }} />
+                          </div>
+
+                          <div className={styles.timelineSkelProse}>
+                            <span className={styles.timelineSkelBar} style={{ width: "92%" }} />
+                            <span className={styles.timelineSkelBar} style={{ width: "84%" }} />
+                            <span className={styles.timelineSkelBar} style={{ width: "58%" }} />
+                          </div>
+                        </div>
+
+                        {/* Ghost Turn 2: Fades softly into canvas */}
+                        <div className={styles.timelineSkelTurn}>
+                          <div className={styles.timelineSkelUserCard}>
+                            <span className={styles.timelineSkelBar} style={{ width: "56%" }} />
+                          </div>
+
+                          <div className={styles.timelineSkelProse}>
+                            <span className={styles.timelineSkelBar} style={{ width: "88%" }} />
+                            <span className={styles.timelineSkelBar} style={{ width: "64%" }} />
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )
+                ) : timelineItems.length === 0 ? (
+                  <div
+                    style={{ padding: "12px 0", color: "var(--text-secondary)", fontSize: 13.5 }}
                   >
-                    Dismiss
-                  </button>
-                </div>
-              )}
+                    {task.specMd ? (
+                      <MarkdownView
+                        content={task.specMd}
+                        taskId={task.id}
+                        onOpenFile={handleOpenFilePreview}
+                        knownFileRefs={knownFileRefs}
+                        mountedSlugs={activeMountSlugs}
+                      />
+                    ) : (
+                      <span>Send a message below to launch the agent in this workspace.</span>
+                    )}
+                  </div>
+                ) : (
+                  <ChunkedTimeline
+                    chunks={timelineChunks}
+                    scrollRef={timelineScrollRef}
+                    pinnedChunkIds={pinnedChunkIds}
+                    onAboveViewportHeightShift={handleAboveViewportChunkShift}
+                    renderItem={renderTimelineItem}
+                  />
+                )}
 
-              <div ref={bottomRef} />
+                <div className={styles.timelineTail}>
+                  {tailDecisions.map((d) => (
+                    <DecisionCard
+                      key={d.id}
+                      decision={d}
+                      isPrimaryPending={d.id === primaryPendingDecisionId}
+                    />
+                  ))}
+
+                  {taskPermissions.map((perm) => {
+                    const owningRun = task.runs.find((r) => r.id === perm.runId);
+                    return (
+                      <PermissionApprovalCard
+                        key={perm.requestId}
+                        request={perm}
+                        canSwitchToFullAuto={Boolean(
+                          owningRun && !owningRun.readOnly && !owningRun.permissionModeLocked,
+                        )}
+                      />
+                    );
+                  })}
+
+                  {closeWarning && (
+                    <div className={ui.decisionCard}>
+                      <div className={ui.rowBetween}>
+                        <strong style={{ fontSize: 13.5 }}>
+                          {closeWarning.dirty ? "Uncommitted changes detected" : "Action failed"}
+                        </strong>
+                        <button
+                          type="button"
+                          className={`${ui.btn} ${ui.btnGhost}`}
+                          style={{ padding: "3px 8px", fontSize: 12 }}
+                          onClick={() => setCloseWarning(null)}
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                      <span
+                        style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}
+                      >
+                        {closeWarning.message}
+                      </span>
+                      {closeWarning.dirty && (
+                        <div className={ui.row}>
+                          <button
+                            type="button"
+                            className={`${ui.btn} ${ui.btnPrimary}`}
+                            onClick={() => {
+                              setCloseWarning(null);
+                              onOpenInspectorTool("diff");
+                            }}
+                          >
+                            Review diff
+                          </button>
+                          <button
+                            type="button"
+                            className={`${ui.btn} ${ui.btnDanger}`}
+                            disabled={closing}
+                            onClick={() => void handleClose("completed", true)}
+                          >
+                            Discard uncommitted &amp; archive
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {reopenNotice && (
+                    <div className={styles.closedBanner} style={{ marginTop: 6 }}>
+                      <span>{reopenNotice}</span>
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${ui.btnGhost}`}
+                        style={{ padding: "3px 8px", fontSize: 12, flexShrink: 0 }}
+                        onClick={() => setReopenNotice(null)}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+
+                  <div ref={bottomRef} />
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
 
-        {showScrollToBottom &&
-          (activeRun && activeRunFrontier ? (
-            <LiveFrontierPill
-              label={activeRunFrontier.frontierLabel}
-              tone={activeRunFrontier.tone === "blocked" ? "blocked" : "live"}
-              blockedReason={activeRunFrontier.blockedReason}
-              startedAt={activeRun.startedAt}
-              createdAt={activeRun.createdAt}
-              paused={activeRunFrontier.tone === "blocked"}
-              onClick={() => enterFollowing()}
-            />
-          ) : (
-            <button
-              type="button"
-              className={styles.scrollToBottomBtn}
-              data-unread={hasUnreadBelow ? "true" : "false"}
-              aria-label="Scroll to latest message"
-              title="Scroll to latest message"
-              onClick={() => enterFollowing()}
-            >
-              {hasUnreadBelow && <span className={styles.scrollToBottomDot} aria-hidden="true" />}
-              <ArrowDown size={14} />
-            </button>
-          ))}
-      </div>
-
-      {/* Pinned Bottom Composer */}
-      <ComposerDock
-        editing={Boolean(editingTurn)}
-        className={styles.composerDock}
-        innerClassName={styles.composerDockInner}
-      >
-        {isClosed ? (
-          <div className={styles.closedBanner}>
-            <span>{closedBannerText}</span>
-            <button
-              type="button"
-              className={ui.btn}
-              style={{ flexShrink: 0 }}
-              disabled={reopening}
-              onClick={() => void handleReopen()}
-            >
-              <RotateCcw size={13} />
-              <span>{reopening ? "Reopening..." : "Reopen"}</span>
-            </button>
+            <AnimatePresence>
+              {showScrollToBottom &&
+                (activeRun && activeRunFrontier ? (
+                  <LiveFrontierPill
+                    key="live-frontier-pill"
+                    label={activeRunFrontier.frontierLabel}
+                    tone={activeRunFrontier.tone === "blocked" ? "blocked" : "live"}
+                    blockedReason={activeRunFrontier.blockedReason}
+                    startedAt={activeRun.startedAt}
+                    createdAt={activeRun.createdAt}
+                    paused={activeRunFrontier.tone === "blocked"}
+                    onClick={() => enterFollowing()}
+                  />
+                ) : (
+                  <div key="scroll-to-bottom-pill" className={styles.scrollToBottomAnchor}>
+                    <m.button
+                      type="button"
+                      className={styles.scrollToBottomBtn}
+                      data-unread={hasUnreadBelow ? "true" : "false"}
+                      aria-label="Scroll to latest message"
+                      title="Scroll to latest message"
+                      initial={{ opacity: 0, y: 12, scale: 0.92 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: 10, scale: 0.92 }}
+                      transition={VAEL_SPRING_SNAPPY}
+                      onClick={() => enterFollowing()}
+                    >
+                      {hasUnreadBelow && (
+                        <span className={styles.scrollToBottomDot} aria-hidden="true" />
+                      )}
+                      <ArrowDown size={14} />
+                    </m.button>
+                  </div>
+                ))}
+            </AnimatePresence>
           </div>
-        ) : (
-          <>
-            {editingTurn && (
-              <div className={styles.editingBanner}>
-                <div className={styles.editingBannerLeft}>
-                  <History size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
-                  <span className={styles.editingBannerTitle}>
-                    {editingTurn.preview
-                      ? `Editing from turn #${editingTurn.preview.turnNumber}`
-                      : "Editing earlier turn"}
-                  </span>
-                  <span className={styles.editingBannerHint}>
-                    {editingTurn.loadingPreview
-                      ? "Checking workspace snapshot…"
-                      : editingTurn.preview?.hasCodeChanges
-                        ? `${editingTurn.preview.repos.reduce((sum, r) => sum + r.changedFilesCount, 0)} file(s) changed since this turn`
-                        : editingTurn.preview
-                          ? "No code changes since this turn"
-                          : "Press Esc to cancel"}
-                  </span>
-                </div>
+
+          {/* Pinned Bottom Composer */}
+          <ComposerDock
+            editing={Boolean(editingTurn)}
+            className={styles.composerDock}
+            innerClassName={styles.composerDockInner}
+          >
+            {isClosed ? (
+              <div className={styles.closedBanner}>
+                <span>{closedBannerText}</span>
                 <button
                   type="button"
-                  className={`${ui.btn} ${ui.btnGhost}`}
-                  style={{ fontSize: 11.5, padding: "2px 8px" }}
-                  onClick={() => {
-                    setEditingTurn(null);
-                    setRewindError(null);
-                  }}
+                  className={ui.btn}
+                  style={{ flexShrink: 0 }}
+                  disabled={reopening}
+                  onClick={() => void handleReopen()}
                 >
-                  <X size={12} /> Cancel
+                  <RotateCcw size={13} />
+                  <span>{reopening ? "Reopening..." : "Reopen"}</span>
                 </button>
               </div>
+            ) : (
+              <>
+                {editingTurn && (
+                  <div className={styles.editingBanner}>
+                    <div className={styles.editingBannerLeft}>
+                      <History size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
+                      <span className={styles.editingBannerTitle}>
+                        {editingTurn.preview
+                          ? `Editing from turn #${editingTurn.preview.turnNumber}`
+                          : "Editing earlier turn"}
+                      </span>
+                      <span className={styles.editingBannerHint}>
+                        {editingTurn.loadingPreview
+                          ? "Checking workspace snapshot…"
+                          : editingTurn.preview?.hasCodeChanges
+                            ? `${editingTurn.preview.repos.reduce((sum, r) => sum + r.changedFilesCount, 0)} file(s) changed since this turn`
+                            : editingTurn.preview
+                              ? "No code changes since this turn"
+                              : "Press Esc to cancel"}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className={`${ui.btn} ${ui.btnGhost}`}
+                      style={{ fontSize: 11.5, padding: "2px 8px" }}
+                      onClick={() => {
+                        setEditingTurn(null);
+                        setRewindError(null);
+                      }}
+                    >
+                      <X size={12} /> Cancel
+                    </button>
+                  </div>
+                )}
+                {rewindError && (
+                  <div
+                    className={styles.rewindWarningBox}
+                    style={{ marginBottom: 8, color: "var(--status-failed)" }}
+                  >
+                    {rewindError}
+                  </div>
+                )}
+                <ChatComposer
+                  key={editingTurn ? `${task.id}:edit:${editingTurn.run.id}` : task.id}
+                  draftKey={editingTurn ? null : task.id}
+                  optimisticClear={!editingTurn}
+                  mode="reply"
+                  docked={isCompact}
+                  initialAgentId={
+                    editingTurn?.run.agentId ?? lastRun?.agentId ?? task.defaultAgentId
+                  }
+                  initialModel={editingTurn?.run.model ?? lastRun?.model ?? task.defaultModel}
+                  initialPermissionMode={
+                    editingTurn?.run.permissionMode ?? lastRun?.permissionMode ?? null
+                  }
+                  initialReadOnly={editingTurn?.run.readOnly ?? lastRun?.readOnly ?? false}
+                  initialProviderOptions={
+                    editingTurn?.run.providerOptions ??
+                    lastCompletedLeadRun?.providerOptions ??
+                    null
+                  }
+                  mountedRepos={activeMounts}
+                  preferredCwdScope={editingTurn?.run.cwdScope ?? preferredCwdScope}
+                  targetNodeId={primaryNodeId}
+                  taskMachineMissing={taskMachineMissing}
+                  activeRunId={editingTurn ? null : (activeRun?.id ?? null)}
+                  activeRunModel={editingTurn ? null : (activeRun?.model ?? null)}
+                  activeRunPermissionLocked={
+                    !editingTurn && Boolean(activeRun?.readOnly || activeRun?.permissionModeLocked)
+                  }
+                  queuedMessages={editingTurn ? [] : (task.queuedMessages ?? [])}
+                  queuePausedReason={editingTurn ? null : (task.queuePausedReason ?? null)}
+                  busy={rewindBusy || isOptimisticTaskId(task.id)}
+                  prefillPrompt={prefillPrompt}
+                  prefillAttachments={prefillAttachments}
+                  onPrefillConsumed={() => setPrefillPrompt(null)}
+                  onPrefillAttachmentsConsumed={() => setPrefillAttachments(null)}
+                  onRequestMountRepo={handleQuickMountRepo}
+                  onOpenMountPicker={() => {
+                    setMountFetchRemote(settings.fetchRemoteOnMount);
+                    setMountDialogError(null);
+                    setMountOpen(true);
+                  }}
+                  onToggleInspector={onToggleInspector}
+                  onSubmit={handleSendMessage}
+                  onQueueMessage={editingTurn ? undefined : handleQueueMessage}
+                  onSteerMessage={editingTurn ? undefined : handleSteerMessage}
+                  onPromoteQueuedToSteer={editingTurn ? undefined : handlePromoteQueuedToSteer}
+                  onEditQueuedMessage={editingTurn ? undefined : handleEditQueuedMessage}
+                  onDeleteQueuedMessage={editingTurn ? undefined : handleDeleteQueuedMessage}
+                  onClearQueuedMessages={editingTurn ? undefined : handleClearQueuedMessages}
+                  onResumeQueue={editingTurn ? undefined : handleResumeQueue}
+                  onCancelRun={handleCancelRun}
+                  onUpdateActiveRunPermissionMode={
+                    editingTurn ? undefined : handleUpdateActiveRunPermissionMode
+                  }
+                />
+              </>
             )}
-            {rewindError && (
-              <div
-                className={styles.rewindWarningBox}
-                style={{ marginBottom: 8, color: "var(--status-failed)" }}
-              >
-                {rewindError}
-              </div>
-            )}
-            <ChatComposer
-              key={editingTurn ? `${task.id}:edit:${editingTurn.run.id}` : task.id}
-              draftKey={editingTurn ? null : task.id}
-              optimisticClear={!editingTurn}
-              mode="reply"
-              docked={isCompact}
-              initialAgentId={editingTurn?.run.agentId ?? lastRun?.agentId ?? task.defaultAgentId}
-              initialModel={editingTurn?.run.model ?? lastRun?.model ?? task.defaultModel}
-              initialPermissionMode={
-                editingTurn?.run.permissionMode ?? lastRun?.permissionMode ?? null
+          </ComposerDock>
+        </div>
+
+        {/* Floating Ambient Context Card in Right Whitespace (3-tier responsive geometry) */}
+        <aside
+          className={ambientStyles.ambientRail}
+          data-inspector-open={inspectorOpen ? "true" : "false"}
+          aria-label="Task context"
+        >
+          <TaskAmbientCard
+            task={task}
+            primaryNode={primaryNode ?? null}
+            activeMounts={activeMounts}
+            repos={repos}
+            relatedSuggestions={relatedSuggestions}
+            diffStatsBySlug={diffStatsBySlug}
+            runningWorkerBySlug={runningWorkerBySlug}
+            defaultFetchRemote={settings.fetchRemoteOnMount}
+            isClosed={isClosed}
+            mountingSlug={mountingSlug}
+            unmountingSlug={unmountingSlug}
+            renderQuickMountContent={renderQuickMountContent}
+            quickMountTitle={
+              quickMountBranchRepo
+                ? `Base branch · ${quickMountBranchRepo.slug}`
+                : "Mount repository"
+            }
+            onQuickMountOpenChange={(open) => {
+              if (open) {
+                setQuickMountFetchRemote(settings.fetchRemoteOnMount);
+              } else {
+                setQuickMountSearch("");
+                setQuickMountBranchRepo(null);
               }
-              initialReadOnly={editingTurn?.run.readOnly ?? lastRun?.readOnly ?? false}
-              initialProviderOptions={
-                editingTurn?.run.providerOptions ?? lastCompletedLeadRun?.providerOptions ?? null
-              }
-              mountedRepos={activeMounts}
-              preferredCwdScope={editingTurn?.run.cwdScope ?? preferredCwdScope}
-              targetNodeId={primaryNodeId}
-              taskMachineMissing={taskMachineMissing}
-              activeRunId={editingTurn ? null : (activeRun?.id ?? null)}
-              activeRunModel={editingTurn ? null : (activeRun?.model ?? null)}
-              activeRunPermissionLocked={
-                !editingTurn && Boolean(activeRun?.readOnly || activeRun?.permissionModeLocked)
-              }
-              queuedMessages={editingTurn ? [] : (task.queuedMessages ?? [])}
-              queuePausedReason={editingTurn ? null : (task.queuePausedReason ?? null)}
-              busy={rewindBusy || isOptimisticTaskId(task.id)}
-              prefillPrompt={prefillPrompt}
-              prefillAttachments={prefillAttachments}
-              onPrefillConsumed={() => setPrefillPrompt(null)}
-              onPrefillAttachmentsConsumed={() => setPrefillAttachments(null)}
-              onRequestMountRepo={handleQuickMountRepo}
-              onOpenMountPicker={() => setQuickMountOpen(true)}
-              onToggleInspector={onToggleInspector}
-              onSubmit={handleSendMessage}
-              onQueueMessage={editingTurn ? undefined : handleQueueMessage}
-              onSteerMessage={editingTurn ? undefined : handleSteerMessage}
-              onPromoteQueuedToSteer={editingTurn ? undefined : handlePromoteQueuedToSteer}
-              onEditQueuedMessage={editingTurn ? undefined : handleEditQueuedMessage}
-              onDeleteQueuedMessage={editingTurn ? undefined : handleDeleteQueuedMessage}
-              onClearQueuedMessages={editingTurn ? undefined : handleClearQueuedMessages}
-              onResumeQueue={editingTurn ? undefined : handleResumeQueue}
-              onCancelRun={handleCancelRun}
-              onUpdateActiveRunPermissionMode={
-                editingTurn ? undefined : handleUpdateActiveRunPermissionMode
-              }
-            />
-          </>
-        )}
-      </ComposerDock>
+            }}
+            onJumpToRun={handleJumpToRun}
+            onFocusScope={setPreferredCwdScope}
+            onOpenInspectorTool={onOpenInspectorTool}
+            onQuickMountRepo={(slug) => void handleQuickMountRepo(slug)}
+            onOpenMountPicker={() => {
+              setMountFetchRemote(settings.fetchRemoteOnMount);
+              setMountDialogError(null);
+              setMountOpen(true);
+            }}
+            onUnmountRepo={(slug) => void handleUnmountRepo(slug)}
+            onRefreshTasks={refreshTasks}
+          />
+        </aside>
+      </div>
 
       {/* Discard Worktrees Confirmation Dialog */}
       <AlertDialog
@@ -5933,7 +4325,9 @@ export function TaskDetailView({
                       : `This will replace turn #${pendingRewindConfirm.preview.turnNumber} with your edited prompt.`}{" "}
                     {pendingRewindConfirm.preview.sessionMode === "acp_fork"
                       ? "Agent context will fork natively from the ACP turn cursor."
-                      : "A fresh session will reconstruct prior turns as context."}
+                      : pendingRewindConfirm.preview.sessionMode === "session_reuse"
+                        ? "The existing warm agent session will be reused directly."
+                        : "A fresh session will reconstruct prior turns as context."}
                   </Dialog.Description>
                 </div>
 
@@ -6378,340 +4772,5 @@ export function TaskDetailView({
         </Dialog.Portal>
       </Dialog.Root>
     </div>
-  );
-}
-
-function MountedRepoActions({
-  taskId,
-  mount,
-  defaultBranch,
-  defaultFetchRemote,
-  isClosed,
-  unmounting,
-  backLabel,
-  onBack,
-  onViewChange,
-  onFocusScope,
-  onInspectDiff,
-  onUnmount,
-  onRetargeted,
-  onClose,
-}: {
-  taskId: string;
-  mount: TaskRepoRecord;
-  defaultBranch?: string;
-  defaultFetchRemote: boolean;
-  isClosed: boolean;
-  unmounting: boolean;
-  backLabel?: string;
-  onBack?: () => void;
-  onViewChange?: (view: "actions" | "retarget") => void;
-  onFocusScope: () => void;
-  onInspectDiff: () => void;
-  onUnmount: () => void;
-  onRetargeted: () => void;
-  onClose: () => void;
-}) {
-  const [view, setView] = useState<"actions" | "retarget">("actions");
-  const [fetchOnSwitch, setFetchOnSwitch] = useState(defaultFetchRemote);
-  const [busy, setBusy] = useState(false);
-  const [statusError, setStatusError] = useState<string | null>(null);
-  const [statusInfo, setStatusInfo] = useState<string | null>(null);
-
-  const isDirect = mount.mountMode === "direct";
-  const shortBase = formatShortBaseRef(mount.baseRef, defaultBranch);
-  const isCustomBase = !isDirect && isNonDefaultBaseRef(mount.baseRef, defaultBranch);
-
-  function switchView(next: "actions" | "retarget") {
-    setView(next);
-    onViewChange?.(next);
-  }
-
-  async function handleRetarget(targetBaseRef: string, fetchRemote: boolean) {
-    setBusy(true);
-    setStatusError(null);
-    setStatusInfo(null);
-    try {
-      const { result } = await vaelApi.retargetMount(taskId, mount.mountSlug, {
-        baseRef: targetBaseRef,
-        mode: "auto",
-        fetchRemote,
-      });
-      onRetargeted();
-      switchView("actions");
-      setStatusInfo(
-        result.strategyUsed === "rebase"
-          ? `Rebased ${result.aheadCountBefore} commit${result.aheadCountBefore === 1 ? "" : "s"} onto ${result.baseRef}.`
-          : `Now based on ${result.baseRef}${result.headSha ? ` (${result.headSha})` : ""}.`,
-      );
-    } catch (err) {
-      setStatusError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  if (view === "retarget") {
-    return (
-      <BranchPickerPanel
-        repoRef={mount.repoId}
-        repoLabel={mount.mountSlug}
-        selectedRef={mount.baseRef}
-        excludeTaskId={taskId}
-        fetchRemote={fetchOnSwitch}
-        onFetchRemoteChange={setFetchOnSwitch}
-        fetchToggleLabel="Fetch latest on switch"
-        busy={busy}
-        externalError={statusError}
-        backLabel="Back"
-        onBack={() => {
-          setStatusError(null);
-          switchView("actions");
-        }}
-        onSelect={(ref, opts) => void handleRetarget(ref, opts.fetchRemote)}
-        onClose={onClose}
-      />
-    );
-  }
-
-  return (
-    <>
-      {onBack && (
-        <div className={ws.mobileWorkspaceHead}>
-          <button type="button" className={ws.mobileWorkspaceBackBtn} onClick={onBack}>
-            <ChevronLeft size={13} />
-            <span>{backLabel ?? "Back"}</span>
-          </button>
-        </div>
-      )}
-      <div className={ws.mountMetaBlock}>
-        <div className={ws.mountMetaHeading}>
-          <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
-            repos/{mount.mountSlug}
-          </span>
-          {mount.discoveredSkills.length > 0 && (
-            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              {mount.discoveredSkills.length} skill
-              {mount.discoveredSkills.length > 1 ? "s" : ""}
-            </span>
-          )}
-        </div>
-        <div className={ws.mountMetaGrid}>
-          <span className={ws.mountMetaKey}>Mode</span>
-          <span className={ws.mountMetaVal}>
-            {isDirect ? "Local directory" : "Isolated worktree"}
-          </span>
-          <span className={ws.mountMetaKey}>Branch</span>
-          <span className={`${ws.mountMetaVal} mono`} title={mount.branchName}>
-            {mount.branchName}
-          </span>
-          {isDirect ? (
-            <>
-              <span className={ws.mountMetaKey}>Path</span>
-              <span className={`${ws.mountMetaVal} mono`} title={mount.worktreePath}>
-                {mount.worktreePath}
-              </span>
-            </>
-          ) : (
-            <>
-              <span className={ws.mountMetaKey}>Based on</span>
-              <span
-                className={`${ws.mountMetaVal} ${isCustomBase ? ws.mountMetaValCustom : ""} mono`}
-                title={mount.baseRef}
-              >
-                {mount.baseRef}
-              </span>
-            </>
-          )}
-        </div>
-      </div>
-
-      {statusError && (
-        <div className={`${ws.mountInlineStatus} ${ws.mountInlineError}`}>{statusError}</div>
-      )}
-      {statusInfo && !statusError && (
-        <div className={`${ws.mountInlineStatus} ${ws.mountInlineInfo}`}>{statusInfo}</div>
-      )}
-
-      {!isClosed && !isDirect && (
-        <>
-          <button
-            type="button"
-            className={prim.menuItem}
-            disabled={busy}
-            onClick={() => {
-              setStatusError(null);
-              setStatusInfo(null);
-              switchView("retarget");
-            }}
-          >
-            <span className={ui.row} style={{ gap: 8 }}>
-              <ArrowRightLeft size={12} /> Switch base branch…
-            </span>
-          </button>
-          {mount.baseRef && (
-            <button
-              type="button"
-              className={prim.menuItem}
-              disabled={busy}
-              onClick={() => void handleRetarget(mount.baseRef, true)}
-            >
-              <span className={ui.row} style={{ gap: 8 }}>
-                <RefreshCw size={12} />
-                {busy ? "Syncing…" : `Sync with latest ${shortBase}`}
-              </span>
-            </button>
-          )}
-        </>
-      )}
-
-      {!isClosed && (
-        <button
-          type="button"
-          className={prim.menuItem}
-          onClick={() => {
-            onFocusScope();
-            onClose();
-          }}
-        >
-          <span className={ui.row} style={{ gap: 8 }}>
-            <Terminal size={12} /> Focus reply in repos/{mount.mountSlug}
-          </span>
-        </button>
-      )}
-      <button
-        type="button"
-        className={prim.menuItem}
-        onClick={() => {
-          onInspectDiff();
-          onClose();
-        }}
-      >
-        <span className={ui.row} style={{ gap: 8 }}>
-          <PanelRight size={12} /> Inspect diff
-        </span>
-      </button>
-      {!isClosed && (
-        <button
-          type="button"
-          className={prim.menuItem}
-          style={{ color: "var(--status-failed)" }}
-          disabled={unmounting || busy}
-          onClick={() => {
-            onClose();
-            onUnmount();
-          }}
-        >
-          <span className={ui.row} style={{ gap: 8 }}>
-            <Trash2 size={12} />
-            {unmounting ? "Unmounting..." : isDirect ? "Detach local repo" : "Unmount worktree"}
-          </span>
-        </button>
-      )}
-    </>
-  );
-}
-
-function MountedRepoChip({
-  taskId,
-  mount,
-  defaultBranch,
-  defaultFetchRemote,
-  runningWorkerAlias,
-  isClosed,
-  unmounting,
-  onFocusScope,
-  onInspectDiff,
-  onUnmount,
-  onRetargeted,
-}: {
-  taskId: string;
-  mount: TaskRepoRecord;
-  defaultBranch?: string;
-  defaultFetchRemote: boolean;
-  runningWorkerAlias: string | null;
-  isClosed: boolean;
-  unmounting: boolean;
-  onFocusScope: () => void;
-  onInspectDiff: () => void;
-  onUnmount: () => void;
-  onRetargeted: () => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [view, setView] = useState<"actions" | "retarget">("actions");
-
-  const isDirect = mount.mountMode === "direct";
-  const shortBase = formatShortBaseRef(mount.baseRef, defaultBranch);
-  const isCustomBase = !isDirect && isNonDefaultBaseRef(mount.baseRef, defaultBranch);
-
-  return (
-    <AdaptiveOverlay.Root
-      open={open}
-      onOpenChange={(next) => {
-        setOpen(next);
-        if (!next) {
-          setView("actions");
-        }
-      }}
-    >
-      <AdaptiveOverlay.Trigger
-        className={ws.mountChip}
-        data-custom-base={isCustomBase ? "true" : "false"}
-        title={
-          isDirect
-            ? `Local directory (${mount.worktreePath}) — branch ${mount.branchName}`
-            : `Worktree branch ${mount.branchName} — based on ${mount.baseRef}`
-        }
-      >
-        <span className={ws.mountLiveDot} aria-hidden="true" />
-        <span className={`${ws.mountSlugGroup} mono`}>
-          <span>{mount.mountSlug}</span>
-          {isDirect ? (
-            <span className={ws.mountBaseTag} data-custom-base="false">
-              <span className={ws.mountSlash}>/</span>
-              {mount.branchName && mount.branchName !== "HEAD" ? mount.branchName : "local"}
-            </span>
-          ) : (
-            shortBase && (
-              <span className={ws.mountBaseTag} data-custom-base={isCustomBase ? "true" : "false"}>
-                <span className={ws.mountSlash}>/</span>
-                {shortBase}
-              </span>
-            )
-          )}
-        </span>
-        {runningWorkerAlias && <span className={ws.mountWorkerTag}>{runningWorkerAlias}</span>}
-      </AdaptiveOverlay.Trigger>
-      <AdaptiveOverlay.Content
-        title={view === "retarget" ? `Switch branch · ${mount.mountSlug}` : mount.mountSlug}
-        side="bottom"
-        align="start"
-        sideOffset={6}
-        className={view === "retarget" ? ws.repoPickerPopup : prim.menuPopup}
-        initialFocus={skipTouchInitialFocus}
-        style={
-          view === "retarget"
-            ? { width: "auto", maxHeight: "none" }
-            : { minWidth: 268, maxWidth: 340 }
-        }
-      >
-        {open && (
-          <MountedRepoActions
-            taskId={taskId}
-            mount={mount}
-            defaultBranch={defaultBranch}
-            defaultFetchRemote={defaultFetchRemote}
-            isClosed={isClosed}
-            unmounting={unmounting}
-            onViewChange={setView}
-            onFocusScope={onFocusScope}
-            onInspectDiff={onInspectDiff}
-            onUnmount={onUnmount}
-            onRetargeted={onRetargeted}
-            onClose={() => setOpen(false)}
-          />
-        )}
-      </AdaptiveOverlay.Content>
-    </AdaptiveOverlay.Root>
   );
 }

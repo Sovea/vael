@@ -18,6 +18,11 @@
   flex-shrink: 0;
 }
 
+:global(html[data-host-titlebar="custom"]) .topBar {
+  padding-left: calc(28px + var(--safe-left) + var(--host-inset-left, 0px));
+  padding-right: calc(28px + var(--safe-right) + var(--host-inset-right, 0px));
+}
+
 .brand {
   display: inline-flex;
   align-items: center;

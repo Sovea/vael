@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { LEGACY_LOCAL_NODE_ID, readMachineIdentitySync } from "@vael/node";
+import { BRAND } from "@vael/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
 import { openVaelDatabase, remapNodeIdInDatabase } from "../src/db/index.js";
@@ -56,7 +57,7 @@ describe("persistent machine node identity and transactional remap", () => {
 
   it("adopts existing legacy node_local database rows seamlessly across upgrades", async () => {
     const dataDir = await makeTempDir("vael-legacy-adopt-");
-    const dbPath = path.join(dataDir, "vael.db");
+    const dbPath = path.join(dataDir, `${BRAND.cli}.db`);
 
     const dbHandle = openVaelDatabase(dbPath);
     dbHandle.sqlite
@@ -142,7 +143,7 @@ describe("persistent machine node identity and transactional remap", () => {
     await cp.stop();
 
     // Perform offline remap against SQLite
-    const dbPath = path.join(dataDir, "vael.db");
+    const dbPath = path.join(dataDir, `${BRAND.cli}.db`);
     const dbHandle = openVaelDatabase(dbPath);
     const result = remapNodeIdInDatabase(
       dbHandle.sqlite,

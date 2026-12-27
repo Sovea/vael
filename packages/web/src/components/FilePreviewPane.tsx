@@ -4,14 +4,17 @@ import {
   Check,
   Copy,
   Download,
+  ExternalLink,
   FileCode2,
   FileDiff,
   FileText,
+  FolderOpen,
   Globe,
   Image as ImageIcon,
   Maximize2,
   Minimize2,
   RefreshCw,
+  Terminal,
   Wrench,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -24,7 +27,9 @@ import {
   isPreviewableImagePath,
   vaelApi,
 } from "../api/client.js";
+import { useHost } from "../host/index.js";
 import { getParentDirectory, resolveRelativeFileReference } from "../lib/markdown-file-links.js";
+import { isLocalMachine } from "../lib/providers.js";
 import { type InspectorPreviewPayload, useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/file-preview.module.css";
 import ui from "../styles/ui.module.css";
@@ -95,8 +100,20 @@ export function FilePreviewPane({
 }) {
   const theme = useVaelStore((s) => s.theme);
   const openDiffForFile = useVaelStore((s) => s.openDiffForFile);
+  const nodes = useVaelStore((s) => s.nodes);
+  const host = useHost();
 
   const [fileData, setFileData] = useState<NodeReadTaskFileResult | null>(null);
+  const canOpenExternally = useMemo(() => {
+    if (!host.capabilities.openInExternalApp || !fileData?.absolutePath) return false;
+    const mount = fileData.mountSlug
+      ? task.mounts.find((m) => m.mountSlug === fileData.mountSlug)
+      : undefined;
+    const targetNodeId = mount?.nodeId ?? task.preferredNodeId;
+    if (!targetNodeId) return true;
+    const node = nodes.find((n) => n.id === targetNodeId);
+    return !node || isLocalMachine(node);
+  }, [host.capabilities.openInExternalApp, fileData, task.mounts, task.preferredNodeId, nodes]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
@@ -489,6 +506,77 @@ export function FilePreviewPane({
             >
               {copied ? <Check size={12} /> : <Copy size={12} />}
             </button>
+          )}
+
+          {fileData && canOpenExternally && (
+            <>
+              {host.openInEditor && (
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnGhost}`}
+                  style={{ padding: "4px 6px" }}
+                  title="Open in external editor"
+                  aria-label="Open in external editor"
+                  onClick={() => {
+                    void host
+                      .openInEditor?.({
+                        path: fileData.absolutePath,
+                        ...(selectedLines ? { line: selectedLines.start } : {}),
+                      })
+                      .catch((err: unknown) => {
+                        toast.error(
+                          "Unable to open editor",
+                          err instanceof Error ? err.message : String(err),
+                        );
+                      });
+                  }}
+                >
+                  <ExternalLink size={12} />
+                </button>
+              )}
+              {host.revealInFileManager && (
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnGhost}`}
+                  style={{ padding: "4px 6px" }}
+                  title={
+                    host.capabilities.platform === "macos"
+                      ? "Reveal in Finder"
+                      : "Reveal in File Explorer"
+                  }
+                  aria-label="Reveal in file manager"
+                  onClick={() => {
+                    void host.revealInFileManager?.(fileData.absolutePath).catch((err: unknown) => {
+                      toast.error(
+                        "Unable to reveal file",
+                        err instanceof Error ? err.message : String(err),
+                      );
+                    });
+                  }}
+                >
+                  <FolderOpen size={12} />
+                </button>
+              )}
+              {host.openInTerminal && (
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnGhost}`}
+                  style={{ padding: "4px 6px" }}
+                  title="Open folder in terminal"
+                  aria-label="Open folder in terminal"
+                  onClick={() => {
+                    void host.openInTerminal?.(fileData.absolutePath).catch((err: unknown) => {
+                      toast.error(
+                        "Unable to open terminal",
+                        err instanceof Error ? err.message : String(err),
+                      );
+                    });
+                  }}
+                >
+                  <Terminal size={12} />
+                </button>
+              )}
+            </>
           )}
 
           {fileData && (

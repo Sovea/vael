@@ -39,7 +39,7 @@ describe("Provider session continuity", () => {
     const task = await cp.createTask({ title: "Concurrent updates", defaultAgentId: "mock" });
     mockAdapter.setHandler(async (ctx) => {
       if (ctx.request.prompt.includes("first turn")) {
-        cp.publishArtifact(task.id, { kind: "brief", title: "Arrived during execution" });
+        await cp.publishArtifact(task.id, { kind: "brief", title: "Arrived during execution" });
       }
       await ctx.onEvent({ kind: "finished", stopReason: "end_turn", summary: "ok" });
     });
@@ -50,7 +50,7 @@ describe("Provider session continuity", () => {
     };
     await start("first turn");
     for (let i = 0; i < 205; i++) cp.updateTask(task.id, { title: `Change ${i}` });
-    cp.publishArtifact(task.id, { kind: "brief", title: "After noisy events" });
+    await cp.publishArtifact(task.id, { kind: "brief", title: "After noisy events" });
     const delta = await start("second turn");
     expect(delta).toContain("Arrived during execution");
     expect(delta).toContain("After noisy events");

@@ -13,7 +13,8 @@
   transition:
     background 120ms var(--ease-out),
     border-color 120ms var(--ease-out),
-    color 120ms var(--ease-out);
+    color 120ms var(--ease-out),
+    transform 90ms var(--ease-out);
   white-space: nowrap;
 }
 
@@ -31,6 +32,10 @@
 .btn:hover:not(:disabled) {
   background: var(--bg-surface-hover);
   border-color: var(--border-strong);
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .btnGhost {
@@ -150,47 +155,188 @@
   gap: 10px;
 }
 
-/* Signature Vael focal element: clean surface + 2px Forged Brass left edge */
+/* Borderless editorial decision & approval surface (zero outer strokes, tonal elevation) */
 .decisionCard {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-left: 2.5px solid var(--brand-gold);
-  box-shadow: var(--shadow-card);
-  border-radius: var(--radius-md);
-  padding: 16px 18px;
+  position: relative;
+  background: var(--bg-rail);
+  border: 0;
+  border-radius: 13px;
+  padding: 15px 17px 14px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 11px;
+}
+
+:global([data-theme="dark"]) .decisionCard {
+  background: var(--bg-surface);
 }
 
 .decisionCard[data-tone="approval"] {
-  border-left-color: var(--status-approval);
+  background: color-mix(in srgb, var(--status-approval) 5.5%, var(--bg-rail));
+}
+
+:global([data-theme="dark"]) .decisionCard[data-tone="approval"] {
+  background: color-mix(in srgb, var(--status-approval) 7%, var(--bg-surface));
+}
+
+.decisionOptionsList {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .optionBtn {
+  position: relative;
   width: 100%;
   text-align: left;
-  padding: 10px 12px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-canvas);
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  border: 0;
+  background: transparent;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   transition:
-    border-color 120ms var(--ease-out),
-    background 120ms var(--ease-out);
+    background-color 120ms var(--ease-out),
+    transform 90ms var(--ease-out);
 }
 
-.optionBtn:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-surface-hover);
+.optionBtn:active {
+  transform: scale(0.994);
 }
 
-.optionBtn[data-selected="true"] {
-  border-color: var(--surface-selected-border);
-  background: var(--surface-selected-bg);
-  box-shadow: var(--surface-selected-shadow);
+.optionBtn:focus-visible {
+  outline: 1.5px solid var(--accent-interactive);
+  outline-offset: 1px;
+}
+
+.optionBtn:hover:not([data-selected="true"]) {
+  background: color-mix(in srgb, var(--text-primary) 3.8%, transparent);
+}
+
+.optionSelectedPlate {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow:
+    0 1px 2px rgba(20, 18, 42, 0.06),
+    0 4px 12px rgba(20, 18, 42, 0.035);
+  pointer-events: none;
+  z-index: 0;
+}
+
+:global([data-theme="dark"]) .optionSelectedPlate {
+  background: var(--bg-surface-raised);
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.optionContent {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.optionIndex {
+  width: 19px;
+  height: 19px;
+  border-radius: 6px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+  color: var(--text-muted);
+  transition:
+    background-color 140ms var(--ease-out),
+    color 140ms var(--ease-out);
+}
+
+.optionBtn[data-selected="true"] .optionIndex {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.optionLabel {
+  font-weight: 560;
+  font-size: 13px;
+  color: var(--text-secondary);
+  transition: color 130ms var(--ease-out);
+}
+
+.optionBtn[data-selected="true"] .optionLabel {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.optionRecText {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--status-review);
+  flex-shrink: 0;
+}
+
+.decisionSettledRow {
+  position: relative;
+  padding: 5px 4px 5px 19px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.decisionSettledDot {
+  position: absolute;
+  left: 2px;
+  top: 10px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--status-review);
+  box-shadow: 0 0 0 2.5px var(--bg-canvas);
+}
+
+.approvalPayloadPre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+:global([data-theme="dark"]) .approvalPayloadPre {
+  background: var(--bg-code);
+}
+
+@media (prefers-contrast: more) {
+  .decisionCard {
+    border: 1px solid var(--border-strong);
+  }
+  .optionSelectedPlate {
+    border: 1px solid var(--border-focus);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn:active:not(:disabled),
+  .optionBtn:active {
+    transform: none;
+  }
 }
 
 .input,

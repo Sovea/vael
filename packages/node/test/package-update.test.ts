@@ -209,7 +209,7 @@ describe("Unified toolchain environment & registry update resolution", () => {
       }),
       execFileFn: async (file, args) => {
         execCalled = true;
-        expect(file).toBe("pnpm");
+        expect(file).toBe(process.platform === "win32" ? "pnpm.cmd" : "pnpm");
         expect(args).toContain("view");
         return { stdout: JSON.stringify({ latest: "1.2.3" }), stderr: "" };
       },

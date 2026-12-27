@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
-import { readBrandEnv } from "@vael/shared";
+import { BRAND, readBrandEnv } from "@vael/shared";
 import type Database from "better-sqlite3";
 import { backfillBotOrigins } from "../bot-origin.js";
 
@@ -58,7 +58,7 @@ export class DatabaseSchemaIncompatibleError extends Error {
     super(
       `Database requires schema epoch ${params.dbBreakingEpoch}${versionHint}, ` +
         `but this binary only supports up to epoch ${params.supportedBreakingEpoch}. ` +
-        `Upgrade your daemon binary, or restore a pre-migration backup (vael.db.bak-*) to downgrade.`,
+        `Upgrade your daemon binary, or restore a pre-migration backup (${BRAND.cli}.db.bak-*) to downgrade.`,
     );
     this.name = "DatabaseSchemaIncompatibleError";
     this.dbBreakingEpoch = params.dbBreakingEpoch;
@@ -987,6 +987,29 @@ CREATE TABLE bot_connections (
     kind: "additive",
     sql: `
 ALTER TABLE provider_sessions ADD COLUMN profiles_fingerprint TEXT;
+`,
+  },
+  {
+    id: "202612271500_run_dispatched_at",
+    kind: "additive",
+    sql: `
+ALTER TABLE runs ADD COLUMN dispatched_at INTEGER;
+`,
+  },
+  {
+    id: "202612271530_add_artifact_repo_heads",
+    kind: "additive",
+    sql: `
+ALTER TABLE artifacts ADD COLUMN repo_head_shas_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE task_repos ADD COLUMN last_head_sha TEXT;
+`,
+  },
+  {
+    id: "202612271600_decision_supersede",
+    kind: "additive",
+    sql: `
+ALTER TABLE decisions ADD COLUMN superseded_reason TEXT;
+ALTER TABLE decisions ADD COLUMN superseded_at INTEGER;
 `,
   },
 ];

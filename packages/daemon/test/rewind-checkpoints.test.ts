@@ -20,6 +20,7 @@ async function initTempGitRepo(dir: string, files: Record<string, string>): Prom
   await execGit(["init", "-b", "main"], dir);
   await execGit(["config", "user.email", "test@vael.dev"], dir);
   await execGit(["config", "user.name", "Vael Test"], dir);
+  await execGit(["config", "core.autocrlf", "false"], dir);
   for (const [rel, content] of Object.entries(files)) {
     const full = path.join(dir, rel);
     await mkdir(path.dirname(full), { recursive: true });
@@ -458,6 +459,252 @@ describe("Turn Checkpoints, Edit-from-here Rewind & Undo (Local + Remote WS)", (
       const undone = await cp.undoRewind(rewind.id);
       expect(undone.task.runs.map((r) => r.id)).toEqual([r1.id]);
       expect(await readFile(path.join(wt, "app.txt"), "utf8")).toBe("before-rewind\n");
+    } finally {
+      cp.stop();
+    }
+  });
+
+  it("reuses rewind safety/target snapshot as replacement pre_run checkpoint without redundant node capture", async () => {
+    const repoDir = path.join(tmpRoot, "reuse-ckpt-repo");
+    await initTempGitRepo(repoDir, { "app.txt": "v1\n" });
+
+    const mock = new MockProviderAdapter();
+    mock.setHandler(async (ctx) => {
+      await ctx.onEvent({ kind: "started", providerSessionId: "sess_ckpt" });
+      await ctx.onEvent({
+        kind: "finished",
+        stopReason: "end_turn",
+        summary: `done: ${ctx.request.prompt}`,
+        providerSessionId: "sess_ckpt",
+      });
+    });
+
+    const localNode = new LocalInProcessNode({
+      dataDir,
+      registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+      mockAdapter: mock,
+      enableMockAgent: true,
+    });
+    const origCapture = localNode.captureCheckpoint.bind(localNode);
+    let captureCalls = 0;
+    localNode.captureCheckpoint = async (req) => {
+      captureCalls += 1;
+      return origCapture(req);
+    };
+
+    const cp = new VaelControlPlane({
+      dataDir,
+      localNode,
+      outboxPollIntervalMs: 60_000,
+    });
+    await cp.start();
+
+    try {
+      await cp.registerRepo({
+        localPath: repoDir,
+        slug: "reuse-ckpt-repo",
+        nodeId: cp.localNodeId,
+      });
+      const task = await cp.createTask({ title: "Reuse checkpoint test" });
+      await cp.mountTaskRepo(task.id, { repoRef: "reuse-ckpt-repo" });
+
+      const r1 = await cp.startRun(task.id, {
+        nodeId: cp.localNodeId,
+        agentId: "mock",
+        model: "default",
+        cwdScope: ".",
+        prompt: "turn 1",
+        providerOptions: {},
+        reuseSession: true,
+      });
+      await cp.waitForRun(r1.id);
+      expect(captureCalls).toBe(1);
+
+      // Rewind with restoreCode=false: only pre_rewind should capture; replacement run must reuse it
+      captureCalls = 0;
+      const { run: r1EditA } = await cp.rewindFromRun(r1.id, {
+        prompt: "turn 1 edited A",
+        restoreCode: false,
+      });
+      await cp.waitForRun(r1EditA.id);
+      expect(captureCalls).toBe(1);
+
+      // Verify replacement run still got its own pre_run checkpoint row
+      const preRunRow = cp.sqlite
+        .prepare("SELECT id FROM run_checkpoints WHERE run_id = ? AND kind = 'pre_run'")
+        .get(r1EditA.id) as { id: string } | undefined;
+      expect(preRunRow?.id).toBeTruthy();
+
+      // Rewind with restoreCode=true: again only pre_rewind captures; replacement run reuses restored snapshot
+      captureCalls = 0;
+      const { run: r1EditB } = await cp.rewindFromRun(r1EditA.id, {
+        prompt: "turn 1 edited B",
+        restoreCode: true,
+      });
+      await cp.waitForRun(r1EditB.id);
+      expect(captureCalls).toBe(1);
+    } finally {
+      cp.stop();
+    }
+  });
+
+  it("unblocks cancel_run during slow captureCheckpoint, preserves warm ACP session on rewind, and skips spurious title refinement", async () => {
+    const repoDir = path.join(tmpRoot, "stop-rewind-repo");
+    await initTempGitRepo(repoDir, { "main.ts": "export const n = 1;\n" });
+
+    const observedCalls: Array<{
+      prompt: string;
+      resumeProviderSessionId: string | null;
+      deltaContextMd: string | null;
+    }> = [];
+    const mock = new MockProviderAdapter();
+    mock.setHandler(async (ctx) => {
+      observedCalls.push({
+        prompt: ctx.request.prompt,
+        resumeProviderSessionId: ctx.request.resumeProviderSessionId,
+        deltaContextMd: ctx.request.deltaContextMd,
+      });
+      await ctx.onEvent({ kind: "started", providerSessionId: "sess_warm_1" });
+      await ctx.onEvent({
+        kind: "finished",
+        stopReason: "end_turn",
+        summary: `Reply to ${ctx.request.prompt}`,
+        providerSessionId: "sess_warm_1",
+      });
+    });
+
+    const localNode = new LocalInProcessNode({
+      dataDir,
+      registryUrl: "http://127.0.0.1:1/unreachable-registry.json",
+      mockAdapter: mock,
+      enableMockAgent: true,
+    });
+
+    const origCapture = localNode.captureCheckpoint.bind(localNode);
+    let captureCount = 0;
+    let enteredTurn2Capture: () => void = () => {};
+    const turn2CaptureEntered = new Promise<void>((resolve) => {
+      enteredTurn2Capture = resolve;
+    });
+    let releaseTurn2Capture: () => void = () => {};
+    const turn2CaptureGate = new Promise<void>((resolve) => {
+      releaseTurn2Capture = resolve;
+    });
+    localNode.captureCheckpoint = async (req) => {
+      captureCount += 1;
+      if (captureCount === 2) {
+        enteredTurn2Capture();
+        await turn2CaptureGate;
+      }
+      return origCapture(req);
+    };
+
+    let titleCompleteCalls = 0;
+    localNode.completeText = async () => {
+      titleCompleteCalls += 1;
+      return { text: '{"action":"keep"}', agentId: "mock", model: "default" };
+    };
+
+    const cp = new VaelControlPlane({
+      dataDir,
+      localNode,
+      outboxPollIntervalMs: 60_000,
+    });
+    await cp.start();
+
+    try {
+      await cp.registerRepo({
+        localPath: repoDir,
+        slug: "stop-rewind-repo",
+        nodeId: cp.localNodeId,
+      });
+      const task = await cp.createTask({ title: "Initial settled task title" });
+      await cp.mountTaskRepo(task.id, { repoRef: "stop-rewind-repo" });
+
+      // Turn 1 completes and establishes a warm provider session (without ACP fork cursor)
+      const r1 = await cp.startRun(task.id, {
+        nodeId: cp.localNodeId,
+        agentId: "mock",
+        model: "default",
+        cwdScope: ".",
+        prompt: "Turn 1 completed prompt",
+        providerOptions: {},
+        reuseSession: true,
+      });
+      await cp.waitForRun(r1.id);
+      expect(observedCalls).toHaveLength(1);
+
+      // Mark task title as auto-named so rewind refinement check would fire if unguarded
+      cp.sqlite
+        .prepare(
+          "UPDATE tasks SET title_source = 'auto', title_context_hash = 'v1:1:abc:def' WHERE id = ?",
+        )
+        .run(task.id);
+      titleCompleteCalls = 0;
+
+      // Start Turn 2: blocks inside captureCheckpoint before dispatch claim
+      const startTurn2Promise = cp.startRun(task.id, {
+        nodeId: cp.localNodeId,
+        agentId: "mock",
+        model: "default",
+        cwdScope: ".",
+        prompt: "Turn 2 typo prompt",
+        providerOptions: {},
+        reuseSession: true,
+      });
+      await turn2CaptureEntered;
+
+      const turn2Row = cp.sqlite
+        .prepare(
+          "SELECT id FROM runs WHERE task_id = ? AND id != ? ORDER BY created_at DESC LIMIT 1",
+        )
+        .get(task.id, r1.id) as { id: string } | undefined;
+      expect(turn2Row?.id).toBeTruthy();
+      const turn2Id = turn2Row?.id ?? "";
+
+      // Stop Turn 2 WHILE captureCheckpoint is still blocked: cancel_run must NOT wait behind start_run!
+      const cancelled = await cp.cancelRun(turn2Id);
+      expect(cancelled.status).toBe("cancelled");
+      const cancelCmd = cp.sqlite
+        .prepare(
+          "SELECT status FROM outbox_commands WHERE run_id = ? AND command_type = 'cancel_run'",
+        )
+        .get(turn2Id) as { status: string } | undefined;
+      expect(cancelCmd?.status).toBe("acked");
+
+      // Release Turn 2's checkpoint now; it must abort without dispatching or persisting a stale checkpoint
+      releaseTurn2Capture();
+      await startTurn2Promise;
+
+      expect(observedCalls).toHaveLength(1);
+      const staleCkpt = cp.sqlite
+        .prepare("SELECT id FROM run_checkpoints WHERE run_id = ? AND kind = 'pre_run'")
+        .get(turn2Id) as { id: string } | undefined;
+      expect(staleCkpt).toBeUndefined();
+      const dispatchedRow = cp.sqlite
+        .prepare("SELECT dispatched_at FROM runs WHERE id = ?")
+        .get(turn2Id) as { dispatched_at: number | null } | undefined;
+      expect(dispatchedRow?.dispatched_at).toBeNull();
+
+      // Rewind preview must recognize untouched warm session
+      const preview = await cp.getRunRewindPreview(turn2Id);
+      expect(preview.sessionMode).toBe("session_reuse");
+
+      // Rewind Turn 2 -> keeps warm ACP session (no cold context_replay), zero deltaContextMd, no title refinement
+      const { rewind, run: r2Fixed } = await cp.rewindFromRun(turn2Id, {
+        prompt: "Turn 2 fixed prompt",
+        restoreCode: false,
+      });
+      await cp.waitForRun(r2Fixed.id);
+
+      expect(rewind.sessionMode).toBe("session_reuse");
+      expect(observedCalls).toHaveLength(2);
+      expect(observedCalls[1]?.resumeProviderSessionId).toBe("sess_warm_1");
+      expect(observedCalls[1]?.deltaContextMd).toBeNull();
+
+      // Give any detached title refinement microtasks a moment, then confirm none fired on rewind
+      await new Promise((r) => setTimeout(r, 50));
+      expect(titleCompleteCalls).toBe(0);
     } finally {
       cp.stop();
     }

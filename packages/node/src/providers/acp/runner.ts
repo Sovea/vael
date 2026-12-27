@@ -338,7 +338,19 @@ function supportsAirPhases(agentId: string, command: string, args: string[]): bo
 interface PooledUtilityConnection {
   acp: AcpConnection;
   idleTimer: ReturnType<typeof setTimeout> | null;
+  activeSessionId: string | null;
   onUpdate: ((update: Record<string, unknown>) => void) | null;
+}
+
+function supportsSessionClose(initResponse: Record<string, unknown>): boolean {
+  const v1Caps = isRecord(initResponse.agentCapabilities)
+    ? initResponse.agentCapabilities.sessionCapabilities
+    : null;
+  if (isRecord(v1Caps) && v1Caps.close !== undefined && v1Caps.close !== null) {
+    return true;
+  }
+  const v2Caps = isRecord(initResponse.capabilities) ? initResponse.capabilities.session : null;
+  return isRecord(v2Caps) && v2Caps.close !== undefined && v2Caps.close !== null;
 }
 
 const DEFAULT_UTILITY_IDLE_TTL_MS = 90_000;
@@ -1639,8 +1651,25 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       clearTimeout(entry.idleTimer);
       entry.idleTimer = null;
     }
+    entry.activeSessionId = null;
     entry.onUpdate = null;
     await entry.acp.dispose(1_500).catch(() => {});
+  }
+
+  private async closeUtilitySession(acp: AcpConnection, sessionId: string): Promise<void> {
+    if (!supportsSessionClose(acp.initResponse)) return;
+    let closeTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        acp.connection.agent.request<unknown>("session/close", { sessionId }).catch(() => {}),
+        new Promise<void>((resolve) => {
+          closeTimer = setTimeout(resolve, 1_000);
+          closeTimer.unref();
+        }),
+      ]);
+    } finally {
+      if (closeTimer) clearTimeout(closeTimer);
+    }
   }
 
   private armUtilityIdleTimer(poolKey: string, entry: PooledUtilityConnection): void {
@@ -1752,6 +1781,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         const createdEntry: PooledUtilityConnection = {
           acp: undefined as unknown as AcpConnection,
           idleTimer: null,
+          activeSessionId: null,
           onUpdate: null,
         };
         const acp = await createAcpConnection({
@@ -1766,12 +1796,26 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
           initializeTimeoutMs: Math.min(timeoutMs, 30_000),
           initializeResetOnStderr: true,
           initializeTimeoutMessage: `Utility ACP initialization timed out for '${input.agentId}'`,
-          clientCapabilities: {},
+          // Advertise structured notices so ACP agents route warnings/notices out-of-band
+          // instead of falling back to injecting them as assistant `agent_message_chunk` text.
+          clientCapabilities: {
+            session: {
+              notices: {},
+            },
+          },
           spawnErrorMessage: `Failed to spawn ACP agent '${input.agentId}' for utility completion`,
           disposeGraceMs: 1_500,
           signal: options?.signal,
-          onSessionUpdate: ({ update }) => {
-            createdEntry.onUpdate?.(update);
+          onSessionUpdate: ({ sessionId: updateSessionId, update }) => {
+            if (!createdEntry.onUpdate) return;
+            if (
+              createdEntry.activeSessionId !== null &&
+              updateSessionId !== null &&
+              updateSessionId !== createdEntry.activeSessionId
+            ) {
+              return;
+            }
+            createdEntry.onUpdate(update);
           },
           configureClient: (clientApp) => {
             // Hard-block all tool execution in stateless utility completions.
@@ -1798,19 +1842,6 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       let timer: ReturnType<typeof setTimeout> | null = null;
       let onAbort: (() => void) | null = null;
 
-      entry.onUpdate = (update) => {
-        if (collected.length >= maxOutputChars) return;
-        const normalized = normalizer.normalize(update);
-        for (const ev of normalized) {
-          if (ev.kind === "delta" && ev.channel === "assistant") {
-            const remaining = maxOutputChars - collected.length;
-            if (remaining > 0) {
-              collected += ev.text.slice(0, remaining);
-            }
-          }
-        }
-      };
-
       try {
         const work = async (): Promise<void> => {
           const created = await entry.acp.connection.agent.request("session/new", {
@@ -1826,10 +1857,32 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
             input.providerOptions,
             initialCaps.configOptions,
           );
-          await entry.acp.connection.agent.request("session/prompt", {
-            sessionId,
-            prompt: [{ type: "text", text: input.prompt }],
-          });
+
+          // Collect assistant deltas strictly during the `session/prompt` turn for this sessionId,
+          // preventing setup-phase or stale pooled-session updates from polluting output.
+          entry.activeSessionId = sessionId;
+          entry.onUpdate = (update) => {
+            if (collected.length >= maxOutputChars) return;
+            const normalized = normalizer.normalize(update);
+            for (const ev of normalized) {
+              if (ev.kind === "delta" && ev.channel === "assistant") {
+                const remaining = maxOutputChars - collected.length;
+                if (remaining > 0) {
+                  collected += ev.text.slice(0, remaining);
+                }
+              }
+            }
+          };
+
+          try {
+            await entry.acp.connection.agent.request("session/prompt", {
+              sessionId,
+              prompt: [{ type: "text", text: input.prompt }],
+            });
+          } finally {
+            entry.onUpdate = null;
+            entry.activeSessionId = null;
+          }
         };
 
         const guard = new Promise<never>((_, reject) => {
@@ -1854,6 +1907,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
 
         await Promise.race([work(), guard]);
         entry.onUpdate = null;
+        entry.activeSessionId = null;
+        if (sessionId) {
+          await this.closeUtilitySession(entry.acp, sessionId);
+        }
         this.armUtilityIdleTimer(poolKey, entry);
         return {
           text: collected.trim(),
@@ -1862,6 +1919,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         };
       } catch (err) {
         entry.onUpdate = null;
+        entry.activeSessionId = null;
         if (sessionId) {
           await entry.acp.connection.agent.notify("session/cancel", { sessionId }).catch(() => {});
         }

@@ -1,7 +1,17 @@
 import { Loader2 } from "lucide-react";
-import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence } from "motion/react";
+import * as m from "motion/react-m";
+import {
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import styles from "../styles/timeline-scrubber.module.css";
 import ui from "../styles/ui.module.css";
+import { VAEL_SPRING_SNAPPY } from "../ui/index.js";
 
 export interface TimelineScrubberItem {
   id: string;
@@ -62,6 +72,9 @@ export function TimelineScrubber({
   onLoadNewer?: () => void;
 }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const railRef = useRef<HTMLElement | null>(null);
+  const scrubbingRef = useRef<{ pointerId: number; lastRunId: string | null } | null>(null);
+  const [isScrubbing, setIsScrubbing] = useState(false);
   const [hasRoom, setHasRoom] = useState(false);
   const [maxVisibleTicks, setMaxVisibleTicks] = useState(MAX_WINDOW_TICKS);
   const [hoverTarget, setHoverTarget] = useState<HoverTarget | null>(null);
@@ -172,6 +185,72 @@ export function TimelineScrubber({
     }
   }
 
+  function scrubToClientY(clientY: number, selectRun: boolean) {
+    const rail = railRef.current;
+    const rootRect = rootRef.current?.getBoundingClientRect();
+    if (!rail || !rootRect || visibleItems.length === 0) return;
+
+    const tickNodes = rail.querySelectorAll<HTMLElement>("[data-scrub-idx]");
+    if (tickNodes.length === 0) return;
+
+    let closestIdx = 0;
+    let closestDist = Number.POSITIVE_INFINITY;
+    let closestCenterY = rootRect.height / 2;
+
+    for (const node of tickNodes) {
+      const rect = node.getBoundingClientRect();
+      const centerY = rect.top + rect.height / 2;
+      const dist = Math.abs(clientY - centerY);
+      const rawIdx = Number(node.dataset.scrubIdx);
+      if (dist < closestDist && !Number.isNaN(rawIdx)) {
+        closestDist = dist;
+        closestIdx = rawIdx;
+        closestCenterY = centerY - rootRect.top;
+      }
+    }
+
+    const item = visibleItems[closestIdx];
+    if (!item) return;
+    setHoverTarget({ kind: "item", item, windowIdx: closestIdx });
+    setAnchorY(closestCenterY);
+    if (selectRun && scrubbingRef.current && scrubbingRef.current.lastRunId !== item.id) {
+      scrubbingRef.current.lastRunId = item.id;
+      onSelectRun(item.id);
+    }
+  }
+
+  function handleRailPointerDown(e: ReactPointerEvent<HTMLElement>) {
+    if (e.button !== 0) return;
+    // Allow top/bottom edge pagination buttons to handle normal clicks.
+    if ((e.target as HTMLElement | null)?.closest("[data-edge]")) return;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointer capture
+    }
+    scrubbingRef.current = { pointerId: e.pointerId, lastRunId: null };
+    setIsScrubbing(true);
+    scrubToClientY(e.clientY, true);
+  }
+
+  function handleRailPointerMove(e: ReactPointerEvent<HTMLElement>) {
+    if (!scrubbingRef.current || scrubbingRef.current.pointerId !== e.pointerId) return;
+    scrubToClientY(e.clientY, true);
+  }
+
+  function finishRailScrub(e: ReactPointerEvent<HTMLElement>) {
+    if (!scrubbingRef.current || scrubbingRef.current.pointerId !== e.pointerId) return;
+    scrubbingRef.current = null;
+    setIsScrubbing(false);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore release errors
+    }
+  }
+
   function handleTopActionClick() {
     if (loadingEarlier) return;
     if (hiddenAboveCount > 0) {
@@ -204,8 +283,18 @@ export function TimelineScrubber({
   return (
     <div ref={rootRef} className={styles.scrubberRoot}>
       <nav
+        ref={railRef}
         className={styles.scrubberRail}
-        onMouseLeave={() => setHoverTarget(null)}
+        data-scrubbing={isScrubbing ? "true" : "false"}
+        onPointerDown={handleRailPointerDown}
+        onPointerMove={handleRailPointerMove}
+        onPointerUp={finishRailScrub}
+        onPointerCancel={finishRailScrub}
+        onMouseLeave={() => {
+          if (!scrubbingRef.current) {
+            setHoverTarget(null);
+          }
+        }}
         aria-label="Jump to conversation turn"
       >
         {showTopAction && (
@@ -271,6 +360,7 @@ export function TimelineScrubber({
               type="button"
               className={styles.tickBtn}
               style={{ height: TICK_ROW_HEIGHT }}
+              data-scrub-idx={windowIdx}
               data-visible={isVisible ? "true" : "false"}
               data-hovered={isHovered ? "true" : "false"}
               data-tone={item.tone}
@@ -340,75 +430,98 @@ export function TimelineScrubber({
         )}
       </nav>
 
-      {hoverTarget?.kind === "item" && (
-        <div className={styles.previewCard} style={{ top: clampedCardTop }}>
-          <div className={styles.previewMeta}>
-            <span className="mono">
-              #{hoverTarget.item.index} · {hoverTarget.item.metaLabel}
-            </span>
-            {hoverTarget.item.badgeLabel && (
-              <span
-                className={ui.badge}
-                data-tone={
-                  hoverTarget.item.tone === "decision"
-                    ? "decision"
-                    : hoverTarget.item.tone === "failed"
-                      ? "failed"
-                      : "active"
-                }
-              >
-                {hoverTarget.item.badgeLabel}
+      <AnimatePresence>
+        {hoverTarget?.kind === "item" && (
+          <m.div
+            key="scrubber-preview-item"
+            className={styles.previewCard}
+            initial={{ opacity: 0, x: -6, top: clampedCardTop }}
+            animate={{ opacity: 1, x: 0, top: clampedCardTop }}
+            exit={{ opacity: 0, x: -4 }}
+            transition={VAEL_SPRING_SNAPPY}
+          >
+            <div className={styles.previewMeta}>
+              <span className="mono">
+                #{hoverTarget.item.index} · {hoverTarget.item.metaLabel}
               </span>
+              {hoverTarget.item.badgeLabel && (
+                <span
+                  className={ui.badge}
+                  data-tone={
+                    hoverTarget.item.tone === "decision"
+                      ? "decision"
+                      : hoverTarget.item.tone === "failed"
+                        ? "failed"
+                        : "active"
+                  }
+                >
+                  {hoverTarget.item.badgeLabel}
+                </span>
+              )}
+            </div>
+            <div className={styles.previewHeadline}>{hoverTarget.item.headline}</div>
+            {hoverTarget.item.preview && (
+              <div className={styles.previewBody}>{hoverTarget.item.preview}</div>
             )}
-          </div>
-          <div className={styles.previewHeadline}>{hoverTarget.item.headline}</div>
-          {hoverTarget.item.preview && (
-            <div className={styles.previewBody}>{hoverTarget.item.preview}</div>
-          )}
-        </div>
-      )}
+          </m.div>
+        )}
 
-      {hoverTarget?.kind === "top" && showTopAction && (
-        <div className={styles.previewCard} style={{ top: clampedCardTop }}>
-          <div className={styles.previewMeta}>
-            <span>
-              {hiddenAboveCount > 0
-                ? `${hiddenAboveCount} earlier above${earlierCount > 0 ? ` · ${earlierCount} unloaded` : ""}`
-                : earlierCount > 0
-                  ? `${earlierCount} earlier turn${earlierCount === 1 ? "" : "s"}`
-                  : "Earlier history"}
-            </span>
-          </div>
-          <div className={styles.previewHeadline}>
-            {loadingEarlier
-              ? "Loading earlier turns…"
-              : hiddenAboveCount > 0
-                ? "Show earlier turns"
-                : `Load ${Math.min(DEFAULT_PAGE_SIZE, earlierCount || DEFAULT_PAGE_SIZE)} earlier turns`}
-          </div>
-        </div>
-      )}
+        {hoverTarget?.kind === "top" && showTopAction && (
+          <m.div
+            key="scrubber-preview-top"
+            className={styles.previewCard}
+            initial={{ opacity: 0, x: -6, top: clampedCardTop }}
+            animate={{ opacity: 1, x: 0, top: clampedCardTop }}
+            exit={{ opacity: 0, x: -4 }}
+            transition={VAEL_SPRING_SNAPPY}
+          >
+            <div className={styles.previewMeta}>
+              <span>
+                {hiddenAboveCount > 0
+                  ? `${hiddenAboveCount} earlier above${earlierCount > 0 ? ` · ${earlierCount} unloaded` : ""}`
+                  : earlierCount > 0
+                    ? `${earlierCount} earlier turn${earlierCount === 1 ? "" : "s"}`
+                    : "Earlier history"}
+              </span>
+            </div>
+            <div className={styles.previewHeadline}>
+              {loadingEarlier
+                ? "Loading earlier turns…"
+                : hiddenAboveCount > 0
+                  ? "Show earlier turns"
+                  : `Load ${Math.min(DEFAULT_PAGE_SIZE, earlierCount || DEFAULT_PAGE_SIZE)} earlier turns`}
+            </div>
+          </m.div>
+        )}
 
-      {hoverTarget?.kind === "bottom" && showBottomAction && (
-        <div className={styles.previewCard} style={{ top: clampedCardTop }}>
-          <div className={styles.previewMeta}>
-            <span>
-              {hiddenBelowCount > 0
-                ? `${hiddenBelowCount} newer below`
-                : newerCount > 0
-                  ? `${newerCount} newer turn${newerCount === 1 ? "" : "s"}`
-                  : "Newer turns"}
-            </span>
-          </div>
-          <div className={styles.previewHeadline}>
-            {loadingNewer
-              ? "Loading newer turns…"
-              : hiddenBelowCount > 0
-                ? "Show newer turns"
-                : `Load ${Math.min(DEFAULT_PAGE_SIZE, newerCount || DEFAULT_PAGE_SIZE)} newer turns`}
-          </div>
-        </div>
-      )}
+        {hoverTarget?.kind === "bottom" && showBottomAction && (
+          <m.div
+            key="scrubber-preview-bottom"
+            className={styles.previewCard}
+            initial={{ opacity: 0, x: -6, top: clampedCardTop }}
+            animate={{ opacity: 1, x: 0, top: clampedCardTop }}
+            exit={{ opacity: 0, x: -4 }}
+            transition={VAEL_SPRING_SNAPPY}
+          >
+            <div className={styles.previewMeta}>
+              <span>
+                {hiddenBelowCount > 0
+                  ? `${hiddenBelowCount} newer below`
+                  : newerCount > 0
+                    ? `${newerCount} newer turn${newerCount === 1 ? "" : "s"}`
+                    : "Newer turns"}
+              </span>
+            </div>
+            <div className={styles.previewHeadline}>
+              {loadingNewer
+                ? "Loading newer turns…"
+                : hiddenBelowCount > 0
+                  ? "Show newer turns"
+                  : `Load ${Math.min(DEFAULT_PAGE_SIZE, newerCount || DEFAULT_PAGE_SIZE)} newer turns`}
+            </div>
+          </m.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

@@ -18,6 +18,7 @@ import {
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
+import { exportHubBundle, writeHubMigrationState } from "../src/hub-migration.js";
 import { VaelServer } from "../src/server.js";
 
 const hub = "owner-secret";
@@ -256,6 +257,52 @@ describe("Scoped integration HTTP API", () => {
     expect(cp.listTasks()).toEqual([]);
     const independent = await accepted(submit, other);
     await cp.waitForRun(String(independent.runId));
+  });
+
+  it("blocks scoped writes on a retired Hub and preserves deletion markers on hot import", async () => {
+    const first = await accepted(submit);
+    await cp.waitForRun(String(first.runId));
+    await cp.deleteTask(first.taskId);
+    const bundle = exportHubBundle({ dataDir, sqlite: cp.sqlite });
+
+    writeHubMigrationState(dataDir, {
+      migratedToUrl: "https://new-hub.invalid",
+      targetNodeId: null,
+      migratedAt: Date.now(),
+      reattachPairingCode: null,
+      reattachCodeExpiresAt: null,
+    });
+    server = new VaelServer(cp, { authToken: hub });
+    expect((await command({ ...submit, requestId: "new" })).status).toBe(409);
+    expect(
+      (await request(`${INTEGRATION_API}/attachments?actorId=origin`, bearer, new FormData()))
+        .status,
+    ).toBe(409);
+    expect(cp.listTasks()).toEqual([]);
+
+    const target = new VaelServer(
+      new VaelControlPlane({ dataDir: path.join(dataDir, "target"), disableLocalNode: true }),
+      { authToken: hub, host: "127.0.0.1", port: 0, disableAutoUpdateCheck: true },
+    );
+    await target.start();
+    try {
+      const imported = await target.app.request("/api/system/hub-bundle/import?force=1", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${hub}` },
+        body: new Uint8Array(bundle.buffer),
+      });
+      expect(imported.status).toBe(201);
+      server = target;
+      expect((await request(`${INTEGRATION_API}/me`)).status).toBe(200);
+      expect((await request("/api/bots", hub)).status).toBe(200);
+      expect(await (await request(admin, hub)).json()).toMatchObject({
+        clients: [{ id: grant.id }],
+      });
+      expect((await command(submit)).status).toBe(404);
+      expect(target.controlPlane.listTasks()).toEqual([]);
+    } finally {
+      await target.stop();
+    }
   });
 
   it("rechecks the grant if it is revoked between admission and node dispatch", async () => {

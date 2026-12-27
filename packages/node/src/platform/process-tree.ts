@@ -1,4 +1,5 @@
 import type { ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import { execManaged, type SpawnManagedOptions, spawnManaged } from "./exec.js";
 
 export type ProcessLivenessState = "alive" | "dead" | "permission_denied";
@@ -90,10 +91,17 @@ function isTaskkillNotFoundError(err: unknown): boolean {
   return /not found|没有找到进程|找不到處理程序|プロセス.*見つかりません/i.test(combined);
 }
 
+function resolveWindowsTaskkill(): string {
+  const systemRoot = process.env.SystemRoot?.trim() || process.env.WINDIR?.trim() || "C:\\Windows";
+  const builtIn = `${systemRoot.replace(/[\\/]+$/, "")}\\System32\\taskkill.exe`;
+  return existsSync(builtIn) ? builtIn : "taskkill";
+}
+
 /**
  * Terminates a process and its entire descendant tree across Linux, macOS, and Windows.
  * - POSIX: sends SIGTERM to `-pgid`, waits up to `graceMs`, escalates to SIGKILL.
- * - Windows: sends `taskkill /PID <pid> /T`, waits up to `graceMs`, escalates to `/T /F`.
+ * - Windows: sends `taskkill /PID <pid> /T`, waits up to `graceMs` if graceful signal was accepted,
+ *   escalates to `/T /F`, and falls back to direct `process.kill(pid, "SIGKILL")` if still alive.
  */
 export async function terminateProcessTree(
   pid: number,
@@ -108,31 +116,51 @@ export async function terminateProcessTree(
   if (!isProcessTreeAlive(pid, deps)) return false;
 
   if (platform === "win32") {
+    const taskkillCmd = resolveWindowsTaskkill();
     const runTaskkill =
       deps?.execTaskkill ??
-      ((args: string[]) => execManaged("taskkill", args, { platform: "win32", timeout: 5_000 }));
+      ((args: string[]) => execManaged(taskkillCmd, args, { platform: "win32", timeout: 5_000 }));
 
+    let gracefulAccepted = false;
     try {
       await runTaskkill(["/PID", String(pid), "/T"]);
+      gracefulAccepted = true;
     } catch (err) {
-      if (isTaskkillNotFoundError(err)) return false;
-      // Process may require /F
+      // Only trust "not found" early-exit when liveness probe does not confirm the PID is alive
+      // (preserves early exit on EPERM/stale handles while preventing false exits on live processes).
+      if (isTaskkillNotFoundError(err) && probeProcessLiveness(pid, killFn) !== "alive") {
+        return false;
+      }
+      // Consoleless processes cannot handle WM_CLOSE and require immediate /F escalation.
     }
 
-    const deadline = now() + graceMs;
-    while (now() < deadline) {
-      if (!isProcessTreeAlive(pid, deps)) return true;
-      await sleep(50);
+    if (gracefulAccepted) {
+      const deadline = now() + graceMs;
+      while (now() < deadline) {
+        if (!isProcessTreeAlive(pid, deps)) return true;
+        await sleep(50);
+      }
     }
 
     try {
       await runTaskkill(["/PID", String(pid), "/T", "/F"]);
     } catch (err) {
-      if (isTaskkillNotFoundError(err)) return true;
+      if (isTaskkillNotFoundError(err) && probeProcessLiveness(pid, killFn) !== "alive") {
+        return true;
+      }
       // Process already exited or access denied
     }
 
-    const killDeadline = now() + 1_000;
+    // Fallback to direct TerminateProcess via libuv if taskkill did not stop the root PID.
+    if (isProcessTreeAlive(pid, deps)) {
+      try {
+        killFn(pid, "SIGKILL");
+      } catch {
+        // Ignore ESRCH/EPERM
+      }
+    }
+
+    const killDeadline = now() + 1_500;
     while (now() < killDeadline) {
       if (!isProcessTreeAlive(pid, deps)) return true;
       await sleep(25);

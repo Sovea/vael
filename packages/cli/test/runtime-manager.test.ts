@@ -57,9 +57,10 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
       logPath,
     });
 
+    const escapedDataDir = path.resolve(dataDir).replace(/\\/g, "\\\\");
     expect(unit).toContain("Description=Vael Control Plane Daemon");
     expect(unit).toContain("--data-dir");
-    expect(unit).toContain(`"${path.resolve(dataDir)}"`);
+    expect(unit).toContain(`"${escapedDataDir}"`);
     expect(unit).toContain("Restart=on-failure");
     expect(unit).toContain(`StandardOutput=append:${path.resolve(logPath)}`);
     expect(unit).not.toContain("--token");

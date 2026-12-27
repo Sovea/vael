@@ -729,14 +729,53 @@ export async function createAcpConnection(
     : ndJson;
   const connection = clientApp.connect(stream);
 
+  const childClosed = new Promise<void>((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve();
+      return;
+    }
+    child.once("close", () => resolve());
+    child.once("exit", () => resolve());
+  });
+
   const defaultGraceMs = options.disposeGraceMs ?? 1_500;
   let disposePromise: Promise<void> | null = null;
   const dispose = (graceMs: number = defaultGraceMs): Promise<void> => {
     if (!disposePromise) {
       disposePromise = (async () => {
         try {
-          connection.close();
+          try {
+            connection.close();
+          } catch {
+            // Connection may already be closed
+          }
+          try {
+            child.stdin?.end();
+          } catch {
+            // Ignore closed pipe
+          }
           await terminateProcessTree(pgid, graceMs);
+          if (child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Process already exited
+            }
+          }
+          try {
+            child.stdin?.destroy();
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+          } catch {
+            // Ignore stream destroy errors
+          }
+          await Promise.race([
+            childClosed,
+            new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, 1_500);
+              t.unref();
+            }),
+          ]);
         } finally {
           child.stderr?.off("data", onStderrData);
           child.off("error", onChildError);

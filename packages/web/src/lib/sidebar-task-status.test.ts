@@ -172,6 +172,8 @@ describe("sidebar-task-status", () => {
     expect(display.tone).toBe("approval");
     expect(display.phaseTone).toBe("approval");
     expect(display.phaseLabel).toBe("Needs approval");
+    expect(display.attentionTier).toBe("blocked");
+    expect(display.whyNow).toBe("Run command");
     expect(display.activeRunIds).toEqual(["run_1"]);
     expect(display.liveElapsedSinceMs).toBe(12_000);
 
@@ -184,5 +186,38 @@ describe("sidebar-task-status", () => {
     const combined = deriveSidebarTaskDisplay(multiPermAndDecision);
     expect(combined.tone).toBe("approval");
     expect(combined.phaseLabel).toBe("2 approvals · 1 decision");
+  });
+
+  it("surfaces manual blocking reviews under results tier without marking task failed", () => {
+    const task = makeTask({
+      status: "active",
+      reviews: [
+        {
+          id: "rev_1",
+          taskId: "tsk_1",
+          mountId: "mnt_1",
+          mountSlug: "vael",
+          runId: "run_rev",
+          trigger: "manual",
+          baseRef: "main",
+          headSha: "1234567",
+          commitCount: 1,
+          reviewerFamily: "openai",
+          implementerFamilies: ["anthropic"],
+          crossFamily: true,
+          verdict: "blocking",
+          findings: "Missing null guard causes crash.",
+          outcome: "pending",
+          outcomeAt: null,
+          handedRunId: null,
+          createdAt: 10_000,
+          completedAt: 12_000,
+        },
+      ],
+    });
+    const display = deriveSidebarTaskDisplay(task);
+    expect(display.tone).toBe("failed");
+    expect(display.attentionTier).toBe("results");
+    expect(display.whyNow).toBe("vael · blocking findings");
   });
 });
