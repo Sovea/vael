@@ -9,7 +9,7 @@ import {
   type TaskDetail,
 } from "@vael/shared";
 import { Check } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { deriveSidebarTaskDisplay } from "../lib/sidebar-task-status.js";
 import styles from "../styles/triage.module.css";
@@ -66,6 +66,8 @@ export function AttentionTriageView({
 }) {
   const [focusedIdx, setFocusedIdx] = useState(0);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const rowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const keyboardNavRef = useRef(false);
 
   const { blocked, results, ordered } = useMemo(() => {
     const sorted = sortTasksByAttention(tasks);
@@ -116,9 +118,11 @@ export function AttentionTriageView({
 
       if (e.key === "j" || e.key === "ArrowDown") {
         e.preventDefault();
+        keyboardNavRef.current = true;
         setFocusedIdx((idx) => (idx + 1) % ordered.length);
       } else if (e.key === "k" || e.key === "ArrowUp") {
         e.preventDefault();
+        keyboardNavRef.current = true;
         setFocusedIdx((idx) => (idx - 1 + ordered.length) % ordered.length);
       } else if (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
@@ -131,6 +135,12 @@ export function AttentionTriageView({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [ordered, focusedIdx, onOpenTask]);
+
+  useEffect(() => {
+    if (!keyboardNavRef.current) return;
+    keyboardNavRef.current = false;
+    rowRefs.current.get(focusedIdx)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [focusedIdx]);
 
   async function runQuickAction(key: string, fn: () => Promise<void>, successMessage: string) {
     setBusyKey(key);
@@ -173,13 +183,34 @@ export function AttentionTriageView({
             const activeRepos = task.mounts.filter((m) => m.status === "mounted");
             const actionBusy = Boolean(busyKey?.startsWith(`${task.id}:`));
 
+            const visibleRepos = activeRepos.slice(0, 2);
+            const extraRepoCount = Math.max(0, activeRepos.length - visibleRepos.length);
+            const hasMetaLine =
+              visibleRepos.length > 0 ||
+              Boolean(machineName) ||
+              display.liveElapsedSinceMs !== null;
+
             return (
               <div
                 key={task.id}
+                ref={(el) => {
+                  if (el) {
+                    rowRefs.current.set(idx, el);
+                  } else {
+                    rowRefs.current.delete(idx);
+                  }
+                }}
                 className={styles.row}
                 data-focused={idx === focusedIdx ? "true" : undefined}
               >
-                <div className={styles.rowMain}>
+                <button
+                  type="button"
+                  className={styles.rowMainBtn}
+                  onClick={() => {
+                    setFocusedIdx(idx);
+                    onOpenTask(task.id, reason.anchor);
+                  }}
+                >
                   <div className={styles.rowHead}>
                     <span
                       className={styles.kindPill}
@@ -187,27 +218,7 @@ export function AttentionTriageView({
                     >
                       {meta.shortLabel}
                     </span>
-                    <button
-                      type="button"
-                      className={styles.taskBtn}
-                      onClick={() => onOpenTask(task.id, reason.anchor)}
-                    >
-                      {task.title}
-                    </button>
-                    {activeRepos.slice(0, 3).map((m) => (
-                      <span key={m.id} className={styles.chip}>
-                        {m.mountSlug}
-                      </span>
-                    ))}
-                    {machineName && <span className={styles.chip}>{machineName}</span>}
-                    {display.liveElapsedSinceMs !== null && (
-                      <LiveElapsedClock
-                        startedAt={display.liveElapsedSinceMs}
-                        createdAt={task.createdAt}
-                        active
-                        paused={reason.kind !== "permission"}
-                      />
-                    )}
+                    <span className={styles.taskTitleText}>{task.title}</span>
                     {hasStaleArtifact && <span className={styles.staleChip}>stale check</span>}
                   </div>
                   {reason.whyNow && <div className={styles.why}>{reason.whyNow}</div>}
@@ -218,7 +229,29 @@ export function AttentionTriageView({
                   ) : (
                     reason.detail && <div className={styles.detail}>{reason.detail}</div>
                   )}
-                </div>
+                  {hasMetaLine && (
+                    <div className={styles.metaLine}>
+                      {visibleRepos.length > 0 && (
+                        <span>
+                          {visibleRepos.map((m) => m.mountSlug).join(" · ")}
+                          {extraRepoCount > 0 ? ` +${extraRepoCount}` : ""}
+                        </span>
+                      )}
+                      {visibleRepos.length > 0 && machineName && <span aria-hidden="true">·</span>}
+                      {machineName && <span>{machineName}</span>}
+                      {(visibleRepos.length > 0 || machineName) &&
+                        display.liveElapsedSinceMs !== null && <span aria-hidden="true">·</span>}
+                      {display.liveElapsedSinceMs !== null && (
+                        <LiveElapsedClock
+                          startedAt={display.liveElapsedSinceMs}
+                          createdAt={task.createdAt}
+                          active
+                          paused={reason.kind !== "permission"}
+                        />
+                      )}
+                    </div>
+                  )}
+                </button>
 
                 <div className={styles.actions}>
                   {reason.kind === "permission" && primaryPerm && quickAllowOptionId && (

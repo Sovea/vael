@@ -385,6 +385,11 @@ export const RespondDecisionInputSchema = z.object({
 });
 export type RespondDecisionInput = z.infer<typeof RespondDecisionInputSchema>;
 
+export const SupersedeDecisionInputSchema = z.object({
+  reason: z.string().trim().max(1000).optional(),
+});
+export type SupersedeDecisionInput = z.infer<typeof SupersedeDecisionInputSchema>;
+
 export const PublishArtifactInputSchema = z.object({
   kind: ArtifactKindSchema,
   title: z.string().min(1),

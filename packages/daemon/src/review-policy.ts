@@ -1,5 +1,6 @@
 import type { ReviewVerdict, RunTranscript, RunTranscriptBlock, TaskRepoDiff } from "@vael/shared";
 import { getTranscriptBlocks, modelFamilyOf } from "@vael/shared";
+import { formatActiveDecisionsBlock, type HandoffDecisionInput } from "./handoff.js";
 
 /** Diff text included in a review prompt; larger diffs list the remaining files instead. */
 export const MAX_REVIEW_DIFF_CHARS = 60_000;
@@ -107,6 +108,7 @@ export function buildReviewPrompt(input: {
   baseRef: string;
   headSha: string;
   diff: TaskRepoDiff;
+  decisions?: readonly HandoffDecisionInput[];
 }): string {
   const { diff } = input;
   const commitLines = diff.commits
@@ -130,6 +132,12 @@ export function buildReviewPrompt(input: {
   }
 
   const request = input.latestRequest?.trim();
+  const decisionsSection = input.decisions
+    ? formatActiveDecisionsBlock(input.decisions, {
+        heading:
+          "## Active Decisions (Binding)\nCheck that the changes respect these active human decisions (flag concrete violations as blocking; do not enforce superseded decisions):",
+      })
+    : null;
   const sections = [
     `You are reviewing code changes that another coding agent (${input.implementers.join(", ")}) committed in the \`${input.mountSlug}\` repository. Your working directory is that repository. Read any file you need for context, but do not modify files, run mutating commands, or commit.`,
     [
@@ -146,6 +154,7 @@ export function buildReviewPrompt(input: {
           ]
         : []),
     ].join("\n"),
+    ...(decisionsSection ? [decisionsSection] : []),
     [
       `## Commits under review (${diff.commits.length}, \`${describeRange(input.baseRef, input.headSha)}\`)`,
       ...commitLines,

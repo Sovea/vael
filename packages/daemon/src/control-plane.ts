@@ -96,6 +96,7 @@ import type {
   StartReviewInput,
   StartRunInput,
   SteerTaskInput,
+  SupersedeDecisionInput,
   TaskDetail,
   TaskRepoDiff,
   TaskRepoRecord,
@@ -1247,6 +1248,14 @@ export class VaelControlPlane {
     resumedRun: RunRecord | null;
   }> {
     return this.services.decisions.respondDecision(decisionId, input);
+  }
+
+  supersedeDecision(decisionId: string, input?: SupersedeDecisionInput): DecisionRecord {
+    return this.services.decisions.supersedeDecision(decisionId, input);
+  }
+
+  restoreDecision(decisionId: string): DecisionRecord {
+    return this.services.decisions.restoreDecision(decisionId);
   }
 
   publishArtifact(

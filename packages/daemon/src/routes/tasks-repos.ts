@@ -22,6 +22,7 @@ import {
   StartReviewInputSchema,
   StartRunInputSchema,
   SteerTaskInputSchema,
+  SupersedeDecisionInputSchema,
   TaskStatusSchema,
   UpdateQueuedMessageInputSchema,
   UpdateRepoInputSchema,
@@ -440,6 +441,18 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
     const body = RespondDecisionInputSchema.parse(await c.req.json());
     const result = await ctx.controlPlane.respondDecision(c.req.param("id"), body);
     return c.json(result);
+  });
+
+  app.post("/api/decisions/:id/supersede", async (c) => {
+    const rawBody = await c.req.json().catch(() => ({}));
+    const body = SupersedeDecisionInputSchema.parse(rawBody);
+    const decision = ctx.controlPlane.supersedeDecision(c.req.param("id"), body);
+    return c.json({ decision });
+  });
+
+  app.post("/api/decisions/:id/restore", (c) => {
+    const decision = ctx.controlPlane.restoreDecision(c.req.param("id"));
+    return c.json({ decision });
   });
 
   app.post("/api/tasks/:id/artifacts", async (c) => {

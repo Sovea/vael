@@ -97,7 +97,7 @@ export const RunStatusSchema = z.enum([
 ]);
 export type RunStatus = z.infer<typeof RunStatusSchema>;
 
-export const DecisionStatusSchema = z.enum(["pending", "answered", "dismissed"]);
+export const DecisionStatusSchema = z.enum(["pending", "answered", "dismissed", "superseded"]);
 export type DecisionStatus = z.infer<typeof DecisionStatusSchema>;
 
 export const ArtifactKindSchema = z.enum([
@@ -386,6 +386,8 @@ export const DecisionRecordSchema = z.object({
   answerText: z.string().nullable(),
   createdAt: z.number().int(),
   answeredAt: z.number().int().nullable(),
+  supersededReason: z.string().nullable().default(null),
+  supersededAt: z.number().int().nullable().default(null),
 });
 export type DecisionRecord = z.infer<typeof DecisionRecordSchema>;
 

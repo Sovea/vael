@@ -183,6 +183,7 @@ export class ReviewService extends ControlPlaneService {
         baseRef,
         headSha,
         diff,
+        decisions: this.services.decisions.listDecisions(taskId),
       });
 
       const familyNote = reviewer.crossFamily

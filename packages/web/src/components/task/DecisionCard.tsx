@@ -73,35 +73,60 @@ export function DecisionCard({
   }, [isPrimaryPending, decision.status, decision.options, submit]);
 
   if (decision.status !== "pending") {
+    const isSuperseded = decision.status === "superseded";
     const selectedLabel =
       decision.options.find((o) => o.id === decision.selectedOption)?.label ??
       decision.selectedOption;
     return (
       <m.div
         className={ui.decisionSettledRow}
+        style={isSuperseded ? { opacity: 0.65 } : undefined}
         initial={{ opacity: 0, y: -4 }}
         animate={{ opacity: 1, y: 0 }}
         transition={VAEL_SPRING_GENTLE}
       >
-        <span className={ui.decisionSettledDot} aria-hidden="true" />
+        <span
+          className={ui.decisionSettledDot}
+          style={isSuperseded ? { background: "var(--text-muted)" } : undefined}
+          aria-hidden="true"
+        />
         <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
           <div style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap" }}>
-            <strong style={{ color: "var(--text-primary)", fontWeight: 560 }}>
+            <strong
+              style={{
+                color: isSuperseded ? "var(--text-secondary)" : "var(--text-primary)",
+                fontWeight: 560,
+                textDecoration: isSuperseded ? "line-through" : undefined,
+              }}
+            >
               {decision.title}
             </strong>
-            {selectedLabel && (
+            {isSuperseded ? (
               <>
                 <span style={{ color: "var(--text-muted)" }}>·</span>
-                <span style={{ color: "var(--status-review)", fontWeight: 520 }}>
-                  {selectedLabel}
-                </span>
+                <span style={{ color: "var(--text-muted)", fontSize: 11.5 }}>Superseded</span>
               </>
+            ) : (
+              selectedLabel && (
+                <>
+                  <span style={{ color: "var(--text-muted)" }}>·</span>
+                  <span style={{ color: "var(--status-review)", fontWeight: 520 }}>
+                    {selectedLabel}
+                  </span>
+                </>
+              )
             )}
           </div>
-          {decision.answerText && (
-            <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
-              {decision.answerText}
+          {isSuperseded && decision.supersededReason ? (
+            <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
+              Reason: {decision.supersededReason}
             </span>
+          ) : (
+            decision.answerText && (
+              <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
+                {decision.answerText}
+              </span>
+            )
           )}
         </div>
       </m.div>

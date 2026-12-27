@@ -12,6 +12,7 @@ import type {
   ConnectNodeInput,
   CounselOptions,
   CounselRecord,
+  DecisionRecord,
   EnqueueMessageInput,
   GlobalSettings,
   GlobalSkillRecord,
@@ -1397,10 +1398,22 @@ export const vaelApi = {
       `/api/rewinds/${encodeURIComponent(rewindId)}/undo`,
     ),
   respondDecision: (decisionId: string, input: { selectedOption?: string; answerText?: string }) =>
-    apiFetch<{ decision: unknown; resumedRun: RunRecord | null }>(
+    apiFetch<{ decision: DecisionRecord; resumedRun: RunRecord | null }>(
       "POST",
       `/api/decisions/${encodeURIComponent(decisionId)}/respond`,
       input,
+    ),
+  supersedeDecision: (decisionId: string, reason?: string) =>
+    apiFetch<{ decision: DecisionRecord }>(
+      "POST",
+      `/api/decisions/${encodeURIComponent(decisionId)}/supersede`,
+      reason !== undefined ? { reason } : {},
+    ),
+  restoreDecision: (decisionId: string) =>
+    apiFetch<{ decision: DecisionRecord }>(
+      "POST",
+      `/api/decisions/${encodeURIComponent(decisionId)}/restore`,
+      {},
     ),
   closeTask: (taskId: string, mode: "completed" | "killed", deleteBranches = true, force = false) =>
     apiFetch<{ task: TaskDetail }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/close`, {

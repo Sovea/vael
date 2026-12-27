@@ -235,6 +235,8 @@ export const decisions = sqliteTable("decisions", {
   createdAt: integer("created_at").notNull(),
   answeredAt: integer("answered_at"),
   resumePending: integer("resume_pending").notNull().default(0),
+  supersededReason: text("superseded_reason"),
+  supersededAt: integer("superseded_at"),
 });
 
 export const artifacts = sqliteTable("artifacts", {

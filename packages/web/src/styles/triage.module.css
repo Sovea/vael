@@ -136,12 +136,21 @@
   border-bottom-color: transparent;
 }
 
-.rowMain {
+.rowMainBtn {
   flex: 1;
   min-width: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+
+.rowMainBtn:focus-visible {
+  outline: none;
 }
 
 .rowHead {
@@ -164,31 +173,28 @@
   flex-shrink: 0;
 }
 
-.taskBtn {
-  border: 0;
-  background: transparent;
-  padding: 0;
+.taskTitleText {
   font-size: 14px;
   font-weight: 600;
   letter-spacing: -0.015em;
   color: var(--text-primary);
   text-align: left;
-  cursor: pointer;
 }
 
-.taskBtn:hover {
+.rowMainBtn:hover .taskTitleText {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
 
-.chip {
+.metaLine {
+  margin-top: 1px;
   font-family: var(--font-mono);
   font-size: 11px;
-  padding: 1.5px 6px;
-  border-radius: 5px;
-  background: var(--accent-soft);
-  color: var(--text-secondary);
-  white-space: nowrap;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .staleChip {

@@ -57,6 +57,7 @@ export interface HandoffDecisionInput {
   options?: readonly HandoffDecisionOptionInput[];
   selectedOption: string | null;
   answerText: string | null;
+  supersededReason?: string | null;
 }
 
 export interface HandoffArtifactInput {
@@ -342,6 +343,13 @@ function formatWorkspaceEventLine(
       );
       return `- [seq=${ev.seq}] Human answered decision \`${String(p.title ?? p.decisionId)}\`: ${formatted}`;
     }
+    case "decision.superseded": {
+      const reason =
+        typeof p.reason === "string" && p.reason.trim() ? ` — Reason: ${p.reason.trim()}` : "";
+      return `- [seq=${ev.seq}] Human superseded decision \`${String(p.title ?? p.decisionId)}\`${reason}`;
+    }
+    case "decision.restored":
+      return `- [seq=${ev.seq}] Human restored decision \`${String(p.title ?? p.decisionId)}\` as active`;
     case "artifact.published": {
       const status = typeof p.status === "string" && p.status.trim() ? p.status.trim() : null;
       return `- [seq=${ev.seq}] Artifact published ${formatArtifactTag(String(p.kind), status)}: ${String(p.title)}`;
@@ -360,8 +368,40 @@ export const HANDOFF_DELTA_EVENT_TYPES = new Set([
   "run.cancelled",
   "decision.requested",
   "decision.answered",
+  "decision.superseded",
+  "decision.restored",
   "artifact.published",
 ]);
+
+/**
+ * Formats active (binding) human decisions and any superseded decisions into a protected
+ * markdown block injected into provider handoffs and manual review prompts.
+ */
+export function formatActiveDecisionsBlock(
+  decisions: readonly HandoffDecisionInput[],
+  options?: { heading?: string },
+): string | null {
+  const active = decisions.filter((d) => d.status === "answered").slice(-16);
+  const superseded = decisions.filter((d) => d.status === "superseded").slice(-8);
+  if (active.length === 0 && superseded.length === 0) return null;
+
+  const lines: string[] = [];
+  if (active.length > 0) {
+    lines.push(options?.heading ?? "Active decisions (binding — follow unless superseded):");
+    for (const d of active) {
+      lines.push(`- ${d.title}: ${formatDecisionAnswer(d)}`);
+    }
+  }
+  if (superseded.length > 0) {
+    if (lines.length > 0) lines.push("");
+    lines.push("Superseded decisions (historical only — do not enforce):");
+    for (const d of superseded) {
+      const reason = d.supersededReason?.trim() ? ` (Reason: ${d.supersededReason.trim()})` : "";
+      lines.push(`- [superseded] ${d.title}${reason}`);
+    }
+  }
+  return lines.join("\n");
+}
 
 function buildWorkspaceSnapshotLines(
   mounts: readonly HandoffMountInput[],
@@ -380,12 +420,9 @@ function buildWorkspaceSnapshotLines(
     lines.push(`Mounted repositories: ${repoList}`);
   }
 
-  const answeredDecisions = decisions.filter((d) => d.status === "answered").slice(-12);
-  if (answeredDecisions.length > 0) {
-    lines.push("Resolved human decisions:");
-    for (const d of answeredDecisions) {
-      lines.push(`- ${d.title}: ${formatDecisionAnswer(d)}`);
-    }
+  const decisionsBlock = formatActiveDecisionsBlock(decisions);
+  if (decisionsBlock) {
+    lines.push(decisionsBlock);
   }
 
   if (artifacts.length > 0) {

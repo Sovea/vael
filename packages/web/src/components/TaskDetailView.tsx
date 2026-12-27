@@ -36,6 +36,7 @@ import {
   FolderOpen,
   GitBranch,
   History,
+  Info,
   Link2,
   MoreHorizontal,
   PanelLeft,
@@ -96,12 +97,13 @@ import {
   type InspectorToolId,
   useVaelStore,
 } from "../store/vael-store.js";
+import ambientStyles from "../styles/ambient-card.module.css";
 import styles from "../styles/composer.module.css";
 import layout from "../styles/layout.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
-import { AlertDialog, Checkbox, VAEL_SPRING_SNAPPY } from "../ui/index.js";
+import { AlertDialog, Checkbox, toast, VAEL_SPRING_SNAPPY } from "../ui/index.js";
 import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import {
   BranchFetchSwitch,
@@ -131,6 +133,7 @@ import {
   RunTranscriptTimeline,
   RunTurn,
 } from "./task/RunTurn.js";
+import { type AmbientRepoDiffStats, TaskAmbientCard } from "./task/TaskAmbientCard.js";
 import { WorkspaceMountEventCard } from "./task/WorkspaceMountEventCard.js";
 
 export function TaskDetailView({
@@ -413,10 +416,29 @@ export function TaskDetailView({
   const activeMounts = task.mounts.filter((m) => m.status === "mounted");
   const activeMountSlugs = useMemo(() => activeMounts.map((m) => m.mountSlug), [activeMounts]);
   const [diffKnownPaths, setDiffKnownPaths] = useState<string[]>([]);
+  const [diffStatsBySlug, setDiffStatsBySlug] = useState<Map<string, AmbientRepoDiffStats>>(
+    () => new Map(),
+  );
+  const [ambientPopoverOpen, setAmbientPopoverOpen] = useState(false);
+
+  const runningWorkerBySlug = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of task.runs) {
+      if (r.status !== "running" && r.status !== "starting") continue;
+      if (r.cwdScope.startsWith("repos/")) {
+        const slug = r.cwdScope.slice("repos/".length).split("/")[0];
+        if (slug && !map.has(slug)) {
+          map.set(slug, r.alias);
+        }
+      }
+    }
+    return map;
+  }, [task.runs]);
 
   useEffect(() => {
     if (activeMounts.length === 0 || task.updatedAt < 0) {
       setDiffKnownPaths([]);
+      setDiffStatsBySlug(new Map());
       return;
     }
     let active = true;
@@ -425,15 +447,25 @@ export function TaskDetailView({
       .then((res) => {
         if (!active) return;
         const paths: string[] = [];
+        const stats = new Map<string, AmbientRepoDiffStats>();
         for (const repo of res.diffs) {
+          stats.set(repo.mountSlug, {
+            additions: repo.totalAdditions,
+            deletions: repo.totalDeletions,
+            filesCount: repo.files.length,
+          });
           for (const f of repo.files) {
             paths.push(f.path, `repos/${repo.mountSlug}/${f.path}`);
           }
         }
         setDiffKnownPaths(paths);
+        setDiffStatsBySlug(stats);
       })
       .catch(() => {
-        if (active) setDiffKnownPaths([]);
+        if (active) {
+          setDiffKnownPaths([]);
+          setDiffStatsBySlug(new Map());
+        }
       });
     return () => {
       active = false;
@@ -2964,10 +2996,70 @@ export function TaskDetailView({
               </div>
             )}
 
-            {!isNarrow && hostStatusControl}
+            {!isNarrow && <span className={styles.headerHostWrap}>{hostStatusControl}</span>}
           </div>
 
           <div className={styles.headerActions}>
+            <AdaptiveOverlay.Root open={ambientPopoverOpen} onOpenChange={setAmbientPopoverOpen}>
+              <AdaptiveOverlay.Trigger
+                className={ambientStyles.headerContextBtn}
+                title="Task context"
+              >
+                <Info size={13} />
+                <span>Context</span>
+              </AdaptiveOverlay.Trigger>
+              <AdaptiveOverlay.Content
+                title="Task context"
+                side="bottom"
+                align="end"
+                sideOffset={6}
+                className={prim.menuPopup}
+                style={{ width: 280, padding: 0 }}
+                initialFocus={skipTouchInitialFocus}
+              >
+                <TaskAmbientCard
+                  task={task}
+                  primaryNode={primaryNode ?? null}
+                  activeMounts={activeMounts}
+                  repos={repos}
+                  relatedSuggestions={relatedSuggestions}
+                  diffStatsBySlug={diffStatsBySlug}
+                  runningWorkerBySlug={runningWorkerBySlug}
+                  defaultFetchRemote={settings.fetchRemoteOnMount}
+                  isClosed={isClosed}
+                  mountingSlug={mountingSlug}
+                  unmountingSlug={unmountingSlug}
+                  inPopover
+                  renderQuickMountContent={renderQuickMountContent}
+                  quickMountTitle={
+                    quickMountBranchRepo
+                      ? `Base branch · ${quickMountBranchRepo.slug}`
+                      : "Mount repository"
+                  }
+                  onQuickMountOpenChange={(open) => {
+                    if (open) {
+                      setQuickMountFetchRemote(settings.fetchRemoteOnMount);
+                    } else {
+                      setQuickMountSearch("");
+                      setQuickMountBranchRepo(null);
+                    }
+                  }}
+                  onJumpToRun={handleJumpToRun}
+                  onFocusScope={setPreferredCwdScope}
+                  onOpenInspectorTool={onOpenInspectorTool}
+                  onQuickMountRepo={(slug) => void handleQuickMountRepo(slug)}
+                  onOpenMountPicker={() => {
+                    setMountFetchRemote(settings.fetchRemoteOnMount);
+                    setMountDialogError(null);
+                    setMountOpen(true);
+                  }}
+                  onUnmountRepo={(slug) => void handleUnmountRepo(slug)}
+                  onRefreshTasks={refreshTasks}
+                  onCloseParentPopover={() => setAmbientPopoverOpen(false)}
+                />
+              </AdaptiveOverlay.Content>
+            </AdaptiveOverlay.Root>
+
             {!isCompact && (
               <>
                 <button
@@ -3610,367 +3702,426 @@ export function TaskDetailView({
         <FrontierSyncIndicator context="conversation" />
       </header>
 
-      {/* Editorial Conversation Timeline */}
-      <div ref={timelineViewportRef} className={styles.timelineViewport}>
-        <TimelineScrubber
-          items={detailLoaded ? scrubberItems : []}
-          viewportRef={timelineViewportRef}
-          visibleRunIds={visibleRunIds}
-          onSelectRun={handleJumpToRun}
-          hasMoreEarlier={detailLoaded && hasMoreRuns}
-          earlierCount={earlierTopLevelCount}
-          loadingEarlier={loadingOlderRuns}
-          onLoadEarlier={() => {
-            void handleLoadOlder();
-          }}
-        />
-        <div
-          ref={timelineScrollRef}
-          className={styles.timelineScroll}
-          onScroll={handleTimelineScroll}
-        >
-          <div ref={timelineInnerRef} className={styles.timelineInner}>
-            <div className={styles.timelineTop}>
-              {detailLoaded && hasMoreRuns && (
-                <div className={styles.loadEarlierRow}>
-                  <button
-                    type="button"
-                    className={styles.loadEarlierBtn}
-                    disabled={loadingOlderRuns}
-                    onClick={() => void handleLoadOlder()}
-                  >
-                    <ChevronUp size={13} />
-                    {loadingOlderRuns
-                      ? "Loading earlier turns…"
-                      : remainingOlderCount > 0
-                        ? `Load earlier turns (${remainingOlderCount} more)`
-                        : "Load earlier turns"}
-                  </button>
+      {/* Main Thread Stage + Responsive Ambient Margin Rail (Option B) */}
+      <div className={ambientStyles.threadBodyStage}>
+        <div className={ambientStyles.threadMainColumn}>
+          {/* Editorial Conversation Timeline */}
+          <div ref={timelineViewportRef} className={styles.timelineViewport}>
+            <TimelineScrubber
+              items={detailLoaded ? scrubberItems : []}
+              viewportRef={timelineViewportRef}
+              visibleRunIds={visibleRunIds}
+              onSelectRun={handleJumpToRun}
+              hasMoreEarlier={detailLoaded && hasMoreRuns}
+              earlierCount={earlierTopLevelCount}
+              loadingEarlier={loadingOlderRuns}
+              onLoadEarlier={() => {
+                void handleLoadOlder();
+              }}
+            />
+            <div
+              ref={timelineScrollRef}
+              className={styles.timelineScroll}
+              onScroll={handleTimelineScroll}
+            >
+              <div ref={timelineInnerRef} className={styles.timelineInner}>
+                <div className={styles.timelineTop}>
+                  {detailLoaded && hasMoreRuns && (
+                    <div className={styles.loadEarlierRow}>
+                      <button
+                        type="button"
+                        className={styles.loadEarlierBtn}
+                        disabled={loadingOlderRuns}
+                        onClick={() => void handleLoadOlder()}
+                      >
+                        <ChevronUp size={13} />
+                        {loadingOlderRuns
+                          ? "Loading earlier turns…"
+                          : remainingOlderCount > 0
+                            ? `Load earlier turns (${remainingOlderCount} more)`
+                            : "Load earlier turns"}
+                      </button>
+                    </div>
+                  )}
                 </div>
-              )}
+
+                {!detailLoaded ? (
+                  detailError ? (
+                    <div className={styles.timelineLoadError} role="alert">
+                      <div className={styles.timelineLoadErrorBody}>
+                        <div className={styles.timelineLoadErrorTitle}>
+                          <AlertCircle size={14} color="var(--status-failed)" />
+                          <span>Couldn&apos;t load conversation</span>
+                        </div>
+                        <p className={styles.timelineLoadErrorDesc}>
+                          The hub request failed or timed out. Check your connection and try again.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className={ui.btn}
+                        onClick={() => void hydrateTask(task.id, { force: true })}
+                      >
+                        <RefreshCw size={12.5} />
+                        <span>Retry</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div
+                      className={styles.timelineSkeleton}
+                      role="status"
+                      aria-live="polite"
+                      aria-label="Loading conversation"
+                    >
+                      <div className={styles.timelineSkelStatus}>
+                        <span className={styles.timelineSkelTrack} aria-hidden="true">
+                          <span className={styles.timelineSkelSweep} />
+                        </span>
+                        <span>Loading conversation</span>
+                      </div>
+
+                      <div className={styles.timelineSkelCanvas} aria-hidden="true">
+                        {/* Ghost Turn 1: User Prompt + Editorial Work Spine + Response Prose */}
+                        <div className={styles.timelineSkelTurn}>
+                          <div className={styles.timelineSkelUserCard}>
+                            <span className={styles.timelineSkelBar} style={{ width: "76%" }} />
+                            <span className={styles.timelineSkelBar} style={{ width: "42%" }} />
+                          </div>
+
+                          <div className={styles.timelineSkelSpine}>
+                            <span className={styles.timelineSkelMetaBar} style={{ width: "38%" }} />
+                            <span className={styles.timelineSkelMetaBar} style={{ width: "26%" }} />
+                          </div>
+
+                          <div className={styles.timelineSkelProse}>
+                            <span className={styles.timelineSkelBar} style={{ width: "92%" }} />
+                            <span className={styles.timelineSkelBar} style={{ width: "84%" }} />
+                            <span className={styles.timelineSkelBar} style={{ width: "58%" }} />
+                          </div>
+                        </div>
+
+                        {/* Ghost Turn 2: Fades softly into canvas */}
+                        <div className={styles.timelineSkelTurn}>
+                          <div className={styles.timelineSkelUserCard}>
+                            <span className={styles.timelineSkelBar} style={{ width: "56%" }} />
+                          </div>
+
+                          <div className={styles.timelineSkelProse}>
+                            <span className={styles.timelineSkelBar} style={{ width: "88%" }} />
+                            <span className={styles.timelineSkelBar} style={{ width: "64%" }} />
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )
+                ) : timelineItems.length === 0 ? (
+                  <div
+                    style={{ padding: "12px 0", color: "var(--text-secondary)", fontSize: 13.5 }}
+                  >
+                    {task.specMd ? (
+                      <MarkdownView
+                        content={task.specMd}
+                        taskId={task.id}
+                        onOpenFile={handleOpenFilePreview}
+                        knownFileRefs={knownFileRefs}
+                        mountedSlugs={activeMountSlugs}
+                      />
+                    ) : (
+                      <span>Send a message below to launch the agent in this workspace.</span>
+                    )}
+                  </div>
+                ) : (
+                  <ChunkedTimeline
+                    chunks={timelineChunks}
+                    scrollRef={timelineScrollRef}
+                    pinnedChunkIds={pinnedChunkIds}
+                    renderItem={renderTimelineItem}
+                  />
+                )}
+
+                <div className={styles.timelineTail}>
+                  {tailDecisions.map((d) => (
+                    <DecisionCard
+                      key={d.id}
+                      decision={d}
+                      isPrimaryPending={d.id === primaryPendingDecisionId}
+                    />
+                  ))}
+
+                  {taskPermissions.map((perm) => {
+                    const owningRun = task.runs.find((r) => r.id === perm.runId);
+                    return (
+                      <PermissionApprovalCard
+                        key={perm.requestId}
+                        request={perm}
+                        canSwitchToFullAuto={!owningRun?.readOnly}
+                      />
+                    );
+                  })}
+
+                  {closeWarning && (
+                    <div className={ui.decisionCard}>
+                      <div className={ui.rowBetween}>
+                        <strong style={{ fontSize: 13.5 }}>
+                          {closeWarning.dirty ? "Uncommitted changes detected" : "Action failed"}
+                        </strong>
+                        <button
+                          type="button"
+                          className={`${ui.btn} ${ui.btnGhost}`}
+                          style={{ padding: "3px 8px", fontSize: 12 }}
+                          onClick={() => setCloseWarning(null)}
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                      <span
+                        style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}
+                      >
+                        {closeWarning.message}
+                      </span>
+                      {closeWarning.dirty && (
+                        <div className={ui.row}>
+                          <button
+                            type="button"
+                            className={`${ui.btn} ${ui.btnPrimary}`}
+                            onClick={() => {
+                              setCloseWarning(null);
+                              onOpenInspectorTool("diff");
+                            }}
+                          >
+                            Review diff
+                          </button>
+                          <button
+                            type="button"
+                            className={`${ui.btn} ${ui.btnDanger}`}
+                            disabled={closing}
+                            onClick={() => void handleClose("completed", true)}
+                          >
+                            Discard uncommitted &amp; archive
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {reopenNotice && (
+                    <div className={styles.closedBanner} style={{ marginTop: 6 }}>
+                      <span>{reopenNotice}</span>
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${ui.btnGhost}`}
+                        style={{ padding: "3px 8px", fontSize: 12, flexShrink: 0 }}
+                        onClick={() => setReopenNotice(null)}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+
+                  <div ref={bottomRef} />
+                </div>
+              </div>
             </div>
 
-            {!detailLoaded ? (
-              detailError ? (
-                <div className={styles.timelineLoadError} role="alert">
-                  <div className={styles.timelineLoadErrorBody}>
-                    <div className={styles.timelineLoadErrorTitle}>
-                      <AlertCircle size={14} color="var(--status-failed)" />
-                      <span>Couldn&apos;t load conversation</span>
-                    </div>
-                    <p className={styles.timelineLoadErrorDesc}>
-                      The hub request failed or timed out. Check your connection and try again.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    className={ui.btn}
-                    onClick={() => void hydrateTask(task.id, { force: true })}
-                  >
-                    <RefreshCw size={12.5} />
-                    <span>Retry</span>
-                  </button>
-                </div>
-              ) : (
-                <div
-                  className={styles.timelineSkeleton}
-                  role="status"
-                  aria-live="polite"
-                  aria-label="Loading conversation"
-                >
-                  <div className={styles.timelineSkelStatus}>
-                    <span className={styles.timelineSkelTrack} aria-hidden="true">
-                      <span className={styles.timelineSkelSweep} />
-                    </span>
-                    <span>Loading conversation</span>
-                  </div>
-
-                  <div className={styles.timelineSkelCanvas} aria-hidden="true">
-                    {/* Ghost Turn 1: User Prompt + Editorial Work Spine + Response Prose */}
-                    <div className={styles.timelineSkelTurn}>
-                      <div className={styles.timelineSkelUserCard}>
-                        <span className={styles.timelineSkelBar} style={{ width: "76%" }} />
-                        <span className={styles.timelineSkelBar} style={{ width: "42%" }} />
-                      </div>
-
-                      <div className={styles.timelineSkelSpine}>
-                        <span className={styles.timelineSkelMetaBar} style={{ width: "38%" }} />
-                        <span className={styles.timelineSkelMetaBar} style={{ width: "26%" }} />
-                      </div>
-
-                      <div className={styles.timelineSkelProse}>
-                        <span className={styles.timelineSkelBar} style={{ width: "92%" }} />
-                        <span className={styles.timelineSkelBar} style={{ width: "84%" }} />
-                        <span className={styles.timelineSkelBar} style={{ width: "58%" }} />
-                      </div>
-                    </div>
-
-                    {/* Ghost Turn 2: Fades softly into canvas */}
-                    <div className={styles.timelineSkelTurn}>
-                      <div className={styles.timelineSkelUserCard}>
-                        <span className={styles.timelineSkelBar} style={{ width: "56%" }} />
-                      </div>
-
-                      <div className={styles.timelineSkelProse}>
-                        <span className={styles.timelineSkelBar} style={{ width: "88%" }} />
-                        <span className={styles.timelineSkelBar} style={{ width: "64%" }} />
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              )
-            ) : timelineItems.length === 0 ? (
-              <div style={{ padding: "12px 0", color: "var(--text-secondary)", fontSize: 13.5 }}>
-                {task.specMd ? (
-                  <MarkdownView
-                    content={task.specMd}
-                    taskId={task.id}
-                    onOpenFile={handleOpenFilePreview}
-                    knownFileRefs={knownFileRefs}
-                    mountedSlugs={activeMountSlugs}
+            <AnimatePresence>
+              {showScrollToBottom &&
+                (activeRun && activeRunFrontier ? (
+                  <LiveFrontierPill
+                    key="live-frontier-pill"
+                    label={activeRunFrontier.frontierLabel}
+                    tone={activeRunFrontier.tone === "blocked" ? "blocked" : "live"}
+                    blockedReason={activeRunFrontier.blockedReason}
+                    startedAt={activeRun.startedAt}
+                    createdAt={activeRun.createdAt}
+                    paused={activeRunFrontier.tone === "blocked"}
+                    onClick={() => enterFollowing()}
                   />
                 ) : (
-                  <span>Send a message below to launch the agent in this workspace.</span>
-                )}
+                  <div key="scroll-to-bottom-pill" className={styles.scrollToBottomAnchor}>
+                    <m.button
+                      type="button"
+                      className={styles.scrollToBottomBtn}
+                      data-unread={hasUnreadBelow ? "true" : "false"}
+                      aria-label="Scroll to latest message"
+                      title="Scroll to latest message"
+                      initial={{ opacity: 0, y: 12, scale: 0.92 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: 10, scale: 0.92 }}
+                      transition={VAEL_SPRING_SNAPPY}
+                      onClick={() => enterFollowing()}
+                    >
+                      {hasUnreadBelow && (
+                        <span className={styles.scrollToBottomDot} aria-hidden="true" />
+                      )}
+                      <ArrowDown size={14} />
+                    </m.button>
+                  </div>
+                ))}
+            </AnimatePresence>
+          </div>
+
+          {/* Pinned Bottom Composer */}
+          <ComposerDock
+            editing={Boolean(editingTurn)}
+            className={styles.composerDock}
+            innerClassName={styles.composerDockInner}
+          >
+            {isClosed ? (
+              <div className={styles.closedBanner}>
+                <span>{closedBannerText}</span>
+                <button
+                  type="button"
+                  className={ui.btn}
+                  style={{ flexShrink: 0 }}
+                  disabled={reopening}
+                  onClick={() => void handleReopen()}
+                >
+                  <RotateCcw size={13} />
+                  <span>{reopening ? "Reopening..." : "Reopen"}</span>
+                </button>
               </div>
             ) : (
-              <ChunkedTimeline
-                chunks={timelineChunks}
-                scrollRef={timelineScrollRef}
-                pinnedChunkIds={pinnedChunkIds}
-                renderItem={renderTimelineItem}
-              />
-            )}
-
-            <div className={styles.timelineTail}>
-              {tailDecisions.map((d) => (
-                <DecisionCard
-                  key={d.id}
-                  decision={d}
-                  isPrimaryPending={d.id === primaryPendingDecisionId}
-                />
-              ))}
-
-              {taskPermissions.map((perm) => {
-                const owningRun = task.runs.find((r) => r.id === perm.runId);
-                return (
-                  <PermissionApprovalCard
-                    key={perm.requestId}
-                    request={perm}
-                    canSwitchToFullAuto={!owningRun?.readOnly}
-                  />
-                );
-              })}
-
-              {closeWarning && (
-                <div className={ui.decisionCard}>
-                  <div className={ui.rowBetween}>
-                    <strong style={{ fontSize: 13.5 }}>
-                      {closeWarning.dirty ? "Uncommitted changes detected" : "Action failed"}
-                    </strong>
+              <>
+                {editingTurn && (
+                  <div className={styles.editingBanner}>
+                    <div className={styles.editingBannerLeft}>
+                      <History size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
+                      <span className={styles.editingBannerTitle}>
+                        {editingTurn.preview
+                          ? `Editing from turn #${editingTurn.preview.turnNumber}`
+                          : "Editing earlier turn"}
+                      </span>
+                      <span className={styles.editingBannerHint}>
+                        {editingTurn.loadingPreview
+                          ? "Checking workspace snapshot…"
+                          : editingTurn.preview?.hasCodeChanges
+                            ? `${editingTurn.preview.repos.reduce((sum, r) => sum + r.changedFilesCount, 0)} file(s) changed since this turn`
+                            : editingTurn.preview
+                              ? "No code changes since this turn"
+                              : "Press Esc to cancel"}
+                      </span>
+                    </div>
                     <button
                       type="button"
                       className={`${ui.btn} ${ui.btnGhost}`}
-                      style={{ padding: "3px 8px", fontSize: 12 }}
-                      onClick={() => setCloseWarning(null)}
+                      style={{ fontSize: 11.5, padding: "2px 8px" }}
+                      onClick={() => {
+                        setEditingTurn(null);
+                        setRewindError(null);
+                      }}
                     >
-                      Dismiss
+                      <X size={12} /> Cancel
                     </button>
                   </div>
-                  <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-                    {closeWarning.message}
-                  </span>
-                  {closeWarning.dirty && (
-                    <div className={ui.row}>
-                      <button
-                        type="button"
-                        className={`${ui.btn} ${ui.btnPrimary}`}
-                        onClick={() => {
-                          setCloseWarning(null);
-                          onOpenInspectorTool("diff");
-                        }}
-                      >
-                        Review diff
-                      </button>
-                      <button
-                        type="button"
-                        className={`${ui.btn} ${ui.btnDanger}`}
-                        disabled={closing}
-                        onClick={() => void handleClose("completed", true)}
-                      >
-                        Discard uncommitted &amp; archive
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {reopenNotice && (
-                <div className={styles.closedBanner} style={{ marginTop: 6 }}>
-                  <span>{reopenNotice}</span>
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${ui.btnGhost}`}
-                    style={{ padding: "3px 8px", fontSize: 12, flexShrink: 0 }}
-                    onClick={() => setReopenNotice(null)}
+                )}
+                {rewindError && (
+                  <div
+                    className={styles.rewindWarningBox}
+                    style={{ marginBottom: 8, color: "var(--status-failed)" }}
                   >
-                    Dismiss
-                  </button>
-                </div>
-              )}
-
-              <div ref={bottomRef} />
-            </div>
-          </div>
+                    {rewindError}
+                  </div>
+                )}
+                <ChatComposer
+                  key={editingTurn ? `${task.id}:edit:${editingTurn.run.id}` : task.id}
+                  draftKey={editingTurn ? null : task.id}
+                  optimisticClear={!editingTurn}
+                  mode="reply"
+                  docked={isCompact}
+                  initialAgentId={
+                    editingTurn?.run.agentId ?? lastRun?.agentId ?? task.defaultAgentId
+                  }
+                  initialModel={editingTurn?.run.model ?? lastRun?.model ?? task.defaultModel}
+                  initialPermissionMode={
+                    editingTurn?.run.permissionMode ?? lastRun?.permissionMode ?? null
+                  }
+                  initialReadOnly={editingTurn?.run.readOnly ?? lastRun?.readOnly ?? false}
+                  initialProviderOptions={
+                    editingTurn?.run.providerOptions ??
+                    lastCompletedLeadRun?.providerOptions ??
+                    null
+                  }
+                  mountedRepos={activeMounts}
+                  preferredCwdScope={editingTurn?.run.cwdScope ?? preferredCwdScope}
+                  targetNodeId={primaryNodeId}
+                  taskMachineMissing={taskMachineMissing}
+                  activeRunId={editingTurn ? null : (activeRun?.id ?? null)}
+                  activeRunModel={editingTurn ? null : (activeRun?.model ?? null)}
+                  activeRunReadOnly={editingTurn ? false : Boolean(activeRun?.readOnly)}
+                  queuedMessages={editingTurn ? [] : (task.queuedMessages ?? [])}
+                  queuePausedReason={editingTurn ? null : (task.queuePausedReason ?? null)}
+                  busy={rewindBusy || isOptimisticTaskId(task.id)}
+                  prefillPrompt={prefillPrompt}
+                  prefillAttachments={prefillAttachments}
+                  onPrefillConsumed={() => setPrefillPrompt(null)}
+                  onPrefillAttachmentsConsumed={() => setPrefillAttachments(null)}
+                  onRequestMountRepo={handleQuickMountRepo}
+                  onOpenMountPicker={() => {
+                    setMountFetchRemote(settings.fetchRemoteOnMount);
+                    setMountDialogError(null);
+                    setMountOpen(true);
+                  }}
+                  onToggleInspector={onToggleInspector}
+                  onSubmit={handleSendMessage}
+                  onQueueMessage={editingTurn ? undefined : handleQueueMessage}
+                  onSteerMessage={editingTurn ? undefined : handleSteerMessage}
+                  onPromoteQueuedToSteer={editingTurn ? undefined : handlePromoteQueuedToSteer}
+                  onEditQueuedMessage={editingTurn ? undefined : handleEditQueuedMessage}
+                  onDeleteQueuedMessage={editingTurn ? undefined : handleDeleteQueuedMessage}
+                  onClearQueuedMessages={editingTurn ? undefined : handleClearQueuedMessages}
+                  onResumeQueue={editingTurn ? undefined : handleResumeQueue}
+                  onCancelRun={handleCancelRun}
+                  onUpdateActiveRunPermissionMode={
+                    editingTurn ? undefined : handleUpdateActiveRunPermissionMode
+                  }
+                />
+              </>
+            )}
+          </ComposerDock>
         </div>
 
-        <AnimatePresence>
-          {showScrollToBottom &&
-            (activeRun && activeRunFrontier ? (
-              <LiveFrontierPill
-                key="live-frontier-pill"
-                label={activeRunFrontier.frontierLabel}
-                tone={activeRunFrontier.tone === "blocked" ? "blocked" : "live"}
-                blockedReason={activeRunFrontier.blockedReason}
-                startedAt={activeRun.startedAt}
-                createdAt={activeRun.createdAt}
-                paused={activeRunFrontier.tone === "blocked"}
-                onClick={() => enterFollowing()}
-              />
-            ) : (
-              <div key="scroll-to-bottom-pill" className={styles.scrollToBottomAnchor}>
-                <m.button
-                  type="button"
-                  className={styles.scrollToBottomBtn}
-                  data-unread={hasUnreadBelow ? "true" : "false"}
-                  aria-label="Scroll to latest message"
-                  title="Scroll to latest message"
-                  initial={{ opacity: 0, y: 12, scale: 0.92 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: 10, scale: 0.92 }}
-                  transition={VAEL_SPRING_SNAPPY}
-                  onClick={() => enterFollowing()}
-                >
-                  {hasUnreadBelow && (
-                    <span className={styles.scrollToBottomDot} aria-hidden="true" />
-                  )}
-                  <ArrowDown size={14} />
-                </m.button>
-              </div>
-            ))}
-        </AnimatePresence>
+        {/* Floating Ambient Context Card in Right Whitespace (3-tier responsive geometry) */}
+        <aside className={ambientStyles.ambientRail} aria-label="Task context">
+          <TaskAmbientCard
+            task={task}
+            primaryNode={primaryNode ?? null}
+            activeMounts={activeMounts}
+            repos={repos}
+            relatedSuggestions={relatedSuggestions}
+            diffStatsBySlug={diffStatsBySlug}
+            runningWorkerBySlug={runningWorkerBySlug}
+            defaultFetchRemote={settings.fetchRemoteOnMount}
+            isClosed={isClosed}
+            mountingSlug={mountingSlug}
+            unmountingSlug={unmountingSlug}
+            renderQuickMountContent={renderQuickMountContent}
+            quickMountTitle={
+              quickMountBranchRepo
+                ? `Base branch · ${quickMountBranchRepo.slug}`
+                : "Mount repository"
+            }
+            onQuickMountOpenChange={(open) => {
+              if (open) {
+                setQuickMountFetchRemote(settings.fetchRemoteOnMount);
+              } else {
+                setQuickMountSearch("");
+                setQuickMountBranchRepo(null);
+              }
+            }}
+            onJumpToRun={handleJumpToRun}
+            onFocusScope={setPreferredCwdScope}
+            onOpenInspectorTool={onOpenInspectorTool}
+            onQuickMountRepo={(slug) => void handleQuickMountRepo(slug)}
+            onOpenMountPicker={() => {
+              setMountFetchRemote(settings.fetchRemoteOnMount);
+              setMountDialogError(null);
+              setMountOpen(true);
+            }}
+            onUnmountRepo={(slug) => void handleUnmountRepo(slug)}
+            onRefreshTasks={refreshTasks}
+          />
+        </aside>
       </div>
-
-      {/* Pinned Bottom Composer */}
-      <ComposerDock
-        editing={Boolean(editingTurn)}
-        className={styles.composerDock}
-        innerClassName={styles.composerDockInner}
-      >
-        {isClosed ? (
-          <div className={styles.closedBanner}>
-            <span>{closedBannerText}</span>
-            <button
-              type="button"
-              className={ui.btn}
-              style={{ flexShrink: 0 }}
-              disabled={reopening}
-              onClick={() => void handleReopen()}
-            >
-              <RotateCcw size={13} />
-              <span>{reopening ? "Reopening..." : "Reopen"}</span>
-            </button>
-          </div>
-        ) : (
-          <>
-            {editingTurn && (
-              <div className={styles.editingBanner}>
-                <div className={styles.editingBannerLeft}>
-                  <History size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
-                  <span className={styles.editingBannerTitle}>
-                    {editingTurn.preview
-                      ? `Editing from turn #${editingTurn.preview.turnNumber}`
-                      : "Editing earlier turn"}
-                  </span>
-                  <span className={styles.editingBannerHint}>
-                    {editingTurn.loadingPreview
-                      ? "Checking workspace snapshot…"
-                      : editingTurn.preview?.hasCodeChanges
-                        ? `${editingTurn.preview.repos.reduce((sum, r) => sum + r.changedFilesCount, 0)} file(s) changed since this turn`
-                        : editingTurn.preview
-                          ? "No code changes since this turn"
-                          : "Press Esc to cancel"}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className={`${ui.btn} ${ui.btnGhost}`}
-                  style={{ fontSize: 11.5, padding: "2px 8px" }}
-                  onClick={() => {
-                    setEditingTurn(null);
-                    setRewindError(null);
-                  }}
-                >
-                  <X size={12} /> Cancel
-                </button>
-              </div>
-            )}
-            {rewindError && (
-              <div
-                className={styles.rewindWarningBox}
-                style={{ marginBottom: 8, color: "var(--status-failed)" }}
-              >
-                {rewindError}
-              </div>
-            )}
-            <ChatComposer
-              key={editingTurn ? `${task.id}:edit:${editingTurn.run.id}` : task.id}
-              draftKey={editingTurn ? null : task.id}
-              optimisticClear={!editingTurn}
-              mode="reply"
-              docked={isCompact}
-              initialAgentId={editingTurn?.run.agentId ?? lastRun?.agentId ?? task.defaultAgentId}
-              initialModel={editingTurn?.run.model ?? lastRun?.model ?? task.defaultModel}
-              initialPermissionMode={
-                editingTurn?.run.permissionMode ?? lastRun?.permissionMode ?? null
-              }
-              initialReadOnly={editingTurn?.run.readOnly ?? lastRun?.readOnly ?? false}
-              initialProviderOptions={
-                editingTurn?.run.providerOptions ?? lastCompletedLeadRun?.providerOptions ?? null
-              }
-              mountedRepos={activeMounts}
-              preferredCwdScope={editingTurn?.run.cwdScope ?? preferredCwdScope}
-              targetNodeId={primaryNodeId}
-              taskMachineMissing={taskMachineMissing}
-              activeRunId={editingTurn ? null : (activeRun?.id ?? null)}
-              activeRunModel={editingTurn ? null : (activeRun?.model ?? null)}
-              activeRunReadOnly={editingTurn ? false : Boolean(activeRun?.readOnly)}
-              queuedMessages={editingTurn ? [] : (task.queuedMessages ?? [])}
-              queuePausedReason={editingTurn ? null : (task.queuePausedReason ?? null)}
-              busy={rewindBusy || isOptimisticTaskId(task.id)}
-              prefillPrompt={prefillPrompt}
-              prefillAttachments={prefillAttachments}
-              onPrefillConsumed={() => setPrefillPrompt(null)}
-              onPrefillAttachmentsConsumed={() => setPrefillAttachments(null)}
-              onRequestMountRepo={handleQuickMountRepo}
-              onOpenMountPicker={() => setQuickMountOpen(true)}
-              onToggleInspector={onToggleInspector}
-              onSubmit={handleSendMessage}
-              onQueueMessage={editingTurn ? undefined : handleQueueMessage}
-              onSteerMessage={editingTurn ? undefined : handleSteerMessage}
-              onPromoteQueuedToSteer={editingTurn ? undefined : handlePromoteQueuedToSteer}
-              onEditQueuedMessage={editingTurn ? undefined : handleEditQueuedMessage}
-              onDeleteQueuedMessage={editingTurn ? undefined : handleDeleteQueuedMessage}
-              onClearQueuedMessages={editingTurn ? undefined : handleClearQueuedMessages}
-              onResumeQueue={editingTurn ? undefined : handleResumeQueue}
-              onCancelRun={handleCancelRun}
-              onUpdateActiveRunPermissionMode={
-                editingTurn ? undefined : handleUpdateActiveRunPermissionMode
-              }
-            />
-          </>
-        )}
-      </ComposerDock>
 
       {/* Discard Worktrees Confirmation Dialog */}
       <AlertDialog

@@ -1,0 +1,388 @@
+/* T3-Code-inspired Ambient Margin Card (Phase 2 — Option B, 3-Tier Geometry) */
+
+.threadBodyStage {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  position: relative;
+  overflow: hidden;
+}
+
+.threadMainColumn {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+/* Tier 1 (>= 1280px): Float in the natural right whitespace so the 740px chat
+   and composer remain 100% optically centered in the thread stage. */
+.ambientRail {
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  width: 240px;
+  max-height: calc(100% - 28px);
+  z-index: 9;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.card {
+  background: color-mix(in srgb, var(--bg-rail) 84%, var(--bg-canvas));
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  box-shadow:
+    0 2px 10px rgba(0, 0, 0, 0.2),
+    inset 0 1px 0 rgba(255, 255, 255, 0.03);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+:global([data-theme="light"]) .card {
+  background: color-mix(in srgb, var(--bg-rail) 90%, var(--bg-surface));
+  box-shadow: 0 2px 10px rgba(22, 18, 42, 0.045);
+}
+
+.cardInPopover {
+  background: transparent;
+  backdrop-filter: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.group {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.group:last-child {
+  border-bottom: 0;
+}
+
+.groupHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 560;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+
+.groupCount {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.rowBtn {
+  width: calc(100% + 12px);
+  margin: 0 -6px;
+  padding: 4.5px 6px;
+  border: 0;
+  background: transparent;
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition:
+    background-color 110ms var(--ease-out),
+    color 110ms var(--ease-out);
+}
+
+.rowBtn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.rowBtn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.rowStatic {
+  padding: 3px 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.rowLeft {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.rowLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rowLabelSuperseded {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.rowMeta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.diffAdd {
+  color: var(--status-review);
+}
+
+.diffDel {
+  color: var(--status-failed);
+}
+
+.rowWarn .rowLeft {
+  color: var(--status-approval);
+}
+
+.rowDanger .rowLeft {
+  color: var(--status-failed);
+}
+
+.rowAccent .rowLeft {
+  color: var(--accent-companion);
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.dotOnline {
+  background: var(--status-review);
+}
+
+.dotOffline {
+  background: var(--text-muted);
+  opacity: 0.55;
+}
+
+.dotDecision {
+  background: var(--accent-companion);
+}
+
+.dotSuperseded {
+  background: var(--text-muted);
+  opacity: 0.45;
+}
+
+.dotWarn {
+  background: var(--status-approval);
+}
+
+.dotDanger {
+  background: var(--status-failed);
+}
+
+@keyframes workerPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+.workerDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent-theme);
+  flex-shrink: 0;
+  animation: workerPulse 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workerDot {
+    animation: none;
+  }
+}
+
+.staleBadge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--status-approval);
+}
+
+/* Inline Decision Accordion (Zero nested popovers across wide & narrow screens) */
+.decisionAccordion {
+  margin: 3px 0 5px;
+  padding: 8px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.decisionMeta {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--accent-companion);
+}
+
+.decisionMetaSuperseded {
+  color: var(--text-muted);
+}
+
+.decisionAnswer {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.48;
+  overflow-wrap: anywhere;
+}
+
+.decisionReason {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 5px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-rail);
+  border-left: 2px solid var(--border-strong);
+}
+
+.decisionInput {
+  width: 100%;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+  padding: 5px 7px;
+  font-size: 11.5px;
+  outline: none;
+}
+
+.decisionInput:focus {
+  border-color: var(--accent-theme-border);
+}
+
+.decisionActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+/* In-place drill-down header inside narrow popover */
+.drillHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.drillBackBtn {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 2px 5px;
+  margin-left: -4px;
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-weight: 540;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.drillBackBtn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.headerContextBtn {
+  display: none;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 110ms var(--ease-out),
+    color 110ms var(--ease-out),
+    border-color 110ms var(--ease-out);
+}
+
+.headerContextBtn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+/* Tier 2 (1100px..1279px): Participate in flex flow so the ambient card never
+   overlaps the 740px reading column while keeping main column >= 860px (> 840px scrubber threshold). */
+@container threadStage (max-width: 1279px) {
+  .ambientRail {
+    position: static;
+    top: auto;
+    right: auto;
+    flex-shrink: 0;
+    padding: 14px 16px 16px 0;
+    max-height: none;
+  }
+}
+
+/* Tier 3 (<= 1099px): Auto-hide the Ambient Margin Rail cleanly and surface the
+   quiet header Context / Updates trigger (preserving TimelineScrubber & breathing room). */
+@container threadStage (max-width: 1099px) {
+  .ambientRail {
+    display: none;
+  }
+
+  .headerContextBtn {
+    display: inline-flex;
+  }
+}

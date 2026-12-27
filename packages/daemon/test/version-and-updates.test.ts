@@ -127,6 +127,21 @@ describe("Version negotiation, capability gating, pre-migration backups, and upd
           metadata_json TEXT NOT NULL DEFAULT '{}',
           created_at INTEGER NOT NULL
         );
+        CREATE TABLE decisions (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          run_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          context_md TEXT NOT NULL,
+          options_json TEXT NOT NULL,
+          allow_freeform INTEGER NOT NULL DEFAULT 1,
+          status TEXT NOT NULL,
+          selected_option TEXT,
+          answer_text TEXT,
+          created_at INTEGER NOT NULL,
+          answered_at INTEGER,
+          resume_pending INTEGER NOT NULL DEFAULT 0
+        );
       `);
       for (let v = 1; v <= 30; v += 1) {
         sqlite

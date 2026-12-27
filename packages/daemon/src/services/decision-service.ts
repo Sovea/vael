@@ -5,6 +5,7 @@ import type {
   RespondDecisionInput,
   RunRecord,
   RunStatus,
+  SupersedeDecisionInput,
   WaitRunsInput,
 } from "@vael/shared";
 import { BRAND, createPrefixedId, VaelError } from "@vael/shared";
@@ -531,6 +532,88 @@ export class DecisionService extends ControlPlaneService {
     }
   }
 
+  supersedeDecision(decisionId: string, input?: SupersedeDecisionInput): DecisionRecord {
+    const existing = this.ctx.db.select().from(decisions).where(eq(decisions.id, decisionId)).get();
+    if (!existing) {
+      throw new VaelError("NOT_FOUND", `Decision '${decisionId}' not found`);
+    }
+    if (existing.status !== "answered") {
+      throw new VaelError(
+        "CONFLICT",
+        `Only answered decisions can be superseded (current status: '${existing.status}')`,
+      );
+    }
+
+    const now = Date.now();
+    const reason = input?.reason?.trim() || null;
+
+    this.ctx.uow.run(() => {
+      this.ctx.db
+        .update(decisions)
+        .set({
+          status: "superseded",
+          supersededReason: reason,
+          supersededAt: now,
+        })
+        .where(eq(decisions.id, decisionId))
+        .run();
+
+      this.ctx.insertEventInTx({
+        taskId: existing.taskId,
+        runId: existing.runId,
+        type: "decision.superseded",
+        payload: {
+          decisionId,
+          title: existing.title,
+          reason,
+        },
+        now,
+      });
+    });
+
+    return this.getDecision(decisionId);
+  }
+
+  restoreDecision(decisionId: string): DecisionRecord {
+    const existing = this.ctx.db.select().from(decisions).where(eq(decisions.id, decisionId)).get();
+    if (!existing) {
+      throw new VaelError("NOT_FOUND", `Decision '${decisionId}' not found`);
+    }
+    if (existing.status !== "superseded") {
+      throw new VaelError(
+        "CONFLICT",
+        `Only superseded decisions can be restored (current status: '${existing.status}')`,
+      );
+    }
+
+    const now = Date.now();
+
+    this.ctx.uow.run(() => {
+      this.ctx.db
+        .update(decisions)
+        .set({
+          status: "answered",
+          supersededReason: null,
+          supersededAt: null,
+        })
+        .where(eq(decisions.id, decisionId))
+        .run();
+
+      this.ctx.insertEventInTx({
+        taskId: existing.taskId,
+        runId: existing.runId,
+        type: "decision.restored",
+        payload: {
+          decisionId,
+          title: existing.title,
+        },
+        now,
+      });
+    });
+
+    return this.getDecision(decisionId);
+  }
+
   private mapDecisionRow(row: typeof decisions.$inferSelect): DecisionRecord {
     let options: DecisionOption[] = [];
     try {
@@ -552,6 +635,8 @@ export class DecisionService extends ControlPlaneService {
       answerText: row.answerText,
       createdAt: row.createdAt,
       answeredAt: row.answeredAt,
+      supersededReason: row.supersededReason ?? null,
+      supersededAt: row.supersededAt ?? null,
     };
   }
 }

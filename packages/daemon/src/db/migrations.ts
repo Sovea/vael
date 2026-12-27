@@ -944,6 +944,14 @@ ALTER TABLE artifacts ADD COLUMN repo_head_shas_json TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE task_repos ADD COLUMN last_head_sha TEXT;
 `,
   },
+  {
+    id: "202612271600_decision_supersede",
+    kind: "additive",
+    sql: `
+ALTER TABLE decisions ADD COLUMN superseded_reason TEXT;
+ALTER TABLE decisions ADD COLUMN superseded_at INTEGER;
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;
