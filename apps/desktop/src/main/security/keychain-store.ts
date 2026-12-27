@@ -1,6 +1,9 @@
 import crypto from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { sanitizeCustomHttpHeaders } from "@vael/shared";
+
+const PROXY_HEADERS_KEY_PREFIX = "proxy-headers:";
 
 export interface SafeStorageLike {
   isEncryptionAvailable(): boolean;
@@ -114,6 +117,61 @@ export class HubKeychainStore {
     const entries = this.readAll();
     if (!(trimmedId in entries)) return;
     delete entries[trimmedId];
+    this.writeAll(entries);
+  }
+
+  setHubProxyHeaders(hubId: string, headers: Record<string, string>): void {
+    const trimmedId = hubId.trim();
+    if (!trimmedId) {
+      throw new Error("Hub ID must be non-empty.");
+    }
+    const clean = sanitizeCustomHttpHeaders(headers);
+    if (Object.keys(clean).length === 0) {
+      this.deleteHubProxyHeaders(trimmedId);
+      return;
+    }
+    if (!this.isAvailable()) {
+      throw new Error("OS keychain encryption is unavailable on this machine.");
+    }
+    const encrypted = this.storage.encryptString(JSON.stringify(clean)).toString("base64");
+    const entries = this.readAll();
+    entries[`${PROXY_HEADERS_KEY_PREFIX}${trimmedId}`] = encrypted;
+    this.writeAll(entries);
+  }
+
+  getHubProxyHeaders(hubId: string): Record<string, string> | null {
+    const trimmedId = hubId.trim();
+    if (!trimmedId || !this.isAvailable()) return null;
+    const encoded = this.readAll()[`${PROXY_HEADERS_KEY_PREFIX}${trimmedId}`];
+    if (!encoded) return null;
+    try {
+      const decrypted = this.storage.decryptString(Buffer.from(encoded, "base64"));
+      const parsed = JSON.parse(decrypted) as Record<string, unknown>;
+      const clean = sanitizeCustomHttpHeaders(parsed);
+      return Object.keys(clean).length > 0 ? clean : null;
+    } catch {
+      return null;
+    }
+  }
+
+  getHubProxyHeaderNames(hubId: string): string[] {
+    const headers = this.getHubProxyHeaders(hubId);
+    return headers ? Object.keys(headers) : [];
+  }
+
+  hasHubProxyHeaders(hubId: string): boolean {
+    const trimmedId = hubId.trim();
+    if (!trimmedId) return false;
+    return Boolean(this.readAll()[`${PROXY_HEADERS_KEY_PREFIX}${trimmedId}`]);
+  }
+
+  deleteHubProxyHeaders(hubId: string): void {
+    const trimmedId = hubId.trim();
+    if (!trimmedId) return;
+    const key = `${PROXY_HEADERS_KEY_PREFIX}${trimmedId}`;
+    const entries = this.readAll();
+    if (!(key in entries)) return;
+    delete entries[key];
     this.writeAll(entries);
   }
 }

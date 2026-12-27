@@ -749,6 +749,69 @@ body,
   background: #ffffff;
 }
 
+.btn-icon[data-active="true"] {
+  color: var(--accent-theme);
+  border-color: rgba(130, 135, 247, 0.45);
+  background: rgba(130, 135, 247, 0.12);
+}
+
+/* Inline Proxy Auth & Node Transport drawer inside Remote Hub rows */
+.transport-drawer {
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  border-radius: 9px;
+  background: var(--bg-rail);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.transport-drawer-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.transport-scope-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.transport-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.transport-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.transport-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.transport-custom-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.transport-custom-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 7px;
+  align-items: center;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -68,11 +68,16 @@ export class DesktopConfigStore {
           const url = typeof item.url === "string" ? normalizeHubUrl(item.url) : null;
           if (!id || !url || seenIds.has(id)) continue;
           seenIds.add(id);
+          const nodeUrl =
+            typeof item.nodeUrl === "string" && item.nodeUrl.trim()
+              ? normalizeHubUrl(item.nodeUrl)
+              : null;
           hubs.push({
             id,
             label: typeof item.label === "string" && item.label.trim() ? item.label.trim() : url,
             url,
             kind: item.kind === "local" ? "local" : "remote",
+            ...(nodeUrl ? { nodeUrl } : {}),
             lastConnectedAt: typeof item.lastConnectedAt === "number" ? item.lastConnectedAt : null,
             lastVersion: typeof item.lastVersion === "string" ? item.lastVersion : null,
             lastLocalNodeId: typeof item.lastLocalNodeId === "string" ? item.lastLocalNodeId : null,

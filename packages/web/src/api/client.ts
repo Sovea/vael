@@ -113,6 +113,50 @@ export function isUnauthorizedError(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 401 || err.code === "UNAUTHORIZED");
 }
 
+export function isProxyAuthError(err: unknown): boolean {
+  return err instanceof ApiError && err.code === "PROXY_AUTH_REQUIRED";
+}
+
+const proxyAuthListeners = new Set<() => void>();
+
+/** Registers a listener fired whenever any API call detects an expired upstream auth proxy session. */
+export function subscribeProxyAuthRequired(listener: () => void): () => void {
+  proxyAuthListeners.add(listener);
+  return () => {
+    proxyAuthListeners.delete(listener);
+  };
+}
+
+function notifyProxyAuthRequired(): void {
+  for (const listener of proxyAuthListeners) {
+    try {
+      listener();
+    } catch {
+      // Isolate subscriber errors
+    }
+  }
+}
+
+async function detectProxyAuthRedirectOnHealth(signal?: AbortSignal): Promise<boolean> {
+  if (typeof window === "undefined") return false;
+  try {
+    const probe = await fetch("/health", {
+      method: "GET",
+      redirect: "manual",
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+      signal,
+    });
+    if (probe.type === "opaqueredirect") return true;
+    if (probe.status === 401 || probe.status === 403) return true;
+    const ct = (probe.headers.get("content-type") ?? "").toLowerCase();
+    if (ct.includes("text/html") || ct.includes("application/xhtml")) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 async function apiFetch<T>(
   method: string,
   path: string,
@@ -130,12 +174,57 @@ async function apiFetch<T>(
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const res = await fetch(path, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-    signal: options?.signal,
-  });
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: options?.signal,
+    });
+  } catch (err) {
+    // A cross-origin redirect from an expired SSO reverse proxy (e.g. Cloudflare Access)
+    // frequently surfaces as a CORS TypeError on fetch(); probe `/health` with manual redirect
+    // to distinguish proxy auth expiry from genuine offline states.
+    if (err instanceof TypeError && path.startsWith("/") && !options?.signal?.aborted) {
+      const isProxyRedirect = await detectProxyAuthRedirectOnHealth(options?.signal);
+      if (isProxyRedirect) {
+        notifyProxyAuthRequired();
+        throw new ApiError(
+          "Proxy authentication session expired. Sign in again to resume.",
+          undefined,
+          401,
+          "PROXY_AUTH_REQUIRED",
+        );
+      }
+    }
+    throw err;
+  }
+
+  const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+  const isHtml = contentType.includes("text/html") || contentType.includes("application/xhtml");
+  const redirectedCrossOrigin = (() => {
+    if (!res.redirected || typeof window === "undefined" || !res.url) return false;
+    try {
+      return new URL(res.url, window.location.origin).origin !== window.location.origin;
+    } catch {
+      return false;
+    }
+  })();
+
+  if (
+    redirectedCrossOrigin ||
+    (res.status === 403 && (Boolean(res.headers.get("cf-mitigated")) || isHtml)) ||
+    (res.status !== 204 && res.status !== 205 && isHtml)
+  ) {
+    notifyProxyAuthRequired();
+    throw new ApiError(
+      "Proxy authentication session expired. Sign in again to resume.",
+      { redirectUrl: res.url || undefined, contentType },
+      res.status || 401,
+      "PROXY_AUTH_REQUIRED",
+    );
+  }
 
   const payload = (await res.json().catch(() => ({}))) as T & {
     error?: { code?: string; message?: string; details?: Record<string, unknown> };

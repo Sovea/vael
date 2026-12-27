@@ -21,7 +21,12 @@ export interface DesktopHubEntry {
   readonly label: string;
   readonly url: string;
   readonly kind: HubKind;
+  /** Optional direct Node endpoint URL for `Mount as Node` (e.g. LAN/Tailscale when Panel sits behind SSO). */
+  readonly nodeUrl?: string | null;
   readonly hasStoredToken?: boolean;
+  readonly hasProxyHeaders?: boolean;
+  /** Non-secret header names currently stored in OS Keychain for this Hub (values never leave Main). */
+  readonly proxyHeaderNames?: string[];
   readonly lastConnectedAt: number | null;
   readonly lastVersion: string | null;
   readonly lastLocalNodeId: string | null;
@@ -86,9 +91,30 @@ export interface DesktopPrefsState {
   readonly preferredEditor: string;
 }
 
+export type HubProbeStatus =
+  | "ready"
+  | "auth_required"
+  | "tls_untrusted"
+  | "not_vael_or_auth"
+  | "unreachable";
+
+export type HubAuthHint =
+  | "sso_redirect"
+  | "http_basic"
+  | "waf_or_forbidden"
+  | "html_response"
+  | null;
+
 export interface HubProbeResult {
   readonly reachable: boolean;
+  readonly status: HubProbeStatus;
+  readonly authRequired: boolean;
+  readonly authHint: HubAuthHint;
   readonly url: string;
+  /** Canonical origin after following safe same-host redirects (e.g. `http://` -> `https://`). */
+  readonly resolvedUrl: string;
+  readonly redirectTarget: string | null;
+  readonly httpStatus: number | null;
   readonly latencyMs: number | null;
   readonly appVersion: string | null;
   readonly protocolVersion: number | null;
@@ -96,6 +122,22 @@ export interface HubProbeResult {
   readonly mode: "embedded" | "hub-only" | null;
   readonly tlsEnabled: boolean;
   readonly error: string | null;
+}
+
+export interface UpdateHubTransportInput {
+  readonly hubId: string;
+  /** Optional direct endpoint URL for `Mount as Node`; pass `null` or `""` to clear. */
+  readonly nodeUrl?: string | null;
+  /**
+   * Custom HTTP headers stored encrypted in OS Keychain and scoped strictly to this Hub origin.
+   * Pass `null` or `{}` to remove stored proxy headers; omit to keep existing headers unchanged.
+   */
+  readonly proxyHeaders?: Record<string, string> | null;
+}
+
+export interface AuthenticateHubResult {
+  readonly authenticated: boolean;
+  readonly probe?: HubProbeResult;
 }
 
 export interface AddHubInput {
@@ -161,7 +203,7 @@ export interface DesktopAdminApi {
   readonly brandName: string;
   readonly defaultHubPort: number;
   readonly mirel: MirelBridge;
-  probeHub(url: string): Promise<HubProbeResult>;
+  probeHub(url: string, hubId?: string): Promise<HubProbeResult>;
   probeLocalHub(): Promise<HubProbeResult>;
   startLocalHub(input: StartLocalHubInput): Promise<void>;
   stopLocalHub(): Promise<void>;
@@ -171,6 +213,9 @@ export interface DesktopAdminApi {
   addHub(input: AddHubInput): Promise<DesktopHubEntry>;
   removeHub(hubId: string): Promise<void>;
   connectHub(hubId: string): Promise<void>;
+  authenticateHub(hubId: string): Promise<AuthenticateHubResult>;
+  clearHubSession(hubId: string): Promise<void>;
+  updateHubTransport(input: UpdateHubTransportInput): Promise<DesktopHubEntry>;
   openNewWindow(hubId?: string): Promise<void>;
   setHubToken(input: SetHubTokenInput): Promise<void>;
   deleteHubToken(hubId: string): Promise<void>;

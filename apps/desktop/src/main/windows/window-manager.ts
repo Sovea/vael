@@ -5,7 +5,11 @@ import { BRAND, type HostWindowChromeState } from "@vael/shared";
 import { BrowserWindow, shell } from "electron";
 import type { DesktopIpcSchema } from "../../common/ipc-schema.js";
 import type { DesktopHubEntry } from "../../common/types.js";
-import { getAppPageUrl, isAllowedExternalNavigationUrl } from "../../common/utils/window.js";
+import {
+  getAppPageUrl,
+  hubPartitionName,
+  isAllowedExternalNavigationUrl,
+} from "../../common/utils/window.js";
 import { getRendererDevUrl } from "../runtime/dev-server.js";
 import type { OriginAuthorizer } from "../security/origin-authorizer.js";
 import type { DesktopStores } from "../stores/index.js";
@@ -13,6 +17,7 @@ import type { DesktopStores } from "../stores/index.js";
 export interface ManagedWindowRecord {
   readonly key: string;
   readonly window: BrowserWindow;
+  readonly partition: string | null;
   hubId: string | null;
 }
 
@@ -23,6 +28,10 @@ export interface WindowManagerOptions {
   readonly stores: DesktopStores;
   readonly getIpc: () => MainService<DesktopIpcSchema>;
   readonly isQuitting: () => boolean;
+  /** Called before opening a Hub window so session-scoped proxy headers are bound first. */
+  readonly onPrepareHubSession?: (hub: DesktopHubEntry) => void;
+  /** Called when a Hub workspace window receives a top-level redirect to an external auth gateway. */
+  readonly onHubAuthRedirect?: (webContentsId: number, hubId: string) => void;
 }
 
 export function computeChromeStateForWindow(
@@ -61,15 +70,30 @@ export function computeChromeStateForWindow(
 export class DesktopWindowManager {
   private readonly windowsByKey = new Map<string, ManagedWindowRecord>();
   private readonly keyByWebContentsId = new Map<number, string>();
+  private readonly swappingWindows = new WeakSet<BrowserWindow>();
   private nextWindowOrdinal = 1;
 
   constructor(private readonly options: WindowManagerOptions) {}
+
+  isSwapping(): boolean {
+    for (const rec of this.windowsByKey.values()) {
+      if (this.swappingWindows.has(rec.window)) return true;
+    }
+    return false;
+  }
 
   getWindowByWebContentsId(webContentsId: number): BrowserWindow | null {
     const key = this.keyByWebContentsId.get(webContentsId);
     const rec = key ? this.windowsByKey.get(key) : undefined;
     if (!rec || rec.window.isDestroyed()) return null;
     return rec.window;
+  }
+
+  getHubIdByWebContentsId(webContentsId: number): string | null {
+    const key = this.keyByWebContentsId.get(webContentsId);
+    const rec = key ? this.windowsByKey.get(key) : undefined;
+    if (!rec || rec.window.isDestroyed()) return null;
+    return rec.hubId;
   }
 
   getPrimaryWindow(): ManagedWindowRecord | null {
@@ -125,15 +149,30 @@ export class DesktopWindowManager {
     return getRendererDevUrl() ?? getAppPageUrl("index.html");
   }
 
-  createWindow(initialTarget?: { readonly hub: DesktopHubEntry } | null): ManagedWindowRecord {
-    const key = this.windowsByKey.has("main") ? `win_${this.nextWindowOrdinal++}` : "main";
+  createWindow(
+    initialTarget?: { readonly hub: DesktopHubEntry } | null,
+    options?: {
+      readonly forcedKey?: string;
+      readonly bounds?: Electron.Rectangle;
+      readonly maximized?: boolean;
+    },
+  ): ManagedWindowRecord {
+    const key =
+      options?.forcedKey ??
+      (this.windowsByKey.has("main") ? `win_${this.nextWindowOrdinal++}` : "main");
     const isMac = process.platform === "darwin";
     const isWin = process.platform === "win32";
+    const partition = initialTarget ? hubPartitionName(initialTarget.hub.id) : null;
+
+    if (initialTarget) {
+      this.options.onPrepareHubSession?.(initialTarget.hub);
+    }
 
     const win = new BrowserWindow({
       title: BRAND.name,
-      width: 1320,
-      height: 860,
+      width: options?.bounds?.width ?? 1320,
+      height: options?.bounds?.height ?? 860,
+      ...(options?.bounds ? { x: options.bounds.x, y: options.bounds.y } : {}),
       minWidth: 880,
       minHeight: 560,
       show: false,
@@ -158,12 +197,14 @@ export class DesktopWindowManager {
         nodeIntegration: false,
         sandbox: true,
         preload: path.resolve(this.options.preloadPath),
+        ...(partition ? { partition } : {}),
       },
     });
 
     const record: ManagedWindowRecord = {
       key,
       window: win,
+      partition,
       hubId: initialTarget?.hub.id ?? null,
     };
     const webContentsId = win.webContents.id;
@@ -171,7 +212,12 @@ export class DesktopWindowManager {
     this.keyByWebContentsId.set(webContentsId, key);
 
     win.once("ready-to-show", () => {
-      if (!win.isDestroyed()) win.show();
+      if (!win.isDestroyed()) {
+        if (options?.maximized) {
+          win.maximize();
+        }
+        win.show();
+      }
     });
 
     const emitChrome = () => {
@@ -186,6 +232,9 @@ export class DesktopWindowManager {
     win.on("blur", emitChrome);
 
     win.on("close", (event) => {
+      if (this.swappingWindows.has(win)) {
+        return;
+      }
       if (
         !this.options.isQuitting() &&
         this.options.stores.prefsStore.getState().closeToTray &&
@@ -197,7 +246,9 @@ export class DesktopWindowManager {
     });
 
     win.on("closed", () => {
-      this.windowsByKey.delete(key);
+      if (this.windowsByKey.get(key)?.window === win) {
+        this.windowsByKey.delete(key);
+      }
       this.keyByWebContentsId.delete(webContentsId);
       this.options.mirelRuntime.disconnect(webContentsId);
     });
@@ -218,6 +269,16 @@ export class DesktopWindowManager {
       }
     });
 
+    win.webContents.on("will-redirect", (event, targetUrl, _isInPlace, isMainFrame) => {
+      if (!isMainFrame) return;
+      if (!this.options.authorizer.isTrustedNavigationUrl(targetUrl) && record.hubId) {
+        // Intercept top-level redirect from a Hub to an external SSO/auth gateway so we can run
+        // the unprivileged AuthWindow instead of breaking the workspace or leaking preload/IPC.
+        event.preventDefault();
+        this.options.onHubAuthRedirect?.(webContentsId, record.hubId);
+      }
+    });
+
     win.webContents.on("did-navigate", (_event, url) => {
       if (this.options.authorizer.classifyUrl(url) !== "launcher") {
         // Release any Launcher Mirel subscriptions when transitioning to a Hub origin.
@@ -226,20 +287,63 @@ export class DesktopWindowManager {
     });
 
     const targetUrl = initialTarget ? initialTarget.hub.url : this.getLauncherUrl();
-    void win.loadURL(targetUrl);
+    void win.loadURL(targetUrl).catch(() => {
+      // Aborted navigations (e.g. intercepted SSO redirect or cert prompt) are handled gracefully.
+    });
 
     return record;
+  }
+
+  private replaceWindowPartition(
+    existing: ManagedWindowRecord,
+    target: { readonly hub: DesktopHubEntry } | null,
+  ): ManagedWindowRecord {
+    const oldWin = existing.window;
+    const bounds = oldWin.isDestroyed() ? undefined : oldWin.getBounds();
+    const maximized = oldWin.isDestroyed() ? false : oldWin.isMaximized();
+    this.swappingWindows.add(oldWin);
+    this.options.mirelRuntime.disconnect(oldWin.webContents.id);
+
+    const next = this.createWindow(target, {
+      forcedKey: existing.key,
+      bounds,
+      maximized,
+    });
+
+    const closeOld = () => {
+      if (!oldWin.isDestroyed()) {
+        oldWin.destroy();
+      }
+    };
+
+    next.window.once("ready-to-show", closeOld);
+    // Fallback cleanup in case the new window stays hidden due to a cert/auth prompt
+    setTimeout(closeOld, 1_500);
+    return next;
   }
 
   async connectWindowToHub(webContentsId: number, hub: DesktopHubEntry): Promise<void> {
     const key = this.keyByWebContentsId.get(webContentsId);
     const rec = key ? this.windowsByKey.get(key) : this.getPrimaryWindow();
-    if (!rec || rec.window.isDestroyed()) return;
+    if (!rec || rec.window.isDestroyed()) {
+      this.createWindow({ hub });
+      return;
+    }
+
+    const desiredPartition = hubPartitionName(hub.id);
+    if (rec.partition !== desiredPartition) {
+      this.replaceWindowPartition(rec, { hub });
+      return;
+    }
+
+    this.options.onPrepareHubSession?.(hub);
     rec.hubId = hub.id;
     this.options.mirelRuntime.disconnect(rec.window.webContents.id);
-    await rec.window.loadURL(hub.url);
-    rec.window.show();
-    rec.window.focus();
+    await rec.window.loadURL(hub.url).catch(() => {});
+    if (!rec.window.isDestroyed()) {
+      rec.window.show();
+      rec.window.focus();
+    }
   }
 
   async openLauncherInWindow(webContentsId?: number): Promise<void> {
@@ -250,10 +354,18 @@ export class DesktopWindowManager {
       this.createWindow(null);
       return;
     }
+
+    if (rec.partition !== null) {
+      this.replaceWindowPartition(rec, null);
+      return;
+    }
+
     rec.hubId = null;
     await rec.window.loadURL(this.getLauncherUrl());
-    rec.window.show();
-    rec.window.focus();
+    if (!rec.window.isDestroyed()) {
+      rec.window.show();
+      rec.window.focus();
+    }
   }
 
   focusOrCreatePrimaryWindow(): void {

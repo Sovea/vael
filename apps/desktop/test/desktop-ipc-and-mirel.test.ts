@@ -24,7 +24,13 @@ import { createDesktopStores } from "../src/main/stores/index.js";
 function makeReachableProbe(url: string, version = "0.2.0"): HubProbeResult {
   return {
     reachable: true,
+    status: "ready",
+    authRequired: false,
+    authHint: null,
     url,
+    resolvedUrl: url,
+    redirectTarget: null,
+    httpStatus: 200,
     latencyMs: 6,
     appVersion: version,
     protocolVersion: 3,
@@ -248,7 +254,13 @@ describe("Desktop IPC + Mirel integration (Electron-free harness)", () => {
       stores,
       {
         reachable: false,
+        status: "unreachable",
+        authRequired: false,
+        authHint: null,
         url: "http://127.0.0.1:7420",
+        resolvedUrl: "http://127.0.0.1:7420",
+        redirectTarget: null,
+        httpStatus: null,
         latencyMs: null,
         appVersion: null,
         protocolVersion: null,
@@ -265,6 +277,144 @@ describe("Desktop IPC + Mirel integration (Electron-free harness)", () => {
     expect(state.localHubStatus).toBe("unavailable");
     expect(state.lastError).toBeNull();
 
+    mirelTest.dispose();
+  });
+
+  it("triggers isolated AuthWindow on auth_required connect, updates transport headers, and supports host:reauthenticate", async () => {
+    const authorizer = new OriginAuthorizer({
+      getTrustedHubOrigins: () => new Set(["https://vael-cael.sovea.top"]),
+    });
+    const mirelTest = createTestRuntime({
+      namespace: DESKTOP_MIREL_NAMESPACE,
+      authorize: (ctx) => authorizer.authorizeMirel(ctx),
+    });
+    const stores = createDesktopStores({
+      runtime: mirelTest.runtime,
+      onPersist: () => {},
+    });
+
+    const ipcEnv = createTestEnv();
+    const launcherWin = ipcEnv.createWindow();
+    const hubWin = ipcEnv.createWindow();
+    navigateTestWindow(launcherWin, `${LAUNCHER_ORIGIN}/index.html`);
+    navigateTestWindow(hubWin, "https://vael-cael.sovea.top/");
+
+    const ipc = ipcEnv.createMainService<DesktopIpcSchema>({
+      namespace: DESKTOP_IPC_NAMESPACE,
+      authorize: (ctx) => authorizer.authorizeIpc(ctx),
+      resolveTarget: { workspace: () => launcherWin.id },
+      resolveScope: { all: () => [launcherWin.id, hubWin.id], hub: () => [hubWin.id] },
+    });
+
+    let authenticated = false;
+    const savedHeaders = new Map<string, Record<string, string>>();
+    const syncedUrls: string[] = [];
+    const connectedUrls: string[] = [];
+
+    registerDesktopIpcHandlers({
+      ipc,
+      stores,
+      probeHub: async (url) => {
+        if (!authenticated) {
+          return {
+            reachable: false,
+            status: "auth_required",
+            authRequired: true,
+            authHint: "sso_redirect",
+            url,
+            resolvedUrl: "https://vael-cael.sovea.top",
+            redirectTarget: "https://team.cloudflareaccess.com/cdn-cgi/access/login/vael",
+            httpStatus: 200,
+            latencyMs: 35,
+            appVersion: null,
+            protocolVersion: null,
+            localNodeId: null,
+            mode: null,
+            tlsEnabled: true,
+            error: "Authentication required",
+          };
+        }
+        return makeReachableProbe("https://vael-cael.sovea.top", "0.7.0");
+      },
+      probeLocal: async () => makeReachableProbe("http://127.0.0.1:7420"),
+      authenticateHub: async () => {
+        authenticated = true;
+        return {
+          authenticated: true,
+          probe: makeReachableProbe("https://vael-cael.sovea.top", "0.7.0"),
+        };
+      },
+      setHubProxyHeaders: (hubId, headers) => {
+        savedHeaders.set(hubId, headers);
+      },
+      deleteHubProxyHeaders: (hubId) => {
+        savedHeaders.delete(hubId);
+      },
+      syncHubSessionHeaders: (_hubId, url) => {
+        syncedUrls.push(url);
+      },
+      getHubIdForWindow: (wcId) =>
+        wcId === hubWin.id
+          ? (stores.hubsStore.getState().hubs.find((h) => h.url === "https://vael-cael.sovea.top")
+              ?.id ?? null)
+          : null,
+      connectWindowToHub: async (_wcId, hub) => {
+        connectedUrls.push(hub.url);
+      },
+      openLauncherInWindow: async () => {},
+      getWindowChromeState: () => ({
+        insetLeft: 0,
+        insetRight: 0,
+        insetTop: 0,
+        isFullscreen: false,
+        isFocused: true,
+      }),
+      openExternalUrl: async () => {},
+      showNotification: async () => {},
+      setBadgeCount: async () => {},
+    });
+
+    const launcherPreload = launcherWin.createPreloadService<DesktopIpcSchema, "workspace">({
+      namespace: DESKTOP_IPC_NAMESPACE,
+    });
+    const hubPreload = hubWin.createPreloadService<DesktopIpcSchema, "workspace">({
+      namespace: DESKTOP_IPC_NAMESPACE,
+    });
+
+    // Adding bare hostname auto-normalizes to HTTPS
+    const added = await launcherPreload.invoke("admin:addHub", {
+      label: "Cloudflare Hub",
+      url: "vael-cael.sovea.top",
+    });
+    expect(added.url).toBe("https://vael-cael.sovea.top");
+
+    // Connecting triggers AuthWindow automatically instead of failing with a JSON parse error
+    await launcherPreload.invoke("admin:connectHub", added.id);
+    expect(connectedUrls).toEqual(["https://vael-cael.sovea.top"]);
+
+    // Configuring Proxy Headers + Direct Node URL persists metadata and syncs session headers
+    const updated = await launcherPreload.invoke("admin:updateHubTransport", {
+      hubId: added.id,
+      nodeUrl: "100.88.12.4:7420",
+      proxyHeaders: {
+        "CF-Access-Client-Id": "id.access",
+        "CF-Access-Client-Secret": "secret",
+      },
+    });
+    expect(updated.nodeUrl).toBe("http://100.88.12.4:7420");
+    expect(updated.hasProxyHeaders).toBe(true);
+    expect(updated.proxyHeaderNames).toEqual(["CF-Access-Client-Id", "CF-Access-Client-Secret"]);
+    expect(savedHeaders.get(added.id)).toEqual({
+      "CF-Access-Client-Id": "id.access",
+      "CF-Access-Client-Secret": "secret",
+    });
+    expect(syncedUrls).toContain("https://vael-cael.sovea.top");
+
+    // Trusted Hub origin can invoke `host:reauthenticate` on mid-session proxy expiry
+    const reauthed = await hubPreload.invoke("host:reauthenticate");
+    expect(reauthed).toBe(true);
+
+    ipc.dispose();
     mirelTest.dispose();
   });
 });

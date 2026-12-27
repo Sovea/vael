@@ -10,6 +10,7 @@ import {
   isProtocolCompatible,
   MIN_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
+  sanitizeCustomHttpHeaders,
 } from "@vael/shared";
 import type { HubProbeResult } from "../../common/types.js";
 import { normalizeHubUrl } from "../../common/utils/window.js";
@@ -33,6 +34,10 @@ export interface JoinRemoteHubNodeOptions {
   readonly hubUrl: string;
   readonly hubToken?: string;
   readonly pairingCode?: string;
+  /** Optional custom HTTP headers (e.g. Cloudflare Access Service Token) passed to Hub API and vael-node. */
+  readonly proxyHeaders?: Record<string, string>;
+  /** Optional fetch override (e.g. Electron per-Hub session.fetch). */
+  readonly fetchFn?: typeof fetch;
   readonly nodeName?: string;
   readonly tags?: readonly string[];
   readonly dataDir?: string;
@@ -398,18 +403,34 @@ export class SidecarSupervisor {
       throw new Error("Invalid target Hub URL.");
     }
 
+    const fetchFn = options.fetchFn ?? this.getFetch();
+    const proxyHeaders = sanitizeCustomHttpHeaders(options.proxyHeaders);
+    const hasProxyHeaders = Object.keys(proxyHeaders).length > 0;
+
     const probeHub =
-      this.deps.probeHubFn ??
-      ((url: string, signal?: AbortSignal) =>
-        probeHubHealth(url, { signal, fetchFn: this.getFetch() }));
+      this.deps.probeHubFn && !options.fetchFn && !hasProxyHeaders
+        ? this.deps.probeHubFn
+        : (url: string, signal?: AbortSignal) =>
+            probeHubHealth(url, {
+              signal,
+              fetchFn,
+              headers: hasProxyHeaders ? proxyHeaders : undefined,
+            });
     const hubProbe = await probeHub(normalizedHubUrl, options.signal);
     if (!hubProbe.reachable) {
+      if (hubProbe.authRequired) {
+        throw new Error(
+          "This Hub sits behind an authenticating proxy. Configure Proxy Headers (e.g. Cloudflare Access Service Token) or set a direct LAN/Tailscale Node URL in the Hub's shield settings.",
+        );
+      }
       throw new Error(hubProbe.error ?? `Target Hub ${normalizedHubUrl} is not reachable.`);
     }
 
+    const effectiveHubUrl = hubProbe.resolvedUrl || normalizedHubUrl;
+
     // Anti-duplicate guard: if targeting the local loopback Hub and it already runs in `embedded`
     // mode, refuse to spawn a duplicate local execution node.
-    const isLoopback = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(normalizedHubUrl);
+    const isLoopback = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(effectiveHubUrl);
     if (isLoopback && hubProbe.mode === "embedded") {
       throw new Error(
         "The local Hub already includes an embedded execution node on this machine. No standalone node is needed.",
@@ -432,25 +453,30 @@ export class SidecarSupervisor {
     const nodeName = options.nodeName?.trim() || os.hostname();
     let nodeId = resolveMachineNodeIdSync(dataDir);
 
-    const fetchFn = this.getFetch();
     let nodeToken: string | undefined = options.hubToken?.trim() || undefined;
     let pairingCode = options.pairingCode?.trim() || undefined;
 
     // 1. If no explicit pairing code was supplied, mint a one-time pairing code via the Hub API.
     if (!pairingCode) {
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      const headers: Record<string, string> = {
+        ...proxyHeaders,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      };
       if (nodeToken) {
         headers.Authorization = `Bearer ${nodeToken}`;
       }
-      const mintRes = await fetchFn(`${normalizedHubUrl}/api/nodes/pairing-codes`, {
+      const mintRes = await fetchFn(`${effectiveHubUrl}/api/nodes/pairing-codes`, {
         method: "POST",
         headers,
         body: JSON.stringify({ ttlSeconds: 300 }),
         signal: options.signal,
       });
       if (mintRes.ok) {
-        const minted = (await mintRes.json()) as { pairingCode?: { code?: string } };
-        if (minted.pairingCode?.code) {
+        const minted = (await mintRes.json().catch(() => null)) as {
+          pairingCode?: { code?: string };
+        } | null;
+        if (minted?.pairingCode?.code) {
           pairingCode = minted.pairingCode.code;
         }
       } else if (mintRes.status === 401 || mintRes.status === 403) {
@@ -464,9 +490,13 @@ export class SidecarSupervisor {
 
     // 2. Exchange the one-time pairing code for a dedicated node-scoped token.
     if (pairingCode) {
-      const exRes = await fetchFn(`${normalizedHubUrl}/api/nodes/pair-exchange`, {
+      const exRes = await fetchFn(`${effectiveHubUrl}/api/nodes/pair-exchange`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          ...proxyHeaders,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
         body: JSON.stringify({
           pairingCode,
           nodeId,
@@ -494,15 +524,15 @@ export class SidecarSupervisor {
     // Stop any previous managed node before launching the new target connection.
     await this.stopManagedNode();
 
-    const hubWsUrl = httpUrlToNodeWsUrl(normalizedHubUrl);
+    const hubWsUrl = httpUrlToNodeWsUrl(effectiveHubUrl);
     const tags = options.tags?.length ? [...options.tags] : [this.getPlatform(), "desktop"];
     const args = [
       nodeEntryPath,
       "--mode",
       "join",
-      "--hub",
+      "--hub-url",
       hubWsUrl,
-      "--id",
+      "--node-id",
       nodeId,
       "--name",
       nodeName,
@@ -518,6 +548,9 @@ export class SidecarSupervisor {
     }
 
     const env = await this.buildChildEnv();
+    if (hasProxyHeaders) {
+      env[`${BRAND.envPrefix}PROXY_HEADERS`] = JSON.stringify(proxyHeaders);
+    }
     const spawnFn = this.getSpawn();
     const child = spawnFn(nodeBinaryPath, args, {
       env,
@@ -537,7 +570,7 @@ export class SidecarSupervisor {
     const info: ManagedNodeInfo = {
       pid: child.pid ?? 0,
       nodeId,
-      hubUrl: normalizedHubUrl,
+      hubUrl: effectiveHubUrl,
       hubWsUrl,
     };
     this.nodeInfo = info;

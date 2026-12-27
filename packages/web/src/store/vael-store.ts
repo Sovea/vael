@@ -31,8 +31,10 @@ import { create } from "zustand";
 import {
   buildWsAuthParams,
   getSavedAuthToken,
+  isProxyAuthError,
   isUnauthorizedError,
   setSavedAuthToken,
+  subscribeProxyAuthRequired,
   vaelApi,
 } from "../api/client.js";
 import { getHostBridge } from "../host/index.js";
@@ -597,6 +599,8 @@ interface VaelStoreState {
   initialWebBuildHash: string | null;
   staleWebUi: boolean;
   hubMigrated: HubMigrationState | null;
+  proxyAuthRequired: boolean;
+  reauthenticatingProxy: boolean;
   nodes: NodeRecord[];
   agents: AgentCatalogEntry[];
   agentsByNode: Record<string, AgentCatalogEntry[]>;
@@ -726,6 +730,7 @@ interface VaelStoreState {
   refreshRepos: () => Promise<void>;
   refreshNodes: () => Promise<void>;
   refreshSystemUpdate: () => Promise<void>;
+  reauthenticateProxySession: () => Promise<void>;
   checkSystemUpdate: () => Promise<SystemUpdateStatus | null>;
   refreshAgents: (forceRegistryRefresh?: boolean, nodeId?: string) => Promise<void>;
   refreshProfiles: () => Promise<void>;
@@ -863,6 +868,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   initialWebBuildHash: null,
   staleWebUi: false,
   hubMigrated: null,
+  proxyAuthRequired: false,
+  reauthenticatingProxy: false,
   nodes: [],
   agents: [],
   agentsByNode: {},
@@ -1540,6 +1547,15 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         });
       });
     } catch (err) {
+      if (isProxyAuthError(err)) {
+        set({
+          proxyAuthRequired: true,
+          connection: "offline",
+          bootstrapped: true,
+          errorBanner: null,
+        });
+        return;
+      }
       if (isUnauthorizedError(err)) {
         set({
           hubAuthRequired: true,
@@ -1555,6 +1571,32 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         errorBanner: err instanceof Error ? err.message : String(err),
       });
     }
+  },
+
+  async reauthenticateProxySession() {
+    if (get().reauthenticatingProxy) return;
+    const host = getHostBridge();
+    if (host.reauthenticate) {
+      set({ reauthenticatingProxy: true, errorBanner: null });
+      try {
+        const ok = await host.reauthenticate();
+        if (ok) {
+          set({ proxyAuthRequired: false, reauthenticatingProxy: false });
+          await get().bootstrap();
+          get().reconnectNow();
+        } else {
+          set({ reauthenticatingProxy: false });
+        }
+      } catch (err) {
+        set({
+          reauthenticatingProxy: false,
+          errorBanner: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+    // Plain browser / PWA: reloading triggers the upstream reverse proxy's native SSO redirect.
+    window.location.reload();
   },
 
   async hydrateTask(taskId, options) {
@@ -2647,6 +2689,15 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       try {
         authParams = await buildWsAuthParams();
       } catch (err) {
+        if (isProxyAuthError(err)) {
+          set({
+            proxyAuthRequired: true,
+            connection: "offline",
+            syncing: false,
+            syncStartedAt: null,
+          });
+          return;
+        }
         if (isUnauthorizedError(err)) {
           set({
             hubAuthRequired: true,
@@ -2674,6 +2725,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         awaitingHello = wasReconnect;
         set((s) => ({
           connection: "connected",
+          proxyAuthRequired: false,
           errorBanner: null,
           ...(wasReconnect
             ? { syncing: true, syncStartedAt: s.syncStartedAt ?? Date.now() }
@@ -3199,3 +3251,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   reconnectNow() {},
 }));
+
+subscribeProxyAuthRequired(() => {
+  useVaelStore.setState({
+    proxyAuthRequired: true,
+    connection: "offline",
+  });
+});

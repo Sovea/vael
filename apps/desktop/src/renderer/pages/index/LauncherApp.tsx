@@ -7,9 +7,11 @@ import {
   ExternalLink,
   KeyRound,
   Laptop,
+  LogIn,
   Play,
   Plus,
   RefreshCw,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   Square,
@@ -22,6 +24,7 @@ import type {
   MigrateHubToRemoteResult,
 } from "../../../common/types.js";
 import { DesktopSelect, DesktopSwitch } from "../../components/DesktopControls.js";
+import { HubTransportDrawer } from "../../components/HubTransportDrawer.js";
 import {
   getDesktopAdminApi,
   useDesktopHubs,
@@ -138,6 +141,9 @@ export function LauncherApp() {
   const [nodePairingCode, setNodePairingCode] = useState("");
   const [nodeHubToken, setNodeHubToken] = useState("");
   const [nodeJoinBusy, setNodeJoinBusy] = useState(false);
+
+  // Remote Hub -> Inline Proxy Auth & Node Transport drawer
+  const [transportHubId, setTransportHubId] = useState<string | null>(null);
 
   // Hub Handoff / Migration state
   const [migrationBusy, setMigrationBusy] = useState(false);
@@ -262,13 +268,30 @@ export function LauncherApp() {
     try {
       const result = await adminApi.probeHub(hubUrlInput.trim());
       setProbePreview(result);
-      if (!result.reachable && result.error) {
+      // Auth-required / HTML-gateway states render a dedicated amber callout instead of a red error.
+      if (!result.reachable && !result.authRequired && result.error) {
         setRemoteError(result.error);
       }
     } catch (err) {
       setRemoteError(err instanceof Error ? err.message : String(err));
     } finally {
       setFormBusy(false);
+    }
+  };
+
+  const handleAuthenticateHub = async (hubId: string) => {
+    if (!adminApi) return;
+    setRemoteError(null);
+    setConnectingHubId(hubId);
+    try {
+      const res = await adminApi.authenticateHub(hubId);
+      if (res.authenticated) {
+        await adminApi.connectHub(hubId);
+      }
+    } catch (err) {
+      setRemoteError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setConnectingHubId(null);
     }
   };
 
@@ -714,8 +737,56 @@ export function LauncherApp() {
             {probePreview?.reachable && (
               <div className="notice" data-tone="ok">
                 Reachable ({probePreview.latencyMs ?? 0}ms)
+                {probePreview.resolvedUrl !== probePreview.url
+                  ? ` · ${probePreview.resolvedUrl}`
+                  : ""}
                 {probePreview.appVersion ? ` · v${probePreview.appVersion}` : ""}
                 {probePreview.mode ? ` · ${probePreview.mode}` : ""}
+              </div>
+            )}
+
+            {probePreview && !probePreview.reachable && probePreview.authRequired && (
+              <div className="notice row-between" data-tone="warn">
+                <span>
+                  <strong>
+                    {probePreview.authHint === "http_basic"
+                      ? "HTTP Basic Auth required"
+                      : probePreview.status === "not_vael_or_auth"
+                        ? "HTML response detected"
+                        : "Sign-in required"}
+                  </strong>{" "}
+                  — {probePreview.error}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={!adminApi || formBusy}
+                  onClick={() => {
+                    void (async () => {
+                      if (!adminApi || !hubUrlInput.trim()) return;
+                      setFormBusy(true);
+                      setRemoteError(null);
+                      try {
+                        const added = await adminApi.addHub({
+                          label: hubLabelInput.trim(),
+                          url: hubUrlInput.trim(),
+                          kind: "remote",
+                        });
+                        setHubUrlInput("");
+                        setHubLabelInput("");
+                        setProbePreview(null);
+                        await adminApi.connectHub(added.id);
+                      } catch (err) {
+                        setRemoteError(err instanceof Error ? err.message : String(err));
+                      } finally {
+                        setFormBusy(false);
+                      }
+                    })();
+                  }}
+                >
+                  <LogIn size={12} />
+                  Sign in &amp; Open
+                </button>
               </div>
             )}
 
@@ -728,16 +799,28 @@ export function LauncherApp() {
             {remoteHubs.length > 0 ? (
               <div className="hub-list">
                 {remoteHubs.map((hub) => {
+                  const effectiveNodeUrl = hub.nodeUrl || hub.url;
                   const isNodeTarget =
                     runtimeState.localNodeStatus === "managed" &&
-                    runtimeState.localNodeTargetHubUrl === hub.url;
+                    (runtimeState.localNodeTargetHubUrl === hub.url ||
+                      runtimeState.localNodeTargetHubUrl === effectiveNodeUrl);
                   const showJoinAuth = nodeJoinHubId === hub.id;
+                  const showTransport = transportHubId === hub.id;
                   return (
                     <div className="hub-item-wrap" key={hub.id}>
                       <div className="hub-item">
                         <div className="hub-item-info">
                           <span className="hub-item-name">
                             {hub.label}
+                            {hub.hasProxyHeaders && (
+                              <span
+                                className="token-badge"
+                                title={`Proxy headers saved in OS Keychain: ${(hub.proxyHeaderNames ?? []).join(", ")}`}
+                              >
+                                <Shield size={11} />
+                                Proxy Auth
+                              </span>
+                            )}
                             {hub.hasStoredToken && (
                               <span
                                 className="token-badge"
@@ -751,6 +834,7 @@ export function LauncherApp() {
                           <span className="hub-item-url">
                             {hub.url}
                             {hub.lastVersion ? ` · v${hub.lastVersion}` : ""}
+                            {hub.nodeUrl ? ` · node: ${hub.nodeUrl}` : ""}
                           </span>
                         </div>
                         <div className="row">
@@ -765,6 +849,19 @@ export function LauncherApp() {
                               Mount as Node
                             </button>
                           )}
+                          <button
+                            type="button"
+                            className="btn btn-icon"
+                            data-active={showTransport ? "true" : undefined}
+                            title="Proxy auth &amp; Node transport settings"
+                            aria-label="Proxy auth and Node transport settings"
+                            onClick={() => {
+                              setTransportHubId((cur) => (cur === hub.id ? null : hub.id));
+                              setNodeJoinHubId(null);
+                            }}
+                          >
+                            <Shield size={13} />
+                          </button>
                           <button
                             type="button"
                             className="btn btn-icon"
@@ -794,6 +891,26 @@ export function LauncherApp() {
                           </button>
                         </div>
                       </div>
+
+                      {showTransport && adminApi && (
+                        <HubTransportDrawer
+                          hub={hub}
+                          keychainAvailable={runtimeState.keychainAvailable}
+                          onSave={async (patch) => {
+                            const updated = await adminApi.updateHubTransport({
+                              hubId: hub.id,
+                              nodeUrl: patch.nodeUrl,
+                              ...(patch.proxyHeaders !== undefined
+                                ? { proxyHeaders: patch.proxyHeaders }
+                                : {}),
+                            });
+                            return adminApi.probeHub(updated.url, updated.id);
+                          }}
+                          onAuthenticate={() => handleAuthenticateHub(hub.id)}
+                          onClearSession={() => adminApi.clearHubSession(hub.id)}
+                          onClose={() => setTransportHubId(null)}
+                        />
+                      )}
 
                       {showJoinAuth && (
                         <div className="join-auth-box">

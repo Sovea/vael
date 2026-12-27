@@ -50,6 +50,34 @@ describe("HubKeychainStore (OS safeStorage)", () => {
     expect(reloaded.getHubToken("hub_1")).toBeNull();
   });
 
+  it("encrypts, sanitizes, reads, and deletes per-Hub proxy headers in OS Keychain", async () => {
+    const dir = await makeTempDir("vael-keychain-hdrs-");
+    const store = new HubKeychainStore(dir, xorStorage);
+
+    expect(store.hasHubProxyHeaders("hub_cf")).toBe(false);
+    store.setHubProxyHeaders("hub_cf", {
+      "CF-Access-Client-Id": "abc.access",
+      "CF-Access-Client-Secret": "super-secret",
+      Host: "ignored-blocked-header",
+    });
+
+    expect(store.hasHubProxyHeaders("hub_cf")).toBe(true);
+    expect(store.getHubProxyHeaderNames("hub_cf")).toEqual([
+      "CF-Access-Client-Id",
+      "CF-Access-Client-Secret",
+    ]);
+
+    const reloaded = new HubKeychainStore(dir, xorStorage);
+    expect(reloaded.getHubProxyHeaders("hub_cf")).toEqual({
+      "CF-Access-Client-Id": "abc.access",
+      "CF-Access-Client-Secret": "super-secret",
+    });
+
+    reloaded.deleteHubProxyHeaders("hub_cf");
+    expect(reloaded.hasHubProxyHeaders("hub_cf")).toBe(false);
+    expect(reloaded.getHubProxyHeaders("hub_cf")).toBeNull();
+  });
+
   it("refuses to write plaintext when OS encryption is unavailable", async () => {
     const dir = await makeTempDir("vael-keychain-off-");
     const unavailable: SafeStorageLike = {

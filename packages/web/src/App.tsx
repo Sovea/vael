@@ -492,6 +492,9 @@ export function App() {
   const serverVersion = useVaelStore((s) => s.serverVersion);
   const staleWebUi = useVaelStore((s) => s.staleWebUi);
   const hubMigrated = useVaelStore((s) => s.hubMigrated);
+  const proxyAuthRequired = useVaelStore((s) => s.proxyAuthRequired);
+  const reauthenticatingProxy = useVaelStore((s) => s.reauthenticatingProxy);
+  const reauthenticateProxySession = useVaelStore((s) => s.reauthenticateProxySession);
   const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
   const targetRunId = useVaelStore((s) => s.targetRunId);
   const loadedTaskDetails = useVaelStore((s) => s.loadedTaskDetails);
@@ -2261,6 +2264,7 @@ export function App() {
   const hasTopBanner = Boolean(
     errorBanner ||
       sidebarActionError ||
+      proxyAuthRequired ||
       hubMigrated ||
       staleWebUi ||
       (showAttentionBar && nextAttentionTask),
@@ -2281,6 +2285,33 @@ export function App() {
           >
             Dismiss
           </button>
+        </div>
+      )}
+
+      {proxyAuthRequired && (
+        <div className={layout.attentionBar} aria-live="polite">
+          <span className={ui.row} style={{ gap: 8, minWidth: 0 }}>
+            <span
+              className={layout.attentionDot}
+              style={{ background: "var(--status-decision)" }}
+              aria-hidden="true"
+            />
+            <strong>Proxy session expired</strong>
+            <span style={{ color: "var(--text-secondary)" }}>
+              Sign in again to resume syncing — your current task and draft are preserved.
+            </span>
+          </span>
+          <span className={ui.row} style={{ gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.btnPrimary}`}
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              disabled={reauthenticatingProxy}
+              onClick={() => void reauthenticateProxySession()}
+            >
+              {reauthenticatingProxy ? "Signing in…" : "Sign in to resume"}
+            </button>
+          </span>
         </div>
       )}
 

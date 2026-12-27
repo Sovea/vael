@@ -50,7 +50,7 @@ if (isLauncherPage()) {
     brandName: BRAND.name,
     defaultHubPort: BRAND.defaultHubPort,
     mirel: createBridge({ namespace: DESKTOP_MIREL_NAMESPACE }),
-    probeHub: (url) => ipc.invoke("admin:probeHub", url),
+    probeHub: (url, hubId) => ipc.invoke("admin:probeHub", url, hubId),
     probeLocalHub: () => ipc.invoke("admin:probeLocalHub"),
     startLocalHub: (input) => ipc.invoke("admin:startLocalHub", input),
     stopLocalHub: () => ipc.invoke("admin:stopLocalHub"),
@@ -60,6 +60,9 @@ if (isLauncherPage()) {
     addHub: (input) => ipc.invoke("admin:addHub", input),
     removeHub: (hubId) => ipc.invoke("admin:removeHub", hubId),
     connectHub: (hubId) => ipc.invoke("admin:connectHub", hubId),
+    authenticateHub: (hubId) => ipc.invoke("admin:authenticateHub", hubId),
+    clearHubSession: (hubId) => ipc.invoke("admin:clearHubSession", hubId),
+    updateHubTransport: (input) => ipc.invoke("admin:updateHubTransport", input),
     openNewWindow: (hubId) => ipc.invoke("admin:openNewWindow", hubId),
     setHubToken: (input) => ipc.invoke("admin:setHubToken", input),
     deleteHubToken: (hubId) => ipc.invoke("admin:deleteHubToken", hubId),
@@ -164,6 +167,7 @@ if (isLauncherPage()) {
     revealInFileManager: (absolutePath) => ipc.invoke("host:revealInFileManager", absolutePath),
     openInEditor: (input) => ipc.invoke("host:openInEditor", input),
     openInTerminal: (absolutePath) => ipc.invoke("host:openInTerminal", absolutePath),
+    reauthenticate: () => ipc.invoke("host:reauthenticate"),
   };
 
   contextBridge.exposeInMainWorld(HOST_BRIDGE_GLOBAL_KEY, Object.freeze(hostBridge));

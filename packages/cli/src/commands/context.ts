@@ -278,10 +278,12 @@ export async function fetchNodeServerControlStatus(
 export async function exchangeHubPairingCodeForToken(
   hubHttpBase: string,
   input: { pairingCode: string; nodeId?: string; name?: string },
+  extraHeaders?: Record<string, string>,
 ): Promise<ExchangeHubPairingCodeResult> {
   const res = await fetch(`${hubHttpBase}/api/nodes/pair-exchange`, {
     method: "POST",
     headers: {
+      ...(extraHeaders ?? {}),
       "Content-Type": "application/json",
       Accept: "application/json",
     },
@@ -338,8 +340,12 @@ export async function fetchDaemonAuthStatus(
   }
 }
 
-export async function preflightHubAuth(hubHttpBase: string, token?: string): Promise<void> {
-  const headers: Record<string, string> = { Accept: "application/json" };
+export async function preflightHubAuth(
+  hubHttpBase: string,
+  token?: string,
+  extraHeaders?: Record<string, string>,
+): Promise<void> {
+  const headers: Record<string, string> = { ...(extraHeaders ?? {}), Accept: "application/json" };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
@@ -358,7 +364,16 @@ export async function preflightHubAuth(hubHttpBase: string, token?: string): Pro
   if (!res.ok) {
     return;
   }
-  const status = (await res.json()) as { authRequired?: boolean; authenticated?: boolean };
+  const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+  if (ct.includes("text/html")) {
+    throw new Error(
+      `Hub at ${hubHttpBase} returned an HTML login page instead of JSON. Pass --header "Name: Value" (e.g. Cloudflare Access Service Token headers) or connect via a direct LAN/Tailscale URL.`,
+    );
+  }
+  const status = (await res.json().catch(() => ({}))) as {
+    authRequired?: boolean;
+    authenticated?: boolean;
+  };
   if (status.authRequired && !status.authenticated) {
     if (!token) {
       throw new Error(
@@ -382,10 +397,14 @@ export async function isNodeOnlineOnHub(
   hubHttpBase: string,
   nodeId: string,
   token?: string,
-  options?: { expectedVersion?: string },
+  options?: { expectedVersion?: string; extraHeaders?: Record<string, string> },
 ): Promise<boolean> {
   try {
-    const client = new VaelHttpClient({ baseUrl: hubHttpBase, authToken: token });
+    const client = new VaelHttpClient({
+      baseUrl: hubHttpBase,
+      authToken: token,
+      extraHeaders: options?.extraHeaders,
+    });
     const { nodes } = await client.request<{ nodes: NodeRecord[] }>("GET", "/api/nodes");
     const matched = nodes.find((n) => n.id === nodeId && n.status === "online");
     if (!matched) return false;

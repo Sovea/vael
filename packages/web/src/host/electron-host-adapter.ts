@@ -146,6 +146,13 @@ export function createElectronHostAdapter(injected: HostBridge): HostBridge {
             injected.openHubSwitcher ? injected.openHubSwitcher() : Promise.resolve(),
         }
       : {}),
+
+    ...(typeof injected.reauthenticate === "function"
+      ? {
+          reauthenticate: () =>
+            injected.reauthenticate ? injected.reauthenticate() : Promise.resolve(false),
+        }
+      : {}),
   };
 
   return adapter;

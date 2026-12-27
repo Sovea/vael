@@ -34,6 +34,7 @@ import { getRendererDevUrl } from "./runtime/dev-server.js";
 import { downloadHubBundle, pushHubHandoffViaLocalHub } from "./runtime/hub-migration-client.js";
 import { DesktopConfigStore, LOCAL_HUB_ID } from "./runtime/hub-persistence.js";
 import { probeHubHealth, probeLocalHub } from "./runtime/hub-probe.js";
+import { HubSessionManager } from "./runtime/hub-session-manager.js";
 import { locateSidecarRuntime } from "./runtime/sidecar-locator.js";
 import { SidecarSupervisor } from "./runtime/sidecar-supervisor.js";
 import { CertTrustStore } from "./security/cert-trust-store.js";
@@ -41,6 +42,7 @@ import { HubKeychainStore } from "./security/keychain-store.js";
 import { OriginAuthorizer } from "./security/origin-authorizer.js";
 import { createDesktopStores } from "./stores/index.js";
 import { DesktopTrayManager } from "./tray/index.js";
+import { openHubAuthWindow } from "./windows/auth-window.js";
 import { DesktopWindowManager } from "./windows/window-manager.js";
 
 const DEFAULT_GLOBAL_SHORTCUT = "CommandOrControl+Shift+V";
@@ -171,10 +173,43 @@ app.whenReady().then(async () => {
   const keychainStore = new HubKeychainStore(userDataDir, safeStorage);
   const certTrustStore = new CertTrustStore(userDataDir);
 
-  const initialHubs = persisted.hubs.map((hub) => ({
-    ...hub,
-    hasStoredToken: keychainStore.hasHubToken(hub.id),
-  }));
+  const initialHubs = persisted.hubs.map((hub) => {
+    const proxyHeaderNames = keychainStore.getHubProxyHeaderNames(hub.id);
+    return {
+      ...hub,
+      hasStoredToken: keychainStore.hasHubToken(hub.id),
+      hasProxyHeaders: proxyHeaderNames.length > 0,
+      proxyHeaderNames,
+    };
+  });
+
+  const sessionManager = new HubSessionManager({
+    getHubProxyHeaders: (hubId) => keychainStore.getHubProxyHeaders(hubId),
+  });
+  for (const hub of initialHubs) {
+    sessionManager.syncHubHeaders(hub.id, hub.url);
+  }
+
+  const probeHubViaSession = (url: string, signal?: AbortSignal, hubId?: string) => {
+    const matchedHub =
+      (hubId
+        ? storesRef?.hubsStore.getState().hubs.find((h) => h.id === hubId)
+        : storesRef?.hubsStore
+            .getState()
+            .hubs.find((h) => extractOrigin(h.url) === extractOrigin(url))) ?? undefined;
+    const effectiveHubId = hubId ?? matchedHub?.id;
+    const fetchFn = sessionManager.createFetchForHub(effectiveHubId, matchedHub?.url ?? url);
+    const headers = effectiveHubId
+      ? (keychainStore.getHubProxyHeaders(effectiveHubId) ?? undefined)
+      : undefined;
+    return probeHubHealth(url, { signal, fetchFn, headers });
+  };
+
+  const probeLocalViaSession = (signal?: AbortSignal) =>
+    probeLocalHub({
+      signal,
+      fetchFn: sessionManager.createFetchForHub(LOCAL_HUB_ID),
+    });
 
   const sidecarPaths = locateSidecarRuntime({
     resourcesPath: process.resourcesPath,
@@ -182,6 +217,8 @@ app.whenReady().then(async () => {
   });
   const sidecarSupervisor = new SidecarSupervisor({
     sidecar: sidecarPaths,
+    probeLocalFn: probeLocalViaSession,
+    probeHubFn: (url, signal) => probeHubViaSession(url, signal),
   });
 
   let storesRef: ReturnType<typeof createDesktopStores> | null = null;
@@ -225,6 +262,37 @@ app.whenReady().then(async () => {
   let ipcRef: MainService<DesktopIpcSchema> | null = null;
   const preloadPath = path.resolve(import.meta.dirname, "../preload/index.cjs");
 
+  const activeAuthRequests = new Map<
+    string,
+    Promise<{ authenticated: boolean; probe?: import("../common/types.js").HubProbeResult }>
+  >();
+
+  const authenticateHubInteractive = (
+    hub: import("../common/types.js").DesktopHubEntry,
+    parentWebContentsId?: number,
+  ) => {
+    const existing = activeAuthRequests.get(hub.id);
+    if (existing) return existing;
+
+    sessionManager.syncHubHeaders(hub.id, hub.url);
+    const parent =
+      parentWebContentsId !== undefined
+        ? windowManager.getWindowByWebContentsId(parentWebContentsId)
+        : (windowManager.getPrimaryWindow()?.window ?? null);
+
+    const promise = openHubAuthWindow({
+      hub,
+      partition: sessionManager.getPartitionForHub(hub.id),
+      parent,
+      probeHub: (url, id) => probeHubViaSession(url, undefined, id ?? hub.id),
+    }).finally(() => {
+      activeAuthRequests.delete(hub.id);
+    });
+
+    activeAuthRequests.set(hub.id, promise);
+    return promise;
+  };
+
   const windowManager = new DesktopWindowManager({
     preloadPath,
     authorizer,
@@ -235,6 +303,18 @@ app.whenReady().then(async () => {
       return ipcRef;
     },
     isQuitting: () => isQuitting,
+    onPrepareHubSession: (hub) => {
+      sessionManager.syncHubHeaders(hub.id, hub.url);
+    },
+    onHubAuthRedirect: (webContentsId, hubId) => {
+      const hub = stores.hubsStore.getState().hubs.find((h) => h.id === hubId);
+      if (!hub) return;
+      void authenticateHubInteractive(hub, webContentsId).then((res) => {
+        if (res.authenticated) {
+          void windowManager.connectWindowToHub(webContentsId, hub);
+        }
+      });
+    },
   });
 
   const ipc = createService<DesktopIpcSchema>({
@@ -279,12 +359,52 @@ app.whenReady().then(async () => {
     callback(false);
   });
 
+  // mTLS client certificate selection for registered Hubs (e.g. Cloudflare mTLS, Nginx client_auth)
+  app.on("select-client-certificate", (event, _webContents, url, list, callback) => {
+    const origin = extractOrigin(url);
+    if (!origin || !getTrustedHubOrigins().has(origin) || list.length === 0) {
+      return;
+    }
+    event.preventDefault();
+    callback(list[0]);
+  });
+
+  // HTTP Basic Auth / 407 Proxy Auth: automatically supply Keychain Basic credentials if configured
+  // for a registered Hub so Nginx/Caddy `auth_basic` works seamlessly.
+  app.on("login", (event, _webContents, details, authInfo, callback) => {
+    if (authInfo.isProxy) return;
+    const origin = extractOrigin(details.url);
+    if (!origin) return;
+    const matchedHub = stores.hubsStore
+      .getState()
+      .hubs.find((h) => extractOrigin(h.url) === origin);
+    if (!matchedHub) return;
+    const headers = keychainStore.getHubProxyHeaders(matchedHub.id);
+    if (!headers) return;
+    const authHeader = Object.entries(headers).find(
+      ([k]) => k.toLowerCase() === "authorization",
+    )?.[1];
+    if (!authHeader || !/^Basic\s+/i.test(authHeader)) return;
+    try {
+      const decoded = Buffer.from(authHeader.replace(/^Basic\s+/i, "").trim(), "base64").toString(
+        "utf8",
+      );
+      const colonIdx = decoded.indexOf(":");
+      if (colonIdx > 0) {
+        event.preventDefault();
+        callback(decoded.slice(0, colonIdx), decoded.slice(colonIdx + 1));
+      }
+    } catch {
+      // Fall through to default Electron login handling
+    }
+  });
+
   const runLocalProbe = async () => {
     stores.runtimeStore.actions.updateLocalProbe({
       localHubStatus: "probing",
       lastError: null,
     });
-    const probe = await probeLocalHub();
+    const probe = await probeLocalViaSession();
     applyLocalProbeToStores(
       stores,
       probe,
@@ -305,8 +425,15 @@ app.whenReady().then(async () => {
   registerDesktopIpcHandlers({
     ipc,
     stores,
-    probeHub: (url, signal) => probeHubHealth(url, { signal }),
-    probeLocal: (signal) => probeLocalHub({ signal }),
+    probeHub: (url, signal, hubId) => probeHubViaSession(url, signal, hubId),
+    probeLocal: (signal) => probeLocalViaSession(signal),
+    authenticateHub: (hub, webContentsId) => authenticateHubInteractive(hub, webContentsId),
+    clearHubSession: (hubId) => sessionManager.clearHubSession(hubId),
+    disposeHubSession: (hubId) => sessionManager.disposeHub(hubId),
+    setHubProxyHeaders: (hubId, headers) => keychainStore.setHubProxyHeaders(hubId, headers),
+    deleteHubProxyHeaders: (hubId) => keychainStore.deleteHubProxyHeaders(hubId),
+    syncHubSessionHeaders: (hubId, hubUrl) => sessionManager.syncHubHeaders(hubId, hubUrl),
+    getHubIdForWindow: (webContentsId) => windowManager.getHubIdByWebContentsId(webContentsId),
     getManagedServer: () => sidecarSupervisor.getManagedServer(),
     getManagedNode: () => sidecarSupervisor.getManagedNode(),
     startLocalHub: (input, signal) =>
@@ -317,14 +444,21 @@ app.whenReady().then(async () => {
       }),
     stopLocalHub: () => sidecarSupervisor.stopManagedServer(),
     upgradeLocalService: () => sidecarSupervisor.upgradeExternalLocalService(),
-    enableLocalNodeForHub: (hub, input, signal) =>
-      sidecarSupervisor.startManagedNodeForHub({
-        hubUrl: hub.url,
+    enableLocalNodeForHub: (hub, input, signal) => {
+      const targetNodeUrl = hub.nodeUrl?.trim() || hub.url;
+      const proxyHeaders = hub.nodeUrl?.trim()
+        ? undefined
+        : (keychainStore.getHubProxyHeaders(hub.id) ?? undefined);
+      return sidecarSupervisor.startManagedNodeForHub({
+        hubUrl: targetNodeUrl,
         pairingCode: input.pairingCode,
         hubToken: input.hubToken ?? keychainStore.getHubToken(hub.id) ?? undefined,
+        proxyHeaders,
+        fetchFn: sessionManager.createFetchForHub(hub.id, targetNodeUrl),
         keepAliveOnQuit: stores.prefsStore.getState().keepLocalServiceOnQuit,
         signal,
-      }),
+      });
+    },
     disableLocalNode: () => sidecarSupervisor.stopManagedNode(),
     openNewWindow: openNewWindowForHub,
     setHubToken: (hubId, token) => keychainStore.setHubToken(hubId, token),
@@ -364,6 +498,7 @@ app.whenReady().then(async () => {
       const localHubUrl = stores.runtimeStore.getState().localHubUrl;
       const exported = await downloadHubBundle(localHubUrl, {
         token: keychainStore.getHubToken(LOCAL_HUB_ID) ?? undefined,
+        fetchFn: sessionManager.createFetchForHub(LOCAL_HUB_ID, localHubUrl),
         signal,
       });
       const parent = windowManager.getWindowByWebContentsId(webContentsId);
@@ -396,11 +531,12 @@ app.whenReady().then(async () => {
     migrateLocalHubToRemote: async (targetHub, input, signal) => {
       const localHubUrl = stores.runtimeStore.getState().localHubUrl;
       const pushed = await pushHubHandoffViaLocalHub(localHubUrl, {
-        targetUrl: targetHub.url,
+        targetUrl: targetHub.nodeUrl?.trim() || targetHub.url,
         localToken: keychainStore.getHubToken(LOCAL_HUB_ID) ?? undefined,
         targetAuthToken: keychainStore.getHubToken(targetHub.id) ?? undefined,
         handoffCode: input.handoffCode,
         force: input.force ?? true,
+        fetchFn: sessionManager.createFetchForHub(LOCAL_HUB_ID, localHubUrl),
         signal,
       });
 
@@ -421,9 +557,15 @@ app.whenReady().then(async () => {
       let autoReattachedNode = false;
       if (ownedLocalServer && pushed.reloaded && input.autoReattachNode !== false) {
         try {
+          const targetNodeUrl = targetHub.nodeUrl?.trim() || pushed.targetUrl;
+          const proxyHeaders = targetHub.nodeUrl?.trim()
+            ? undefined
+            : (keychainStore.getHubProxyHeaders(targetHub.id) ?? undefined);
           const nodeInfo = await sidecarSupervisor.startManagedNodeForHub({
-            hubUrl: pushed.targetUrl,
+            hubUrl: targetNodeUrl,
             pairingCode: pushed.reattachPairingCode,
+            proxyHeaders,
+            fetchFn: sessionManager.createFetchForHub(targetHub.id, targetNodeUrl),
             dataDir: path.join(os.homedir(), BRAND.dataDirName),
             keepAliveOnQuit: stores.prefsStore.getState().keepLocalServiceOnQuit,
             signal,
@@ -572,6 +714,7 @@ app.whenReady().then(async () => {
   });
 
   app.on("window-all-closed", () => {
+    if (windowManager.isSwapping()) return;
     if (process.platform !== "darwin" && !stores.prefsStore.getState().closeToTray) {
       app.quit();
     }

@@ -2,6 +2,7 @@ import {
   type NodeDescriptor,
   type NodeDrainResult,
   type NodeManagedRunSummary,
+  sanitizeCustomHttpHeaders,
   VaelError,
 } from "@vael/shared";
 import WebSocket from "ws";
@@ -43,6 +44,8 @@ export function computeReconnectDelayMs(options: ReconnectDelayOptions): number 
 export interface VaelNodeWsClientOptions extends NodeRpcSessionOptions {
   hubWsUrl: string;
   authToken?: string;
+  /** Optional custom HTTP headers (e.g. Cloudflare Access Service Token) sent on WS handshake. */
+  extraHeaders?: Record<string, string>;
   reconnectDelayMs?: number;
   maxReconnectDelayMs?: number;
   autoReconnect?: boolean;
@@ -54,6 +57,7 @@ export class VaelNodeWsClient {
   readonly descriptor: NodeDescriptor;
   private readonly hubWsUrl: string;
   private readonly authToken?: string;
+  private readonly extraHeaders: Record<string, string>;
   private readonly reconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
   private readonly autoReconnect: boolean;
@@ -77,6 +81,7 @@ export class VaelNodeWsClient {
     this.descriptor = this.session.descriptor;
     this.hubWsUrl = options.hubWsUrl;
     this.authToken = options.authToken;
+    this.extraHeaders = sanitizeCustomHttpHeaders(options.extraHeaders);
     this.reconnectDelayMs = options.reconnectDelayMs ?? DEFAULT_RECONNECT_DELAY_MS;
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? DEFAULT_MAX_RECONNECT_DELAY_MS;
     this.autoReconnect = options.autoReconnect ?? true;
@@ -162,8 +167,15 @@ export class VaelNodeWsClient {
       let settled = false;
       let closed = false;
 
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = { ...this.extraHeaders };
       if (this.authToken) {
+        // Node bearer token takes precedence for Vael Hub auth while preserving proxy headers
+        // such as `CF-Access-Client-Id` / `CF-Access-Client-Secret`.
+        for (const existingKey of Object.keys(headers)) {
+          if (existingKey.toLowerCase() === "authorization") {
+            delete headers[existingKey];
+          }
+        }
         headers.Authorization = `Bearer ${this.authToken}`;
       }
 

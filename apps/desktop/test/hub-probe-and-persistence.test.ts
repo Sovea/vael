@@ -2,6 +2,11 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  hubPartitionName,
+  normalizeHubUrl,
+  sanitizeAuthUserAgent,
+} from "../src/common/utils/window.js";
 import { DesktopConfigStore, LOCAL_HUB_ID } from "../src/main/runtime/hub-persistence.js";
 import { probeHubHealth, probeLocalHub } from "../src/main/runtime/hub-probe.js";
 
@@ -116,5 +121,91 @@ describe("hub-probe and DesktopConfigStore", () => {
     const recovered = store.load();
     expect(recovered.hubs).toHaveLength(1);
     expect(recovered.hubs[0]?.id).toBe(LOCAL_HUB_ID);
+  });
+
+  it("defaults bare public domains to HTTPS while keeping localhost/IP/ports on HTTP", () => {
+    expect(normalizeHubUrl("vael-cael.sovea.top")).toBe("https://vael-cael.sovea.top");
+    expect(normalizeHubUrl("mac-mini.ts.net")).toBe("https://mac-mini.ts.net");
+    expect(normalizeHubUrl("localhost:7420")).toBe("http://localhost:7420");
+    expect(normalizeHubUrl("127.0.0.1:7420")).toBe("http://127.0.0.1:7420");
+    expect(normalizeHubUrl("192.168.1.20")).toBe("http://192.168.1.20");
+    expect(normalizeHubUrl("mac-mini.local")).toBe("http://mac-mini.local");
+    expect(normalizeHubUrl("example.com:7420")).toBe("http://example.com:7420");
+    expect(normalizeHubUrl("http://vael-cael.sovea.top")).toBe("http://vael-cael.sovea.top");
+    expect(hubPartitionName("hub_abc-123")).toBe("persist:vael-hub-hub_abc-123");
+    expect(
+      sanitizeAuthUserAgent(
+        "Mozilla/5.0 Chrome/134.0.0.0 Electron/43.0.0 Vael/0.1.0 Safari/537.36",
+      ),
+    ).toBe("Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36");
+  });
+
+  it("classifies Cloudflare Access / SSO HTML redirects, HTTP Basic 401, WAF 403, and TLS errors without JSON parse crashes", async () => {
+    // 1. Cross-origin SSO redirect returning 200 text/html (Cloudflare Access / Authelia / Authentik)
+    const cfFetch: typeof fetch = async () => {
+      const res = new Response("<!DOCTYPE html><html><title>Sign in</title></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+      Object.defineProperty(res, "url", {
+        value: "https://team.cloudflareaccess.com/cdn-cgi/access/login/vael-cael.sovea.top",
+      });
+      return res;
+    };
+    const cfProbe = await probeHubHealth("https://vael-cael.sovea.top", { fetchFn: cfFetch });
+    expect(cfProbe.reachable).toBe(false);
+    expect(cfProbe.status).toBe("auth_required");
+    expect(cfProbe.authRequired).toBe(true);
+    expect(cfProbe.authHint).toBe("sso_redirect");
+    expect(cfProbe.error).not.toMatch(/Unexpected token/i);
+
+    // 2. HTTP Basic Auth (401 WWW-Authenticate: Basic)
+    const basicFetch: typeof fetch = async () =>
+      new Response("Unauthorized", {
+        status: 401,
+        headers: { "WWW-Authenticate": 'Basic realm="Vael"' },
+      });
+    const basicProbe = await probeHubHealth("https://vael.example.com", { fetchFn: basicFetch });
+    expect(basicProbe.status).toBe("auth_required");
+    expect(basicProbe.authHint).toBe("http_basic");
+    expect(basicProbe.httpStatus).toBe(401);
+
+    // 3. Cloudflare Managed Challenge / WAF 403
+    const wafFetch: typeof fetch = async () =>
+      new Response("<!DOCTYPE html><html>Just a moment...</html>", {
+        status: 403,
+        headers: { "Content-Type": "text/html", "cf-mitigated": "challenge" },
+      });
+    const wafProbe = await probeHubHealth("https://vael.example.com", { fetchFn: wafFetch });
+    expect(wafProbe.status).toBe("auth_required");
+    expect(wafProbe.authHint).toBe("waf_or_forbidden");
+
+    // 4. Same-host http -> https upgrade recorded in resolvedUrl
+    const upgradeFetch: typeof fetch = async (_input, init) => {
+      const hdrs = init?.headers as Record<string, string> | undefined;
+      expect(hdrs?.["CF-Access-Client-Id"]).toBe("id.access");
+      const res = new Response(
+        JSON.stringify({ ok: true, appVersion: "0.6.0", mode: "hub-only" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+      Object.defineProperty(res, "url", { value: "https://vael-cael.sovea.top/health" });
+      return res;
+    };
+    const upgraded = await probeHubHealth("http://vael-cael.sovea.top", {
+      fetchFn: upgradeFetch,
+      headers: { "CF-Access-Client-Id": "id.access" },
+    });
+    expect(upgraded.reachable).toBe(true);
+    expect(upgraded.status).toBe("ready");
+    expect(upgraded.resolvedUrl).toBe("https://vael-cael.sovea.top");
+    expect(upgraded.tlsEnabled).toBe(true);
+
+    // 5. Untrusted self-signed certificate
+    const tlsFetch: typeof fetch = async () => {
+      throw new Error("net::ERR_CERT_AUTHORITY_INVALID");
+    };
+    const tlsProbe = await probeHubHealth("https://192.168.1.50:7420", { fetchFn: tlsFetch });
+    expect(tlsProbe.status).toBe("tls_untrusted");
+    expect(tlsProbe.authRequired).toBe(false);
   });
 });

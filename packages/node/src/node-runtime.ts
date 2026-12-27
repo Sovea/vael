@@ -1,7 +1,7 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { BRAND, DEFAULT_NODE_LISTEN_PORT } from "@vael/shared";
+import { BRAND, DEFAULT_NODE_LISTEN_PORT, sanitizeCustomHttpHeaders } from "@vael/shared";
 import { hardenSecretPath } from "./platform/fs-security.js";
 
 export type NodeRuntimeMode = "join" | "serve";
@@ -26,6 +26,7 @@ export interface PersistedNodeConfig {
   tags: string[];
   sshHost: string | null;
   authToken?: string;
+  extraHeaders?: Record<string, string>;
   updatedAt: number;
 }
 
@@ -139,6 +140,14 @@ export async function readNodeConfig(dataDir: string): Promise<PersistedNodeConf
         typeof parsed.authToken === "string" && parsed.authToken.trim().length > 0
           ? parsed.authToken.trim()
           : undefined,
+      ...(parsed.extraHeaders &&
+      typeof parsed.extraHeaders === "object" &&
+      !Array.isArray(parsed.extraHeaders)
+        ? (() => {
+            const clean = sanitizeCustomHttpHeaders(parsed.extraHeaders as Record<string, unknown>);
+            return Object.keys(clean).length > 0 ? { extraHeaders: clean } : {};
+          })()
+        : {}),
       updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
     };
   } catch {

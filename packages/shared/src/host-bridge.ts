@@ -85,6 +85,8 @@ export interface HostBridge {
   openInEditor?(input: HostOpenInEditorInput): Promise<void>;
   openInTerminal?(absolutePath: string): Promise<void>;
   openHubSwitcher?(): Promise<void>;
+  /** Triggers an isolated sign-in flow when an auth reverse proxy expires mid-session. */
+  reauthenticate?(): Promise<boolean>;
 }
 
 const VALID_HOST_KINDS = new Set<string>(["web", "electron"]);

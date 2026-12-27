@@ -16,7 +16,14 @@ import {
   writeNodePidFile,
 } from "@vael/node";
 import type { NodeRecord } from "@vael/shared";
-import { BRAND, DEFAULT_NODE_LISTEN_PORT, parsePairingInput, readBrandEnv } from "@vael/shared";
+import {
+  BRAND,
+  DEFAULT_NODE_LISTEN_PORT,
+  parseHttpHeaderEntry,
+  parsePairingInput,
+  readBrandEnv,
+  sanitizeCustomHttpHeaders,
+} from "@vael/shared";
 import type { Command } from "commander";
 import {
   assertPostRestartHealth,
@@ -425,6 +432,12 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
     )
     .option("--token <token>", "Hub bearer token (legacy; prefer --code)")
     .option(
+      "-H, --header <header>",
+      "Custom HTTP header for authenticating proxies (repeatable, e.g. 'CF-Access-Client-Id: ...')",
+      (val: string, prev: string[]) => [...prev, val],
+      [] as string[],
+    )
+    .option(
       "--foreground",
       "Stay attached in the foreground instead of running in background",
       false,
@@ -445,6 +458,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
           sshHost?: string;
           code?: string;
           token?: string;
+          header: string[];
           foreground: boolean;
           autostart: boolean;
           dataDir: string;
@@ -454,6 +468,13 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
         const hubWsUrl = normalizeHubWsUrl(hubUrl);
         const hubHttpBase = wsUrlToHttpBase(hubWsUrl);
         const existingCfg = await readNodeConfig(opts.dataDir);
+        const parsedExtraHeaders: Record<string, string> = {};
+        for (const rawHeader of opts.header ?? []) {
+          const [hName, hVal] = parseHttpHeaderEntry(rawHeader);
+          parsedExtraHeaders[hName] = hVal;
+        }
+        const effectiveHeaders = sanitizeCustomHttpHeaders(parsedExtraHeaders);
+        const hasExtraHeaders = Object.keys(effectiveHeaders).length > 0;
         let nodeId =
           opts.id ??
           existingCfg?.nodeId ??
@@ -469,17 +490,25 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
         let effectiveToken: string | undefined;
         let usedPairingCode = false;
         if (opts.code?.trim()) {
-          const exchanged = await exchangeHubPairingCodeForToken(hubHttpBase, {
-            pairingCode: opts.code.trim(),
-            nodeId,
-            name: opts.name,
-          });
+          const exchanged = await exchangeHubPairingCodeForToken(
+            hubHttpBase,
+            {
+              pairingCode: opts.code.trim(),
+              nodeId,
+              name: opts.name,
+            },
+            hasExtraHeaders ? effectiveHeaders : undefined,
+          );
           nodeId = exchanged.nodeId;
           effectiveToken = exchanged.nodeToken;
           usedPairingCode = true;
         } else {
           effectiveToken = opts.token?.trim() || globalOpts.token?.trim() || undefined;
-          await preflightHubAuth(hubHttpBase, effectiveToken);
+          await preflightHubAuth(
+            hubHttpBase,
+            effectiveToken,
+            hasExtraHeaders ? effectiveHeaders : undefined,
+          );
         }
 
         const configPath = await writeNodeConfig(opts.dataDir, {
@@ -490,6 +519,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
           tags,
           sshHost: opts.sshHost ?? null,
           authToken: effectiveToken,
+          ...(hasExtraHeaders ? { extraHeaders: effectiveHeaders } : {}),
           updatedAt: Date.now(),
         });
 
@@ -515,6 +545,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
             tags,
             hubWsUrl,
             authToken: effectiveToken,
+            ...(hasExtraHeaders ? { extraHeaders: effectiveHeaders } : {}),
             autoReconnect: true,
             keepProcessAlive: true,
           });
@@ -539,7 +570,10 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
           autostart: opts.autostart,
           waitReady: usedPairingCode
             ? undefined
-            : () => isNodeOnlineOnHub(hubHttpBase, nodeId, effectiveToken),
+            : () =>
+                isNodeOnlineOnHub(hubHttpBase, nodeId, effectiveToken, {
+                  extraHeaders: hasExtraHeaders ? effectiveHeaders : undefined,
+                }),
         });
         printOutput(
           {
@@ -687,6 +721,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
           tags: cfg.tags,
           hubWsUrl,
           authToken: cfg.authToken,
+          ...(cfg.extraHeaders ? { extraHeaders: cfg.extraHeaders } : {}),
           autoReconnect: true,
           keepProcessAlive: true,
         });
@@ -704,7 +739,10 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
       const started = await startManagedProcess(spec, {
         autostart: opts.autostart,
-        waitReady: () => isNodeOnlineOnHub(hubHttpBase, cfg.nodeId, cfg.authToken),
+        waitReady: () =>
+          isNodeOnlineOnHub(hubHttpBase, cfg.nodeId, cfg.authToken, {
+            extraHeaders: cfg.extraHeaders,
+          }),
       });
       printOutput(
         {

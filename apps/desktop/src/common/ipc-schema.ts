@@ -5,6 +5,7 @@ import type {
 } from "@vael/shared";
 import type {
   AddHubInput,
+  AuthenticateHubResult,
   DesktopHubEntry,
   EnableLocalNodeForHubInput,
   ExportHubBundleUiResult,
@@ -13,6 +14,7 @@ import type {
   MigrateHubToRemoteResult,
   SetHubTokenInput,
   StartLocalHubInput,
+  UpdateHubTransportInput,
   UpgradeLocalServiceResult,
 } from "./types.js";
 
@@ -26,7 +28,7 @@ import type {
 export interface DesktopIpcSchema {
   main: {
     requests: {
-      "admin:probeHub": (url: string) => HubProbeResult;
+      "admin:probeHub": (url: string, hubId?: string) => HubProbeResult;
       "admin:probeLocalHub": () => HubProbeResult;
       "admin:startLocalHub": (input: StartLocalHubInput) => void;
       "admin:stopLocalHub": () => void;
@@ -36,6 +38,9 @@ export interface DesktopIpcSchema {
       "admin:addHub": (input: AddHubInput) => DesktopHubEntry;
       "admin:removeHub": (hubId: string) => void;
       "admin:connectHub": (hubId: string) => void;
+      "admin:authenticateHub": (hubId: string) => AuthenticateHubResult;
+      "admin:clearHubSession": (hubId: string) => void;
+      "admin:updateHubTransport": (input: UpdateHubTransportInput) => DesktopHubEntry;
       "admin:openNewWindow": (hubId?: string) => void;
       "admin:setHubToken": (input: SetHubTokenInput) => void;
       "admin:deleteHubToken": (hubId: string) => void;
@@ -53,6 +58,7 @@ export interface DesktopIpcSchema {
       "host:revealInFileManager": (absolutePath: string) => void;
       "host:openInEditor": (input: HostOpenInEditorInput) => void;
       "host:openInTerminal": (absolutePath: string) => void;
+      "host:reauthenticate": () => boolean;
     };
   };
   renderers: {
@@ -79,6 +85,7 @@ export const HUB_ALLOWED_IPC_CHANNELS: ReadonlySet<string> = new Set([
   "host:revealInFileManager",
   "host:openInEditor",
   "host:openInTerminal",
+  "host:reauthenticate",
 ]);
 
 export const ADMIN_ONLY_IPC_CHANNELS: ReadonlySet<string> = new Set([
@@ -92,6 +99,9 @@ export const ADMIN_ONLY_IPC_CHANNELS: ReadonlySet<string> = new Set([
   "admin:addHub",
   "admin:removeHub",
   "admin:connectHub",
+  "admin:authenticateHub",
+  "admin:clearHubSession",
+  "admin:updateHubTransport",
   "admin:openNewWindow",
   "admin:setHubToken",
   "admin:deleteHubToken",
