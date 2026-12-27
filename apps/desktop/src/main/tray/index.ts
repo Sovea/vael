@@ -1,8 +1,7 @@
-import { existsSync } from "node:fs";
-import path from "node:path";
 import { BRAND } from "@vael/shared";
 import { app, Menu, nativeImage, Tray } from "electron";
 import type { DesktopStores } from "../stores/index.js";
+import { loadTrayNativeImage, resolveTrayIconCandidate } from "./tray-icon.js";
 
 export interface DesktopTrayOptions {
   readonly stores: DesktopStores;
@@ -14,19 +13,8 @@ export interface DesktopTrayOptions {
 }
 
 function resolveTrayIcon() {
-  const candidates = [
-    path.resolve(app.getAppPath(), "../../packages/web/public/icons/icon-192.png"),
-    path.resolve(app.getAppPath(), "dist/renderer/icon-192.png"),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      const img = nativeImage.createFromPath(candidate);
-      if (!img.isEmpty()) {
-        return img.resize({ width: 18, height: 18 });
-      }
-    }
-  }
-  return nativeImage.createEmpty();
+  const candidate = resolveTrayIconCandidate({ appPath: app.getAppPath() });
+  return loadTrayNativeImage(candidate, nativeImage);
 }
 
 export class DesktopTrayManager {

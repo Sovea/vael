@@ -47,8 +47,24 @@ function loadBrand() {
   return { name, cli, reverseDomain, pairScheme, iconsDir };
 }
 
+export function resolveDesktopAppIcons(iconsDir) {
+  const pickFirst = (candidates) => {
+    for (const filename of candidates) {
+      const fullPath = path.join(iconsDir, filename);
+      if (existsSync(fullPath)) return fullPath;
+    }
+    return undefined;
+  };
+
+  return {
+    // Prefer prebuilt .icns or native 1024px Retina squircle master before falling back to 512px.
+    mac: pickFirst(["icon.icns", "icon-macos-1024.png", "icon-512.png"]),
+    win: pickFirst(["icon.ico", "icon-512.png", "icon-macos-1024.png"]),
+  };
+}
+
 const brand = loadBrand();
-const iconPngPath = path.join(brand.iconsDir, "icon-512.png");
+const appIcons = resolveDesktopAppIcons(brand.iconsDir);
 const sidecarDir = path.join(import.meta.dirname, "resources/sidecar");
 
 /** @type {import('electron-builder').Configuration} */
@@ -79,14 +95,14 @@ const config = {
   ],
   mac: {
     category: "public.app-category.developer-tools",
-    icon: existsSync(iconPngPath) ? iconPngPath : undefined,
+    icon: appIcons.mac,
     target: [
       { target: "dmg", arch: ["arm64", "x64"] },
       { target: "zip", arch: ["arm64", "x64"] },
     ],
   },
   win: {
-    icon: existsSync(iconPngPath) ? iconPngPath : undefined,
+    icon: appIcons.win,
     target: [{ target: "nsis", arch: ["x64"] }],
   },
   nsis: {

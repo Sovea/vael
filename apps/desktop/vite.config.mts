@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { type BrandConfig, type BrandConfigInput, resolveBrandConfig } from "@vael/shared";
 import react from "@vitejs/plugin-react";
@@ -38,30 +38,59 @@ function loadDesktopBuildBrand(): { brand: BrandConfig; brandBaseDir: string | n
   };
 }
 
+const TRAY_ICON_FILENAMES = [
+  "trayTemplate.png",
+  "trayTemplate@2x.png",
+  "icon-192.png",
+  "icon-512.png",
+] as const;
+
+function resolveDesktopBrandIconsDir(brand: BrandConfig, brandBaseDir: string | null): string {
+  const rawDir = brand.iconsDir?.trim();
+  if (rawDir) {
+    const dirs = path.isAbsolute(rawDir)
+      ? [rawDir]
+      : [
+          ...(brandBaseDir ? [path.resolve(brandBaseDir, rawDir)] : []),
+          path.resolve(repoRoot, rawDir),
+        ];
+    for (const dir of dirs) {
+      if (existsSync(dir)) return dir;
+    }
+  }
+  return path.join(repoRoot, "packages/web/public/icons");
+}
+
+function stageDesktopTrayAssets(brand: BrandConfig, brandBaseDir: string | null): void {
+  const sourceDir = resolveDesktopBrandIconsDir(brand, brandBaseDir);
+  const targetDir = path.join(projectRoot, "dist/assets/tray");
+  rmSync(targetDir, { recursive: true, force: true });
+  mkdirSync(targetDir, { recursive: true });
+  for (const filename of TRAY_ICON_FILENAMES) {
+    const src = path.join(sourceDir, filename);
+    if (existsSync(src)) {
+      copyFileSync(src, path.join(targetDir, filename));
+    }
+  }
+}
+
 function resolveDesktopBrandMarkDataUrl(
   brand: BrandConfig,
   brandBaseDir: string | null,
 ): string | null {
   const rawDir = brand.iconsDir?.trim();
   if (!rawDir) return null;
-  const dirs = path.isAbsolute(rawDir)
-    ? [rawDir]
-    : [
-        ...(brandBaseDir ? [path.resolve(brandBaseDir, rawDir)] : []),
-        path.resolve(repoRoot, rawDir),
-      ];
-  for (const dir of dirs) {
-    const svgPath = path.join(dir, "icon.svg");
-    if (existsSync(svgPath)) {
-      const encoded = readFileSync(svgPath).toString("base64");
-      return `data:image/svg+xml;base64,${encoded}`;
-    }
-    for (const pngName of ["icon-512.png", "icon-192.png"]) {
-      const pngPath = path.join(dir, pngName);
-      if (existsSync(pngPath)) {
-        const encoded = readFileSync(pngPath).toString("base64");
-        return `data:image/png;base64,${encoded}`;
-      }
+  const dir = resolveDesktopBrandIconsDir(brand, brandBaseDir);
+  const svgPath = path.join(dir, "icon.svg");
+  if (existsSync(svgPath)) {
+    const encoded = readFileSync(svgPath).toString("base64");
+    return `data:image/svg+xml;base64,${encoded}`;
+  }
+  for (const pngName of ["icon-512.png", "icon-192.png"]) {
+    const pngPath = path.join(dir, pngName);
+    if (existsSync(pngPath)) {
+      const encoded = readFileSync(pngPath).toString("base64");
+      return `data:image/png;base64,${encoded}`;
     }
   }
   return null;
@@ -83,12 +112,25 @@ function desktopBrandHtmlPlugin(): Plugin {
   };
 }
 
+function desktopBrandTrayAssetsPlugin(): Plugin {
+  return {
+    name: "vael-desktop-brand-tray-assets",
+    buildStart() {
+      stageDesktopTrayAssets(brand, brandBaseDir);
+    },
+    closeBundle() {
+      stageDesktopTrayAssets(brand, brandBaseDir);
+    },
+  };
+}
+
 export default defineConfig({
   base: "./",
   define: brandDefines,
   plugins: [
     react(),
     desktopBrandHtmlPlugin(),
+    desktopBrandTrayAssetsPlugin(),
     electron({
       main: {
         entry: path.join(projectRoot, "src/main/index.ts"),
