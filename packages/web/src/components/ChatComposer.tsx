@@ -48,6 +48,10 @@ import * as m from "motion/react-m";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { seedAttachmentBlobUrl, vaelApi } from "../api/client.js";
 import {
+  type AutoCitedAttachmentState,
+  computeAttachmentCitationSync,
+} from "../lib/attachment-citation-sync.js";
+import {
   loadStickySelection,
   resolveComposerConfig,
   type StickySelection,
@@ -905,6 +909,14 @@ export function ChatComposer({
    * premature pruning before `OnChangePlugin` fires.
    */
   const mentionStagedReposRef = useRef<Map<string, "pending_insert" | "synced">>(new Map());
+  /**
+   * Tracks `localId`s of attachments auto-cited on paste (1–2 pasted files) so deleting all inline
+   * citations removes the chip, while a short soft-delete grace buffer preserves Undo / Cut+Paste.
+   */
+  const autoCitedAttachmentsRef = useRef<Map<string, AutoCitedAttachmentState>>(new Map());
+  const softDeletedAttachmentsRef = useRef<
+    Map<string, { item: ComposerAttachmentItem; timerId: number }>
+  >(new Map());
   const promptRef = useRef(prompt);
   promptRef.current = prompt;
   const attachmentsRef = useRef<ComposerAttachmentItem[]>([]);
@@ -917,20 +929,88 @@ export function ChatComposer({
   const maxAttachmentBytes = maxAttachmentSizeMb * 1024 * 1024;
   const maxAttachmentsPerTurn = settings.maxAttachmentsPerTurn ?? 50;
 
-  // Revoke local object URLs on unmount only for ephemeral (non-persisted) composers
+  const finalizeSoftDeletedAttachment = useCallback((localId: string) => {
+    const entry = softDeletedAttachmentsRef.current.get(localId);
+    if (!entry) return;
+    window.clearTimeout(entry.timerId);
+    softDeletedAttachmentsRef.current.delete(localId);
+    autoCitedAttachmentsRef.current.delete(localId);
+
+    pendingUploadQueueRef.current = pendingUploadQueueRef.current.filter(
+      (job) => job.localId !== localId,
+    );
+    const controller = activeUploadControllersRef.current.get(localId);
+    if (controller) {
+      controller.abort();
+      activeUploadControllersRef.current.delete(localId);
+    }
+    if (entry.item.previewUrl) URL.revokeObjectURL(entry.item.previewUrl);
+    deleteComposerRetryFile(localId);
+    if (
+      entry.item.record &&
+      entry.item.record.taskId === null &&
+      entry.item.record.runId === null
+    ) {
+      void vaelApi.discardAttachment(entry.item.record.id).catch(() => {});
+    }
+    queueMicrotask(() => pumpUploadQueueRef.current());
+  }, []);
+
+  const flushSoftDeletedAttachments = useCallback(() => {
+    const entries = Array.from(softDeletedAttachmentsRef.current.values());
+    if (entries.length === 0) return;
+    const discardIds: string[] = [];
+    const removedIds = new Set<string>();
+    for (const entry of entries) {
+      window.clearTimeout(entry.timerId);
+      const { localId } = entry.item;
+      removedIds.add(localId);
+      autoCitedAttachmentsRef.current.delete(localId);
+      const controller = activeUploadControllersRef.current.get(localId);
+      if (controller) {
+        controller.abort();
+        activeUploadControllersRef.current.delete(localId);
+      }
+      if (entry.item.previewUrl) URL.revokeObjectURL(entry.item.previewUrl);
+      deleteComposerRetryFile(localId);
+      if (
+        entry.item.record &&
+        entry.item.record.taskId === null &&
+        entry.item.record.runId === null
+      ) {
+        discardIds.push(entry.item.record.id);
+      }
+    }
+    softDeletedAttachmentsRef.current.clear();
+    pendingUploadQueueRef.current = pendingUploadQueueRef.current.filter(
+      (job) => !removedIds.has(job.localId),
+    );
+    if (discardIds.length === 1 && discardIds[0]) {
+      void vaelApi.discardAttachment(discardIds[0]).catch(() => {});
+    } else if (discardIds.length > 1) {
+      void vaelApi.discardAttachmentsBatch(discardIds).catch(() => {});
+    }
+  }, []);
+
+  // Revoke local object URLs on unmount only for ephemeral (non-persisted) composers,
+  // and flush any pending soft-deleted paste attachments when switching drafts or unmounting.
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      autoCitedAttachmentsRef.current.clear();
+      flushSoftDeletedAttachments();
       if (!draftKey) {
         revokeComposerAttachmentResources(attachmentsRef.current);
       }
     };
-  }, [draftKey]);
+  }, [draftKey, flushSoftDeletedAttachments]);
 
   // Preload existing attachments when editing an earlier turn ("Edit from here")
   useEffect(() => {
     if (!prefillAttachments) return;
+    autoCitedAttachmentsRef.current.clear();
+    flushSoftDeletedAttachments();
     setAttachments((prev) => {
       revokeComposerAttachmentResources(prev);
       return prefillAttachments.map((rec) => ({
@@ -950,7 +1030,12 @@ export function ChatComposer({
       }));
     });
     onPrefillAttachmentsConsumed?.();
-  }, [prefillAttachments, onPrefillAttachmentsConsumed, setAttachments]);
+  }, [
+    prefillAttachments,
+    onPrefillAttachmentsConsumed,
+    setAttachments,
+    flushSoftDeletedAttachments,
+  ]);
 
   const applyAttachmentUpdate = useCallback(
     (updater: (prev: ComposerAttachmentItem[]) => ComposerAttachmentItem[]) => {
@@ -996,6 +1081,22 @@ export function ChatComposer({
         if (attachment.kind === "image" && attachment.mimeType !== "image/svg+xml") {
           seedAttachmentBlobUrl(attachment.id, file);
         }
+        const softEntry = softDeletedAttachmentsRef.current.get(localId);
+        if (softEntry) {
+          softEntry.item = {
+            ...softEntry.item,
+            name: attachment.name,
+            mimeType: attachment.mimeType,
+            sizeBytes: attachment.sizeBytes,
+            kind: attachment.kind,
+            lineCount: attachment.lineCount ?? softEntry.item.lineCount,
+            previewText: attachment.previewText ?? softEntry.item.previewText,
+            status: "ready",
+            progress: 100,
+            record: attachment,
+            error: null,
+          };
+        }
         applyAttachmentUpdate((prev) =>
           prev.map((item) =>
             item.localId === localId
@@ -1030,6 +1131,15 @@ export function ChatComposer({
           (err instanceof Error && err.name === "AbortError");
         if (!isAbort) {
           const message = err instanceof Error ? err.message : "Upload failed";
+          const softEntry = softDeletedAttachmentsRef.current.get(localId);
+          if (softEntry) {
+            softEntry.item = {
+              ...softEntry.item,
+              status: "error",
+              progress: 0,
+              error: message,
+            };
+          }
           applyAttachmentUpdate((prev) =>
             prev.map((item) =>
               item.localId === localId
@@ -1160,6 +1270,7 @@ export function ChatComposer({
       if (source === "paste" && newItems.length <= 2) {
         for (const item of newItems) {
           if (item.status === "error") continue;
+          autoCitedAttachmentsRef.current.set(item.localId, "pending_insert");
           editorRef.current?.insertReferenceAtCursor({
             kind: "attachment",
             raw: `@${item.localId}`,
@@ -1250,6 +1361,12 @@ export function ChatComposer({
       );
       const discardIds: string[] = [];
       for (const target of targets) {
+        autoCitedAttachmentsRef.current.delete(target.localId);
+        const softEntry = softDeletedAttachmentsRef.current.get(target.localId);
+        if (softEntry) {
+          window.clearTimeout(softEntry.timerId);
+          softDeletedAttachmentsRef.current.delete(target.localId);
+        }
         const controller = activeUploadControllersRef.current.get(target.localId);
         if (controller) {
           controller.abort();
@@ -1485,7 +1602,10 @@ export function ChatComposer({
       profiles: enabledProfiles,
       globalSkills,
       slashCommands: activeProvider?.commands ?? [],
-      attachments: attachments.map((a) => ({
+      attachments: [
+        ...attachments,
+        ...Array.from(softDeletedAttachmentsRef.current.values(), (entry) => entry.item),
+      ].map((a) => ({
         id: a.record?.id ?? null,
         localId: a.localId,
         name: a.name,
@@ -1884,6 +2004,93 @@ export function ChatComposer({
       return changed ? next : prev;
     });
   }, [mode, prompt, promptCatalog, setSelectedRepos, setSelectedRepoBases]);
+
+  // Bidirectional cleanup for paste auto-cited attachments: deleting all inline citations removes
+  // the staged chip immediately while keeping a 5s soft-delete buffer so Undo / Cut+Paste restores it.
+  useEffect(() => {
+    const autoCitedMap = autoCitedAttachmentsRef.current;
+    const softDeletedMap = softDeletedAttachmentsRef.current;
+    if (autoCitedMap.size === 0 && softDeletedMap.size === 0) return;
+
+    const plan = computeAttachmentCitationSync({
+      prompt,
+      activeAttachments: attachments.map((a) => ({
+        localId: a.localId,
+        recordId: a.record?.id ?? null,
+      })),
+      autoCitedMap,
+      softDeletedAttachments: Array.from(softDeletedMap.values()).map(({ item }) => ({
+        localId: item.localId,
+        recordId: item.record?.id ?? null,
+      })),
+    });
+
+    for (const localId of plan.pruneTrackedLocalIds) {
+      autoCitedMap.delete(localId);
+    }
+    for (const localId of plan.markSynced) {
+      autoCitedMap.set(localId, "synced");
+    }
+
+    if (plan.softDeleteLocalIds.length > 0) {
+      const toSoftDelete = new Set(plan.softDeleteLocalIds);
+      const matched = attachmentsRef.current.filter((a) => toSoftDelete.has(a.localId));
+      if (matched.length > 0) {
+        for (const item of matched) {
+          autoCitedMap.delete(item.localId);
+          const existing = softDeletedMap.get(item.localId);
+          if (existing) window.clearTimeout(existing.timerId);
+          const timerId = window.setTimeout(() => {
+            finalizeSoftDeletedAttachment(item.localId);
+          }, 5_000);
+          softDeletedMap.set(item.localId, { item, timerId });
+        }
+        setAttachments((prev) => prev.filter((a) => !toSoftDelete.has(a.localId)));
+      }
+    }
+
+    if (plan.restoreLocalIds.length > 0) {
+      const restoredItems: ComposerAttachmentItem[] = [];
+      for (const localId of plan.restoreLocalIds) {
+        const entry = softDeletedMap.get(localId);
+        if (!entry) continue;
+        window.clearTimeout(entry.timerId);
+        softDeletedMap.delete(localId);
+        autoCitedMap.set(localId, "synced");
+        restoredItems.push(entry.item);
+      }
+      if (restoredItems.length > 0) {
+        setAttachments((prev) => {
+          const existingIds = new Set(prev.map((a) => a.localId));
+          const toAdd = restoredItems.filter((item) => !existingIds.has(item.localId));
+          return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
+        });
+        for (const item of restoredItems) {
+          if (item.record && mountedRef.current) {
+            editorRef.current?.replaceReferenceRaw(
+              `@${item.localId}`,
+              `@${item.record.id}`,
+              item.record.name,
+            );
+          } else if (
+            item.status === "queued" &&
+            !activeUploadControllersRef.current.has(item.localId) &&
+            !pendingUploadQueueRef.current.some((job) => job.localId === item.localId)
+          ) {
+            const saved = getComposerRetryFile(item.localId);
+            if (saved) {
+              pendingUploadQueueRef.current.push({
+                localId: item.localId,
+                file: saved.file,
+                source: saved.source,
+              });
+            }
+          }
+        }
+        queueMicrotask(() => pumpUploadQueueRef.current());
+      }
+    }
+  }, [prompt, attachments, setAttachments, finalizeSoftDeletedAttachment]);
 
   const draftRelatedSuggestions = useMemo(() => {
     if (mode !== "draft") return [];
@@ -2372,6 +2579,8 @@ export function ChatComposer({
     const dismissKeyboard = shouldDismissKeyboardOnSubmit(source);
     const clearOptions = { preserveFocus: !dismissKeyboard };
     setTriggerState(null);
+    autoCitedAttachmentsRef.current.clear();
+    flushSoftDeletedAttachments();
 
     if (optimisticClear && draftKey) {
       const targetDraftKey = draftKey;
