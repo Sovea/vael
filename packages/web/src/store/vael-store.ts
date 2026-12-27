@@ -59,6 +59,7 @@ import {
   sanitizeStoredInspectorWidth,
   sanitizeStoredSidebarWidth,
 } from "../lib/pane-sizing.js";
+import { normalizeSettingsTab, type SettingsTab } from "../lib/settings-directory.js";
 import {
   applyResolvedTheme,
   getSystemTheme,
@@ -90,20 +91,12 @@ import {
 } from "./event-snapshots.js";
 import { LiveRunTracker } from "./live-runs.js";
 
-export type SettingsTab = "providers" | "profiles" | "repos" | "nodes" | "general";
+export type { SettingsTab };
 
 export function agentProgressKey(nodeId: string | null | undefined, agentId: string): string {
   return `${nodeId || "default"}::${agentId}`;
 }
-export type NavSection =
-  | "tasks"
-  | "settings"
-  | "providers"
-  | "profiles"
-  | "repos"
-  | "nodes"
-  | "general"
-  | "preferences";
+export type NavSection = "tasks" | "settings" | SettingsTab | "general" | "preferences";
 
 export type DiffDefaultExpand = "auto" | "expanded" | "collapsed";
 export type DiffDefaultStyle = "unified" | "split";
@@ -168,21 +161,6 @@ export interface TimelineFocusTarget {
 const UI_PREFS_STORAGE_KEY = "vael.uiPreferences.v1";
 const INSPECTOR_TABS_STORAGE_KEY = "vael.inspectorTabs.v1";
 const LAST_ROUTE_STORAGE_KEY = "vael.lastRoute.v1";
-const VALID_SETTINGS_TABS = new Set<SettingsTab>([
-  "providers",
-  "profiles",
-  "repos",
-  "nodes",
-  "general",
-]);
-
-function normalizeSettingsTab(raw: unknown): SettingsTab | null {
-  if (raw === "preferences") return "general";
-  if (typeof raw === "string" && VALID_SETTINGS_TABS.has(raw as SettingsTab)) {
-    return raw as SettingsTab;
-  }
-  return null;
-}
 const VALID_TOOLS = new Set<InspectorToolId>([
   "diff",
   "files",
@@ -586,6 +564,8 @@ interface VaelStoreState {
   palettePreference: PalettePreference;
   nav: NavSection;
   settingsTab: SettingsTab;
+  focusedSettingId: string | null;
+  focusedSettingSeq: number;
   selectedTaskId: string | null;
   draftMode: boolean;
   draftSeedRepos: string[];
@@ -653,8 +633,13 @@ interface VaelStoreState {
   setNav: (nav: NavSection) => void;
   openSettings: (
     tab?: SettingsTab,
-    options?: { providerNodeId?: string | null; machineNodeId?: string | null },
+    options?: {
+      providerNodeId?: string | null;
+      machineNodeId?: string | null;
+      settingId?: string | null;
+    },
   ) => void;
+  clearFocusedSetting: () => void;
   consumePendingMachineEditNodeId: () => void;
   selectTask: (
     taskId: string | null,
@@ -838,6 +823,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   palettePreference: initialPalettePreference,
   nav: initialRoute.nav,
   settingsTab: initialRoute.settingsTab,
+  focusedSettingId: null,
+  focusedSettingSeq: 0,
   selectedTaskId: initialRoute.selectedTaskId,
   draftMode: initialRoute.draftMode,
   draftSeedRepos: [],
@@ -1062,15 +1049,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   },
 
   setNav(nav) {
-    if (
-      nav === "providers" ||
-      nav === "profiles" ||
-      nav === "repos" ||
-      nav === "nodes" ||
-      nav === "general" ||
-      nav === "preferences"
-    ) {
-      const resolvedTab: SettingsTab = nav === "preferences" ? "general" : nav;
+    const resolvedTab = normalizeSettingsTab(nav);
+    if (resolvedTab) {
       const next: PersistedRoute = {
         nav: "settings",
         settingsTab: resolvedTab,
@@ -1078,7 +1058,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         draftMode: false,
       };
       syncRoute(next);
-      set({ nav: "settings", settingsTab: resolvedTab });
+      set({ nav: "settings", settingsTab: resolvedTab, focusedSettingId: null });
     } else {
       const curr = get();
       const next: PersistedRoute = {
@@ -1088,7 +1068,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         draftMode: nav === "tasks" ? curr.draftMode : false,
       };
       syncRoute(next);
-      set({ nav });
+      set({ nav, focusedSettingId: null });
     }
   },
 
@@ -1099,11 +1079,15 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       selectedTaskId: get().selectedTaskId,
       draftMode: false,
     });
+    const nextSettingId = options?.settingId ?? null;
+    const nextSeq = nextSettingId ? get().focusedSettingSeq + 1 : get().focusedSettingSeq;
     if (tab === "providers" && options && options.providerNodeId !== undefined) {
       set({
         nav: "settings",
         settingsTab: tab,
         selectedProviderNodeId: options.providerNodeId,
+        focusedSettingId: nextSettingId,
+        focusedSettingSeq: nextSeq,
       });
       void get().refreshAgents(false, options.providerNodeId ?? undefined);
       return;
@@ -1113,10 +1097,21 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         nav: "settings",
         settingsTab: tab,
         pendingMachineEditNodeId: options.machineNodeId,
+        focusedSettingId: nextSettingId,
+        focusedSettingSeq: nextSeq,
       });
       return;
     }
-    set({ nav: "settings", settingsTab: tab });
+    set({
+      nav: "settings",
+      settingsTab: tab,
+      focusedSettingId: nextSettingId,
+      focusedSettingSeq: nextSeq,
+    });
+  },
+
+  clearFocusedSetting() {
+    set({ focusedSettingId: null });
   },
 
   consumePendingMachineEditNodeId() {

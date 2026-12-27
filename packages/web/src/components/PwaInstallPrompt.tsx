@@ -12,6 +12,7 @@ import {
 } from "../lib/pwa.js";
 import generalStyles from "../styles/general.module.css";
 import styles from "../styles/pwa-install.module.css";
+import settingsStyles from "../styles/settings-shell.module.css";
 import ui from "../styles/ui.module.css";
 import { Button, Dialog } from "../ui/index.js";
 
@@ -259,7 +260,13 @@ export function PwaInstallMobileBanner({
   );
 }
 
-export function PwaInstallGeneralRow() {
+export function PwaInstallGeneralRow({
+  settingId,
+  highlighted = false,
+}: {
+  settingId?: string;
+  highlighted?: boolean;
+} = {}) {
   const pwa = usePwaInstall();
   const [guideTarget, setGuideTarget] = useState<PwaGuideTarget | null>(null);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "muted"; text: string } | null>(null);
@@ -281,54 +288,60 @@ export function PwaInstallGeneralRow() {
   }
 
   return (
-    <div className={generalStyles.rowStack}>
-      <div className={generalStyles.rowTop}>
-        <div className={generalStyles.rowCopy}>
-          <div className={ui.row} style={{ gap: 7 }}>
-            <MonitorDown size={14} color="var(--text-muted)" />
-            <strong className={generalStyles.rowTitle}>Desktop &amp; mobile app (PWA)</strong>
+    <div
+      className={settingsStyles.sheetRowStack}
+      data-setting-id={settingId}
+      data-highlighted={highlighted ? "true" : undefined}
+    >
+      <div className={settingsStyles.rowTop}>
+        <div className={settingsStyles.rowCopy}>
+          <div className={settingsStyles.rowTitleLine}>
+            <span className={settingsStyles.rowIcon} aria-hidden="true">
+              <MonitorDown size={14} />
+            </span>
+            <strong className={settingsStyles.rowTitle}>Desktop &amp; mobile app (PWA)</strong>
             {pwa.capability === "installed" && (
               <span className={ui.badge} data-tone="review">
                 Installed
               </span>
             )}
           </div>
-          <span className={generalStyles.rowDesc}>
+          <span className={settingsStyles.rowDesc}>
             Install {BRAND.name} as a standalone app with an integrated desktop titlebar, app
             badges, and direct launch from your Dock, Taskbar, or Home Screen.
           </span>
         </div>
 
-        <div className={ui.row} style={{ gap: 8, flexWrap: "wrap" }}>
+        <div className={settingsStyles.rowControl}>
           {pwa.capability === "installed" ? (
             <span className={ui.badge} data-tone="review">
               <Check size={12} /> Standalone
             </span>
           ) : pwa.capability === "native" ? (
-            <button
-              type="button"
-              className={`${ui.btn} ${ui.btnPrimary}`}
+            <Button
+              variant="primary"
+              size="sm"
               disabled={pwa.installing}
               onClick={() => void handleNativeInstall()}
             >
               <Download size={13} />
               {pwa.installing ? "Installing…" : "Install app"}
-            </button>
+            </Button>
           ) : pwa.capability === "safari-ios" || pwa.capability === "safari-macos" ? (
-            <button
-              type="button"
-              className={ui.btn}
+            <Button
+              variant="default"
+              size="sm"
               onClick={() =>
                 setGuideTarget(pwa.capability === "safari-ios" ? "safari-ios" : "safari-macos")
               }
             >
               <Share size={13} />
               {pwa.capability === "safari-ios" ? "Show steps" : "How to add"}
-            </button>
+            </Button>
           ) : pwa.capability === "insecure" ? (
-            <button type="button" className={ui.btn} disabled>
+            <Button variant="default" size="sm" disabled>
               Requires HTTPS
-            </button>
+            </Button>
           ) : null}
         </div>
       </div>

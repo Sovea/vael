@@ -1,9 +1,11 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { deriveTaskAttention, TASK_ATTENTION_META } from "@vael/shared";
 import {
+  ArrowRightLeft,
   Bot,
   FolderGit2,
   FolderPlus,
+  GitBranch,
   Layers,
   Monitor,
   Moon,
@@ -13,6 +15,7 @@ import {
   Plus,
   Search,
   Server,
+  ShieldCheck,
   SlidersHorizontal,
   Sun,
   Terminal,
@@ -165,12 +168,44 @@ export function CommandPalette({
         run: () => openSettings("nodes"),
       },
       {
-        id: "act:general",
+        id: "act:appearance",
         group: "Actions",
-        title: "Settings: General",
-        hint: "Server version, updates & preferences",
+        title: "Settings: Appearance",
+        hint: "Theme & color palette",
+        icon: <Palette size={14} />,
+        run: () => openSettings("appearance"),
+      },
+      {
+        id: "act:interface",
+        group: "Actions",
+        title: "Settings: Interface",
+        hint: "Shortcuts, diffs, app & push",
         icon: <SlidersHorizontal size={14} />,
-        run: () => openSettings("general"),
+        run: () => openSettings("interface"),
+      },
+      {
+        id: "act:workspace",
+        group: "Actions",
+        title: "Settings: Workspace",
+        hint: "Git worktrees, uploads & AI",
+        icon: <GitBranch size={14} />,
+        run: () => openSettings("workspace"),
+      },
+      {
+        id: "act:system",
+        group: "Actions",
+        title: "Settings: System & Security",
+        hint: "Updates, hub token & TLS",
+        icon: <ShieldCheck size={14} />,
+        run: () => openSettings("system"),
+      },
+      {
+        id: "act:backup",
+        group: "Actions",
+        title: "Settings: Backup & Migration",
+        hint: "Hub handoff & snapshots",
+        icon: <ArrowRightLeft size={14} />,
+        run: () => openSettings("backup"),
       },
       {
         id: "act:theme-system",
@@ -237,7 +272,7 @@ export function CommandPalette({
             const seed = CURATED_PALETTE_PRESETS[palettePreference.id].seed;
             setPalettePreference({ id: "custom", custom: { ...seed } });
           }
-          openSettings("general");
+          openSettings("appearance", { settingId: "appearance-palette" });
         },
       },
     ];

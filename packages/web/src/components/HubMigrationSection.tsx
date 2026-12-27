@@ -25,6 +25,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/general.module.css";
+import settingsStyles from "../styles/settings-shell.module.css";
 import ui from "../styles/ui.module.css";
 import { AlertDialog, Button, Input, SegmentedControl, toast } from "../ui/index.js";
 import { QrScannerPanel, supportsLiveCameraQrScan } from "./QrScannerPanel.js";
@@ -39,7 +40,11 @@ function formatExpiry(ts: number): string {
   }
 }
 
-export function HubMigrationSection() {
+export function HubMigrationSection({
+  highlightedId = null,
+}: {
+  highlightedId?: string | null;
+} = {}) {
   const hubMigrated = useVaelStore((s) => s.hubMigrated);
   const setHubMigrated = useVaelStore((s) => s.setHubMigrated);
   const bootstrap = useVaelStore((s) => s.bootstrap);
@@ -260,19 +265,25 @@ export function HubMigrationSection() {
   return (
     <>
       {/* Seamless Hub Handoff */}
-      <div className={styles.rowStack}>
-        <div className={styles.rowTop}>
-          <div className={styles.rowCopy}>
-            <div className={ui.row} style={{ gap: 7 }}>
-              <ArrowRightLeft size={14} color="var(--text-muted)" />
-              <strong className={styles.rowTitle}>Hub migration &amp; handoff</strong>
+      <div
+        className={settingsStyles.sheetRowStack}
+        data-setting-id="backup-handoff"
+        data-highlighted={highlightedId === "backup-handoff" ? "true" : undefined}
+      >
+        <div className={settingsStyles.rowTop}>
+          <div className={settingsStyles.rowCopy}>
+            <div className={settingsStyles.rowTitleLine}>
+              <span className={settingsStyles.rowIcon} aria-hidden="true">
+                <ArrowRightLeft size={14} />
+              </span>
+              <strong className={settingsStyles.rowTitle}>Hub migration &amp; handoff</strong>
               {activeMigrated && (
                 <span className={ui.badge} data-tone="decision">
                   Migrated
                 </span>
               )}
             </div>
-            <span className={styles.rowDesc}>
+            <span className={settingsStyles.rowDesc}>
               Move this Hub&apos;s tasks, history, repos, and attachments directly to another{" "}
               {BRAND.name} Hub (for example a Mac mini or VPS). If the target machine is already
               paired as a node, its identity and repositories promote seamlessly.
@@ -370,8 +381,8 @@ export function HubMigrationSection() {
           ) : (
             <div className={styles.cliStrip}>
               <span className={styles.cliHint}>
-                On the target Hub, open <strong>Settings → General → Hub migration</strong> and
-                click <strong>Receive here</strong> (or run{" "}
+                On the target Hub, open <strong>Settings → Backup &amp; Migration</strong> and click{" "}
+                <strong>Receive here</strong> (or run{" "}
                 <code className="mono">{BRAND.cli} hub receive</code>), then paste its receive link
                 below. This Hub will push the snapshot directly server-to-server.
               </span>
@@ -569,11 +580,15 @@ export function HubMigrationSection() {
       </div>
 
       {/* Manual Snapshot Backup & Restore */}
-      <div className={styles.rowStack}>
-        <div className={styles.rowTop}>
-          <div className={styles.rowCopy}>
-            <strong className={styles.rowTitle}>Manual Hub snapshot (.vael-hub)</strong>
-            <span className={styles.rowDesc}>
+      <div
+        className={settingsStyles.sheetRowStack}
+        data-setting-id="backup-snapshot"
+        data-highlighted={highlightedId === "backup-snapshot" ? "true" : undefined}
+      >
+        <div className={settingsStyles.rowTop}>
+          <div className={settingsStyles.rowCopy}>
+            <strong className={settingsStyles.rowTitle}>Manual Hub snapshot (.vael-hub)</strong>
+            <span className={settingsStyles.rowDesc}>
               Download a self-contained backup of the SQLite ledger and attachments, or restore one
               onto this Hub directly in the browser.
             </span>

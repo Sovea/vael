@@ -51,6 +51,7 @@ import {
   PwaInstallMobileBanner,
   PwaInstallSidebarCard,
 } from "./components/PwaInstallPrompt.js";
+import { SettingsSidebar } from "./components/SettingsSidebar.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { ThemeMenuTrigger, VaelBrandMark } from "./components/ThemeControls.js";
 import { WorkspaceShell } from "./components/WorkspaceShell.js";
@@ -457,6 +458,7 @@ export function App() {
   const syncThemePreferenceFromStorage = useVaelStore((s) => s.syncThemePreferenceFromStorage);
   const syncPalettePreferenceFromStorage = useVaelStore((s) => s.syncPalettePreferenceFromStorage);
   const nav = useVaelStore((s) => s.nav);
+  const setNav = useVaelStore((s) => s.setNav);
   const openSettings = useVaelStore((s) => s.openSettings);
   const openInspectorTab = useVaelStore((s) => s.openInspectorTab);
   const closeInspectorTab = useVaelStore((s) => s.closeInspectorTab);
@@ -903,8 +905,8 @@ export function App() {
   );
 
   const openSettingsAndCloseDrawer = useCallback(
-    (tab: Parameters<typeof openSettings>[0]) => {
-      openSettings(tab);
+    (tab: Parameters<typeof openSettings>[0], options?: Parameters<typeof openSettings>[1]) => {
+      openSettings(tab, options);
       if (isCompactViewport) {
         setMobileDrawerOpen(false);
       }
@@ -951,6 +953,23 @@ export function App() {
       } else if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === "`") {
         e.preventDefault();
         toggleTerminalRef.current();
+      } else if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const target = e.target as HTMLElement | null;
+        const isEditable =
+          target !== null &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable);
+        const hasOpenOverlay = Boolean(
+          document.querySelector(
+            '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
+          ),
+        );
+        if (!isEditable && !hasOpenOverlay && useVaelStore.getState().nav !== "tasks") {
+          e.preventDefault();
+          useVaelStore.getState().setNav("tasks");
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1207,14 +1226,7 @@ export function App() {
   const configuredProviderCount = agents.filter((a) => a.configured && a.enabled).length;
   const onlineNodeCount = nodes.filter((n) => n.status === "online").length;
 
-  const isSettingsView =
-    nav === "settings" ||
-    nav === "providers" ||
-    nav === "profiles" ||
-    nav === "repos" ||
-    nav === "nodes" ||
-    nav === "general" ||
-    nav === "preferences";
+  const isSettingsView = nav !== "tasks";
   const selectedTask =
     isSettingsView || draftMode ? null : (tasks.find((t) => t.id === selectedTaskId) ?? null);
 
@@ -2216,7 +2228,7 @@ export function App() {
             }
             aria-label="Settings"
             onClick={() =>
-              openSettingsAndCloseDrawer(systemUpdate?.updateAvailable ? "general" : "providers")
+              openSettingsAndCloseDrawer(systemUpdate?.updateAvailable ? "system" : "providers")
             }
           >
             <Settings size={13.5} />
@@ -2316,7 +2328,7 @@ export function App() {
               type="button"
               className={ui.btn}
               style={{ padding: "4px 9px", fontSize: 12 }}
-              onClick={() => openSettingsAndCloseDrawer("general")}
+              onClick={() => openSettingsAndCloseDrawer("backup")}
             >
               Manage
             </button>
@@ -2704,9 +2716,28 @@ export function App() {
     </>
   );
 
+  const activeSidebarContent = isSettingsView ? (
+    <SettingsSidebar
+      attentionCount={allNeedsAttentionTasks.length}
+      attentionTone={sidebarAlertTone}
+      onBackToTasks={() => {
+        setNav("tasks");
+        if (isCompactViewport) {
+          setMobileDrawerOpen(false);
+        }
+      }}
+      onCollapseSidebar={!isCompactViewport ? toggleSidebar : undefined}
+      onSelectTab={(tab, settingId) =>
+        openSettingsAndCloseDrawer(tab, settingId ? { settingId } : undefined)
+      }
+    />
+  ) : (
+    sidebarContent
+  );
+
   return (
     <WorkspaceShell
-      sidebar={sidebarContent}
+      sidebar={activeSidebarContent}
       desktopSidebarCollapsed={desktopSidebarCollapsed}
       mobileDrawerOpen={mobileDrawerOpen}
       onCloseMobileDrawer={handleCloseMobileDrawer}

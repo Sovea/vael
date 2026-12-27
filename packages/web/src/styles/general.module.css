@@ -57,15 +57,25 @@
   color: var(--text-muted);
 }
 
-/* Server & Updates card — focal Forged Brass edge when an update is ready */
+/* Server & Updates panel — focal accent border only when an update is ready */
 .serverPanel {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 16px 18px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
+  padding: 18px 20px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-surface) 74%, var(--bg-canvas));
+  transition: background-color 240ms var(--ease-out);
+}
+
+:global([data-theme="light"]) .serverPanel {
   background: var(--bg-surface);
+  border-color: var(--border-subtle);
+}
+
+.serverPanel[data-highlighted="true"] {
+  background: var(--accent-theme-soft);
 }
 
 .serverPanel[data-update-available="true"] {
