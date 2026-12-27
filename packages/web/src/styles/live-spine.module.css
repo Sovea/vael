@@ -30,6 +30,7 @@
 /* Borderless Editorial Work Spine */
 .workSpine {
   position: relative;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -47,6 +48,7 @@
   width: 1.5px;
   background: var(--frontier-spine);
   border-radius: 2px;
+  z-index: -1;
   transition: background 220ms var(--ease-out);
 }
 
@@ -58,6 +60,7 @@
   bottom: 8px;
   width: 1.5px;
   border-radius: 2px;
+  z-index: -1;
   background: linear-gradient(
     to bottom,
     transparent 0%,
@@ -115,7 +118,7 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  animation: ledgerRowSettle 220ms var(--ease-out) both;
+  animation: ledgerRowSettle 220ms var(--ease-out) backwards;
 }
 
 @keyframes ledgerRowSettle {
