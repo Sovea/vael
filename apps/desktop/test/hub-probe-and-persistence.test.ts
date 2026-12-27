@@ -89,6 +89,7 @@ describe("hub-probe and DesktopConfigStore", () => {
     const initial = store.load();
     expect(initial.hubs.some((h) => h.id === LOCAL_HUB_ID)).toBe(true);
     expect(initial.prefs.closeToTray).toBe(true);
+    expect(initial.prefs.keepLocalServiceOnQuit).toBe(false);
 
     store.save({
       hubs: [
@@ -115,6 +116,7 @@ describe("hub-probe and DesktopConfigStore", () => {
     expect(reloaded.hubs).toHaveLength(2);
     expect(reloaded.lastActiveHubId).toBe("hub_macmini");
     expect(reloaded.prefs.closeToTray).toBe(false);
+    expect(reloaded.prefs.keepLocalServiceOnQuit).toBe(true);
     expect(reloaded.prefs.preferredEditor).toBe("cursor");
 
     await writeFile(path.join(dir, "vael-desktop.json"), "{corrupt", "utf8");

@@ -2,6 +2,7 @@ import {
   ArrowRight,
   ArrowRightLeft,
   ArrowUpCircle,
+  ChevronRight,
   Cpu,
   Download,
   ExternalLink,
@@ -150,7 +151,11 @@ export function LauncherApp() {
   const [probePreview, setProbePreview] = useState<HubProbeResult | null>(null);
   const [hubOnlyStart, setHubOnlyStart] = useState(false);
   const [formBusy, setFormBusy] = useState(false);
+  const [localPanelPref, setLocalPanelPref] = useState<boolean | null>(null);
+  const [highlightLocalModule, setHighlightLocalModule] = useState(false);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const startLocalBtnRef = useRef<HTMLButtonElement | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
 
   // Scoped errors so local machine failures never bleed into the Remote Hubs form.
   const [localError, setLocalError] = useState<string | null>(null);
@@ -197,6 +202,14 @@ export function LauncherApp() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [prefsOpen]);
 
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
   const toggleTheme = () => {
     const next: LauncherTheme = theme === "dark" ? "light" : "dark";
     setTheme(next);
@@ -233,11 +246,28 @@ export function LauncherApp() {
   const handleStartLocalHub = async () => {
     if (!adminApi) return;
     setLocalError(null);
+    setLocalPanelPref(true);
     try {
       await adminApi.startLocalHub({ includeLocalNode: !hubOnlyStart });
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const handleFocusLocalStart = () => {
+    setLocalPanelPref(true);
+    setHighlightLocalModule(true);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightLocalModule(false);
+      highlightTimerRef.current = null;
+    }, 1100);
+    window.requestAnimationFrame(() => {
+      startLocalBtnRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      startLocalBtnRef.current?.focus();
+    });
   };
 
   const handleStopLocalHub = async () => {
@@ -447,177 +477,254 @@ export function LauncherApp() {
           </div>
         </div>
 
-        {/* This Machine Instrument Module */}
-        <section className="machine-module">
-          <div className="module-head">
-            <span className="module-title">
-              <span className="status-dot" data-status={runtimeState.localHubStatus} />
-              <span>This machine</span>
-            </span>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              disabled={!adminApi || localHubBusy}
-              onClick={() => void handleProbeLocal()}
+        {/* This Machine Instrument Module (collapses quietly for remote-first users when idle) */}
+        {(() => {
+          const localNeedsAttention =
+            localHubRunning ||
+            localHubBusy ||
+            runtimeState.localHubIncompatible ||
+            runtimeState.localNodeStatus !== "idle" ||
+            Boolean(effectiveLocalError) ||
+            Boolean(upgradeNotice) ||
+            Boolean(runtimeState.localNodeError);
+          const canCollapseLocal = !localNeedsAttention && remoteHubs.length > 0;
+          const localPanelExpanded =
+            localNeedsAttention || (localPanelPref ?? remoteHubs.length === 0);
+
+          return (
+            <section
+              className="machine-module"
+              data-collapsed={!localPanelExpanded ? "true" : "false"}
+              data-highlighted={highlightLocalModule ? "true" : "false"}
             >
-              <RefreshCw size={12} />
-              Re-check
-            </button>
-          </div>
-
-          {localHubRunning ? (
-            <div className="muted">
-              {runtimeState.localHubSource === "managed" ? "Managed" : "Attached"} at{" "}
-              <span className="mono">{runtimeState.localHubUrl}</span>
-              {runtimeState.localHubVersion ? ` · v${runtimeState.localHubVersion}` : ""}
-              {runtimeState.localHubMode ? ` · ${runtimeState.localHubMode}` : ""}
-            </div>
-          ) : (
-            <div className="muted">
-              {runtimeState.localHubStatus === "probing"
-                ? `Checking ${runtimeState.localHubUrl}…`
-                : `No local Hub on ${runtimeState.localHubUrl}. Start one here or connect on the right.`}
-            </div>
-          )}
-
-          <div className="machine-actions">
-            {localHubRunning ? (
-              <>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-full"
-                  disabled={
-                    !adminApi ||
-                    !localHub ||
-                    runtimeState.localHubIncompatible ||
-                    connectingHubId === localHub.id
-                  }
-                  onClick={() => localHub && void handleConnectHub(localHub.id, "local")}
-                >
-                  {connectingHubId === localHub?.id ? "Connecting…" : "Open local Hub"}
-                  <ArrowRight size={13} />
-                </button>
-                <div className="row">
+              <div className="module-head">
+                {canCollapseLocal ? (
                   <button
                     type="button"
-                    className="btn btn-sm"
-                    style={{ flex: 1 }}
-                    disabled={!adminApi || migrationBusy}
-                    onClick={() => void handleExportLocalHub()}
+                    className="module-head-toggle"
+                    aria-expanded={localPanelExpanded}
+                    onClick={() => setLocalPanelPref(!localPanelExpanded)}
                   >
-                    <Download size={12} />
-                    {migrationBusy ? "Exporting…" : "Export backup"}
+                    <span className="module-title">
+                      <span className="status-dot" data-status={runtimeState.localHubStatus} />
+                      <span>This machine</span>
+                    </span>
+                    <span className="module-head-meta">
+                      <span className="module-status-hint">
+                        {localPanelExpanded ? "Hide" : "Local Hub off"}
+                      </span>
+                      <ChevronRight
+                        size={13}
+                        className="module-chevron"
+                        data-open={localPanelExpanded ? "true" : "false"}
+                      />
+                    </span>
                   </button>
-                  {runtimeState.localHubSource === "managed" && (
+                ) : (
+                  <>
+                    <span className="module-title">
+                      <span className="status-dot" data-status={runtimeState.localHubStatus} />
+                      <span>This machine</span>
+                    </span>
                     <button
                       type="button"
-                      className="btn btn-sm btn-danger"
-                      disabled={!adminApi}
-                      onClick={() => void handleStopLocalHub()}
+                      className="btn btn-ghost btn-sm"
+                      disabled={!adminApi || localHubBusy}
+                      onClick={() => void handleProbeLocal()}
                     >
-                      <Square size={11} />
-                      Stop
+                      <RefreshCw size={12} />
+                      Re-check
                     </button>
-                  )}
-                </div>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-full"
-                  disabled={!adminApi || localHubBusy || !runtimeState.sidecarAvailable}
-                  onClick={() => void handleStartLocalHub()}
-                >
-                  <Play size={12} />
-                  {runtimeState.localHubStatus === "starting" ? "Starting…" : "Start local Hub"}
-                </button>
-                {runtimeState.sidecarAvailable && (
-                  <div className="machine-sub-row">
-                    <label className="inline-switch" htmlFor="launcher-hub-only-switch">
-                      <span>Hub only (no local node)</span>
-                      <DesktopSwitch
-                        id="launcher-hub-only-switch"
-                        checked={hubOnlyStart}
-                        onChange={setHubOnlyStart}
-                        ariaLabel="Start as Hub only without local execution node"
-                      />
-                    </label>
-                  </div>
+                  </>
                 )}
-              </>
-            )}
-          </div>
-
-          {runtimeState.localHubIncompatible && runtimeState.localHubIncompatibilityReason && (
-            <div className="notice" data-tone="error">
-              {runtimeState.localHubIncompatibilityReason}
-            </div>
-          )}
-
-          {runtimeState.localHubUpdateAvailable && !runtimeState.localHubIncompatible && (
-            <div className="notice" data-tone="warn">
-              <div style={{ marginBottom: 6 }}>
-                Local service <span className="mono">v{runtimeState.localHubVersion}</span> is older
-                than <span className="mono">v{adminApi?.appVersion ?? "0.1.0"}</span>.
               </div>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => void handleUpgradeLocalService()}
-              >
-                <ArrowUpCircle size={12} />
-                Upgrade
-              </button>
-            </div>
-          )}
 
-          {upgradeNotice && (
-            <div className="notice" data-tone="ok">
-              {upgradeNotice}
-            </div>
-          )}
+              {localPanelExpanded && (
+                <>
+                  {canCollapseLocal && (
+                    <div className="module-inline-tools">
+                      <span className="muted">
+                        Optional local Hub on{" "}
+                        <span className="mono">{runtimeState.localHubUrl}</span>
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={!adminApi || localHubBusy}
+                        onClick={() => void handleProbeLocal()}
+                      >
+                        <RefreshCw size={12} />
+                        Re-check
+                      </button>
+                    </div>
+                  )}
 
-          {effectiveLocalError && (
-            <div className="notice" data-tone="error">
-              {effectiveLocalError}
-            </div>
-          )}
+                  {localHubRunning ? (
+                    <div className="muted">
+                      {runtimeState.localHubSource === "managed" ? "Managed" : "Attached"} at{" "}
+                      <span className="mono">{runtimeState.localHubUrl}</span>
+                      {runtimeState.localHubVersion ? ` · v${runtimeState.localHubVersion}` : ""}
+                      {runtimeState.localHubMode ? ` · ${runtimeState.localHubMode}` : ""}
+                    </div>
+                  ) : !canCollapseLocal ? (
+                    <div className="muted">
+                      {runtimeState.localHubStatus === "probing"
+                        ? `Checking ${runtimeState.localHubUrl}…`
+                        : `No local Hub on ${runtimeState.localHubUrl}. Start one here or connect on the right.`}
+                    </div>
+                  ) : null}
 
-          <div className="machine-sub-row">
-            <div className="machine-node-copy">
-              <Cpu size={13} className="muted-icon" />
-              {runtimeState.localNodeStatus === "embedded_in_server" ? (
-                <span>
-                  Execution node embedded (<span className="mono">{runtimeState.localNodeId}</span>
-                  ).
-                </span>
-              ) : runtimeState.localNodeStatus === "managed" ? (
-                <span className="node-online-text">
-                  Node <span className="mono">{runtimeState.localNodeId}</span> mounted on{" "}
-                  <span className="mono">{runtimeState.localNodeTargetHubUrl}</span>
-                </span>
-              ) : (
-                <span>Execution node idle. Mount onto any remote Hub to run tasks locally.</span>
+                  <div className="machine-actions">
+                    {localHubRunning ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-full"
+                          disabled={
+                            !adminApi ||
+                            !localHub ||
+                            runtimeState.localHubIncompatible ||
+                            connectingHubId === localHub.id
+                          }
+                          onClick={() => localHub && void handleConnectHub(localHub.id, "local")}
+                        >
+                          {connectingHubId === localHub?.id ? "Connecting…" : "Open local Hub"}
+                          <ArrowRight size={13} />
+                        </button>
+                        <div className="row">
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{ flex: 1 }}
+                            disabled={!adminApi || migrationBusy}
+                            onClick={() => void handleExportLocalHub()}
+                          >
+                            <Download size={12} />
+                            {migrationBusy ? "Exporting…" : "Export backup"}
+                          </button>
+                          {runtimeState.localHubSource === "managed" && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger"
+                              disabled={!adminApi}
+                              onClick={() => void handleStopLocalHub()}
+                            >
+                              <Square size={11} />
+                              Stop
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          ref={startLocalBtnRef}
+                          type="button"
+                          className={
+                            remoteHubs.length > 0 ? "btn btn-full" : "btn btn-primary btn-full"
+                          }
+                          disabled={!adminApi || localHubBusy || !runtimeState.sidecarAvailable}
+                          onClick={() => void handleStartLocalHub()}
+                        >
+                          <Play size={12} />
+                          {runtimeState.localHubStatus === "starting"
+                            ? "Starting…"
+                            : "Start local Hub"}
+                        </button>
+                        {runtimeState.sidecarAvailable && (
+                          <div className="machine-sub-row">
+                            <label className="inline-switch" htmlFor="launcher-hub-only-switch">
+                              <span>Hub only (no local node)</span>
+                              <DesktopSwitch
+                                id="launcher-hub-only-switch"
+                                checked={hubOnlyStart}
+                                onChange={setHubOnlyStart}
+                                ariaLabel="Start as Hub only without local execution node"
+                              />
+                            </label>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+
+                  {runtimeState.localHubIncompatible &&
+                    runtimeState.localHubIncompatibilityReason && (
+                      <div className="notice" data-tone="error">
+                        {runtimeState.localHubIncompatibilityReason}
+                      </div>
+                    )}
+
+                  {runtimeState.localHubUpdateAvailable && !runtimeState.localHubIncompatible && (
+                    <div className="notice" data-tone="warn">
+                      <div style={{ marginBottom: 6 }}>
+                        Local service <span className="mono">v{runtimeState.localHubVersion}</span>{" "}
+                        is older than{" "}
+                        <span className="mono">v{adminApi?.appVersion ?? "0.1.0"}</span>.
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void handleUpgradeLocalService()}
+                      >
+                        <ArrowUpCircle size={12} />
+                        Upgrade
+                      </button>
+                    </div>
+                  )}
+
+                  {upgradeNotice && (
+                    <div className="notice" data-tone="ok">
+                      {upgradeNotice}
+                    </div>
+                  )}
+
+                  {effectiveLocalError && (
+                    <div className="notice" data-tone="error">
+                      {effectiveLocalError}
+                    </div>
+                  )}
+
+                  <div className="machine-sub-row">
+                    <div className="machine-node-copy">
+                      <Cpu size={13} className="muted-icon" />
+                      {runtimeState.localNodeStatus === "embedded_in_server" ? (
+                        <span>
+                          Execution node embedded (
+                          <span className="mono">{runtimeState.localNodeId}</span>).
+                        </span>
+                      ) : runtimeState.localNodeStatus === "managed" ? (
+                        <span className="node-online-text">
+                          Node <span className="mono">{runtimeState.localNodeId}</span> mounted on{" "}
+                          <span className="mono">{runtimeState.localNodeTargetHubUrl}</span>
+                        </span>
+                      ) : (
+                        <span>
+                          Execution node idle. Mount onto any remote Hub to run tasks locally.
+                        </span>
+                      )}
+                    </div>
+                    {runtimeState.localNodeStatus === "managed" && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        onClick={() => void handleDisableLocalNode()}
+                      >
+                        Stop
+                      </button>
+                    )}
+                  </div>
+
+                  {runtimeState.localNodeError && (
+                    <div className="notice" data-tone="error">
+                      {runtimeState.localNodeError}
+                    </div>
+                  )}
+                </>
               )}
-            </div>
-            {runtimeState.localNodeStatus === "managed" && (
-              <button
-                type="button"
-                className="btn btn-sm btn-danger"
-                onClick={() => void handleDisableLocalNode()}
-              >
-                Stop
-              </button>
-            )}
-          </div>
-
-          {runtimeState.localNodeError && (
-            <div className="notice" data-tone="error">
-              {runtimeState.localNodeError}
-            </div>
-          )}
-        </section>
+            </section>
+          );
+        })()}
 
         {/* Contextual Hub Handoff block (only when local Hub is live AND remote Hubs exist) */}
         {localHubRunning && remoteHubs.length > 0 && (
@@ -1075,14 +1182,14 @@ export function LauncherApp() {
                     type="button"
                     className="topo-card"
                     disabled={!adminApi || localHubBusy || !runtimeState.sidecarAvailable}
-                    onClick={() => void handleStartLocalHub()}
+                    onClick={handleFocusLocalStart}
                   >
                     <span className="topo-icon">
                       <Laptop size={14} />
                     </span>
                     <span className="topo-title">Run Locally</span>
                     <span className="topo-desc">
-                      Start an embedded Hub on this machine in one click — migrate to a server
+                      Run an embedded Hub on this machine — review options on the left and start
                       anytime.
                     </span>
                     <span className="topo-example">127.0.0.1:7420</span>

@@ -64,7 +64,7 @@ export const useDesktopRuntime = createStore<DesktopRuntimeStoreContract>(
 export const useDesktopPrefs = createStore<DesktopPrefsStoreContract>(DESKTOP_PREFS_STORE_NAME, {
   initialState: {
     closeToTray: true,
-    keepLocalServiceOnQuit: true,
+    keepLocalServiceOnQuit: false,
     preferredEditor: "vscode",
   },
 });

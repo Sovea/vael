@@ -9,7 +9,7 @@ export const LOCAL_HUB_ID = "hub_local";
 
 export const DEFAULT_DESKTOP_PREFS: DesktopPrefsState = {
   closeToTray: true,
-  keepLocalServiceOnQuit: true,
+  keepLocalServiceOnQuit: false,
   preferredEditor: "vscode",
 };
 
