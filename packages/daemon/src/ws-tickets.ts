@@ -58,6 +58,10 @@ export class WsTicketStore {
     return this.tickets.size;
   }
 
+  clear(): void {
+    this.tickets.clear();
+  }
+
   private prune(): void {
     const now = this.now();
     for (const [ticket, expiresAt] of this.tickets) {

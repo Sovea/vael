@@ -54,9 +54,11 @@ async function decodeQrFromFile(file: File): Promise<string | null> {
 export function QrScannerPanel({
   onScanned,
   onClose,
+  hint,
 }: {
   onScanned: (rawText: string) => void;
   onClose: () => void;
+  hint?: string;
 }) {
   const canUseLiveCamera = supportsLiveCameraQrScan();
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -216,7 +218,7 @@ export function QrScannerPanel({
               <span>
                 {cameraState === "starting"
                   ? "Starting rear camera…"
-                  : `Point at the QR code printed by ${BRAND.cli} node serve`}
+                  : (hint ?? `Point at the QR code printed by ${BRAND.cli} node serve`)}
               </span>
             </div>
           </div>

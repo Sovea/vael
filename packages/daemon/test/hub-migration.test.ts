@@ -314,6 +314,9 @@ describe("Hub Handoff migration (exportHubBundle / importHubBundle + HTTP)", () 
       expect(pushed.tasksImported).toBe(1);
       expect(pushed.attachmentsRestored).toBe(1);
       expect(pushed.migrated?.migratedToUrl).toBe(boundB.url);
+      expect(pushed.reattachCommand).toContain(`vael down && vael node join ${boundB.url}`);
+      expect(pushed.reattachCommand).toContain(`--code ${pushed.reattachPairingCode}`);
+      expect(pushed.reattachCommand).toContain(`--data-dir ${dirA}`);
 
       // 3. Hub B hot-reloaded in place (HTTP server never stopped!) and immediately serves Hub A's task & promoted node
       const tasksBRes = await fetch(`${boundB.url}/api/tasks`, {
@@ -373,17 +376,48 @@ describe("Hub Handoff migration (exportHubBundle / importHubBundle + HTTP)", () 
       expect(pairJson.nodeId).toBe(nodeIdA);
       expect(pairJson.nodeToken.length).toBeGreaterThan(10);
 
-      // 6. Hub A is locked read-only (split-brain guard) and reports migrated state on /health
+      // 6. Hub A is locked read-only (default-deny split-brain guard) and reports migrated state on /health
       const healthARes = await fetch(`${boundA.url}/health`);
       const healthA = (await healthARes.json()) as { migrated: { migratedToUrl: string } | null };
       expect(healthA.migrated?.migratedToUrl).toBe(boundB.url);
 
+      // All mutating HTTP verbs (POST, PATCH, PUT, DELETE) are blocked by default
       const blockedTaskRes = await fetch(`${boundA.url}/api/tasks`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: "Should be blocked on retired Hub" }),
       });
       expect(blockedTaskRes.status).toBe(409);
+
+      const blockedPatchRes = await fetch(`${boundA.url}/api/tasks/${taskA.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Blocked rename" }),
+      });
+      expect(blockedPatchRes.status).toBe(409);
+
+      const blockedSettingsRes = await fetch(`${boundA.url}/api/settings`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ counselEnabled: true }),
+      });
+      expect(blockedSettingsRes.status).toBe(409);
+
+      const blockedDeleteRes = await fetch(`${boundA.url}/api/tasks/${taskA.id}`, {
+        method: "DELETE",
+      });
+      expect(blockedDeleteRes.status).toBe(409);
+
+      // Explicitly allowlisted read-only POST endpoints remain accessible for inspection
+      const readFilesRes = await fetch(`${boundA.url}/api/tasks/${taskA.id}/files/list`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(readFilesRes.status).not.toBe(409);
+
+      const wsTicketRes = await fetch(`${boundA.url}/api/ws-tickets`, { method: "POST" });
+      expect(wsTicketRes.status).toBe(201);
 
       // 7. Unlocking Hub A clears the split-brain lock and restores normal writes
       const unlockRes = await fetch(`${boundA.url}/api/system/hub-handoff/clear`, {

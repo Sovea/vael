@@ -16,6 +16,7 @@ import {
   generateMachineNodeId,
   LEGACY_LOCAL_NODE_ID,
   resolveOrCreateMachineIdentitySync,
+  sha256Hex,
   writeMachineIdentitySync,
 } from "@vael/node";
 import {
@@ -207,10 +208,6 @@ interface BundleRecordMeta {
   readonly kind: "manifest" | "database" | "attachment";
   readonly relPath?: string;
   readonly sha256: string;
-}
-
-function sha256Hex(input: Buffer | string): string {
-  return crypto.createHash("sha256").update(input).digest("hex");
 }
 
 function encodeRecord(meta: BundleRecordMeta, payload: Buffer): Buffer {

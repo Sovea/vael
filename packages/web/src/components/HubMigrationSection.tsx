@@ -1,5 +1,6 @@
 import {
   BRAND,
+  buildNodeReattachCommand,
   type HubBundleImportResponse,
   type HubHandoffPushResult,
   type HubHandoffReceiveCodeResponse,
@@ -8,12 +9,14 @@ import {
 } from "@vael/shared";
 import {
   ArrowRightLeft,
+  Camera,
   Check,
   Copy,
   Download,
   ExternalLink,
   KeyRound,
   LockOpen,
+  QrCode,
   Radio,
   Server,
   Upload,
@@ -24,6 +27,7 @@ import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/general.module.css";
 import ui from "../styles/ui.module.css";
 import { AlertDialog, Button, Input, SegmentedControl, toast } from "../ui/index.js";
+import { QrScannerPanel, supportsLiveCameraQrScan } from "./QrScannerPanel.js";
 
 type HandoffMode = "push" | "receive";
 
@@ -45,6 +49,7 @@ export function HubMigrationSection() {
 
   // Push (source Hub A -> target Hub B) state
   const [targetInput, setTargetInput] = useState("");
+  const [showQrScanner, setShowQrScanner] = useState(false);
   const [showAdvancedAuth, setShowAdvancedAuth] = useState(false);
   const [targetAuthToken, setTargetAuthToken] = useState("");
   const [confirmPushOpen, setConfirmPushOpen] = useState(false);
@@ -228,15 +233,23 @@ export function HubMigrationSection() {
     }
   }, [bootstrap, loadStatus, pendingImportFile, setHubMigrated]);
 
-  const activeMigrated = hubMigrated ?? status?.migrated ?? null;
+  const activeMigrated = hubMigrated;
   const activeReattachCommand =
     pushResult?.reattachCommand ??
     (activeMigrated?.reattachPairingCode
-      ? `${BRAND.cli} node serve --mode join ${activeMigrated.migratedToUrl} --code ${activeMigrated.reattachPairingCode}`
+      ? buildNodeReattachCommand({
+          hubUrl: activeMigrated.migratedToUrl,
+          pairingCode: activeMigrated.reattachPairingCode,
+          nodeId: status?.localNodeId,
+        })
       : null);
 
   const importReattachCommand = importResult
-    ? `${BRAND.cli} node serve --mode join ${window.location.origin} --code ${importResult.reattachPairingCode}`
+    ? buildNodeReattachCommand({
+        hubUrl: window.location.origin,
+        pairingCode: importResult.reattachPairingCode,
+        nodeId: importResult.importedSourceNodeId,
+      })
     : null;
 
   const suggestedTargets = useMemo(
@@ -408,6 +421,18 @@ export function HubMigrationSection() {
                   />
                 </div>
                 <Button
+                  variant="default"
+                  onClick={() => setShowQrScanner((v) => !v)}
+                  title={
+                    supportsLiveCameraQrScan()
+                      ? "Scan QR code printed by vael hub receive"
+                      : "Capture or upload a QR photo from vael hub receive"
+                  }
+                >
+                  {supportsLiveCameraQrScan() ? <QrCode size={13} /> : <Camera size={13} />}
+                  {showQrScanner ? "Close QR" : supportsLiveCameraQrScan() ? "Scan QR" : "QR photo"}
+                </Button>
+                <Button
                   variant="primary"
                   disabled={!effectiveTargetUrl || pushing || (status?.activeRuns ?? 0) > 0}
                   onClick={() => setConfirmPushOpen(true)}
@@ -416,6 +441,19 @@ export function HubMigrationSection() {
                   {pushing ? "Transferring…" : "Transfer Hub"}
                 </Button>
               </div>
+
+              {showQrScanner && (
+                <QrScannerPanel
+                  hint={`Point at the QR code printed by ${BRAND.cli} hub receive`}
+                  onClose={() => setShowQrScanner(false)}
+                  onScanned={(rawText) => {
+                    setTargetInput(rawText.trim());
+                    setShowQrScanner(false);
+                    setPushError(null);
+                    toast.success("Handoff receive link scanned");
+                  }}
+                />
+              )}
 
               {(parsedTarget.matchedCombined || effectiveCode) && (
                 <div className={styles.handoffParsedLine}>

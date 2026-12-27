@@ -6,13 +6,11 @@ import {
   buildPairingUri,
   DEFAULT_NODE_LISTEN_PORT,
   DEFAULT_PAIRING_TTL_MS,
-  generatePairingCode,
   type NetworkAddressCandidate,
   type NodeDescriptor,
   type NodeDrainResult,
   type NodeManagedRunSummary,
   NodePairExchangeRequestSchema,
-  normalizePairingCode,
   PROTOCOL_VERSION,
 } from "@vael/shared";
 import { WebSocketServer } from "ws";
@@ -24,6 +22,7 @@ import {
   selectAlternateCandidateUrls,
 } from "./network-addresses.js";
 import { NodeRpcSession, type NodeRpcSessionOptions } from "./node-rpc-session.js";
+import { constantTimeHexEquals, OneTimeCodeGate, sha256Hex } from "./one-time-code.js";
 
 const MAX_PAIRING_ATTEMPTS = 5;
 const MAX_JSON_BODY_BYTES = 64 * 1024;
@@ -65,17 +64,6 @@ export interface VaelNodeServerOptions extends NodeRpcSessionOptions {
   controlToken?: string;
   onPaired?: (pairing: NodePairingState) => Promise<void> | void;
   onUnpaired?: () => Promise<void> | void;
-}
-
-function sha256Hex(value: string): string {
-  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
-}
-
-function constantTimeHexEquals(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 function parseBearerToken(header: string | undefined): string | null {
@@ -141,7 +129,9 @@ export class VaelNodeServer {
   private boundPort = 0;
   private discoveredAddresses: DiscoveredHostAddresses | null = null;
   private pairing: NodePairingState | null;
-  private activePairingCode: ActivePairingCode | null = null;
+  private readonly pairingCodeGate = new OneTimeCodeGate<{ rebind: boolean }>({
+    maxAttempts: MAX_PAIRING_ATTEMPTS,
+  });
 
   constructor(options: VaelNodeServerOptions) {
     this.session = new NodeRpcSession(options);
@@ -216,17 +206,11 @@ export class VaelNodeServer {
     },
     discovered: DiscoveredHostAddresses,
   ): IssuedNodePairingCode {
-    const ttlMs = Math.max(30_000, Math.min(3_600_000, options.ttlMs ?? DEFAULT_PAIRING_TTL_MS));
-    const code = generatePairingCode();
-    const expiresAt = Date.now() + ttlMs;
     const rebind = Boolean(options.rebind);
-    this.activePairingCode = {
-      code,
-      codeHash: sha256Hex(code),
-      expiresAt,
-      rebind,
-      failedAttempts: 0,
-    };
+    const { code, expiresAt } = this.pairingCodeGate.issue({
+      ttlMs: options.ttlMs,
+      meta: { rebind },
+    });
     const explicitUrl = options.advertiseUrl?.trim().replace(/\/+$/, "");
     const url =
       explicitUrl ||
@@ -438,9 +422,7 @@ export class VaelNodeServer {
         sendJson(res, 401, { error: { code: "UNAUTHORIZED", message: "Control auth required" } });
         return;
       }
-      const codeActive = Boolean(
-        this.activePairingCode && this.activePairingCode.expiresAt > Date.now(),
-      );
+      const activeExpiry = this.pairingCodeGate.getActiveExpiry();
       sendJson(res, 200, {
         nodeId: this.descriptor.id,
         name: this.descriptor.name,
@@ -452,8 +434,8 @@ export class VaelNodeServer {
         connected: this.session.isConnected(),
         draining: this.session.isDraining(),
         activeRuns: this.session.getActiveRunCount(),
-        pairingCodeActive: codeActive,
-        pairingCodeExpiresAt: codeActive ? (this.activePairingCode?.expiresAt ?? null) : null,
+        pairingCodeActive: activeExpiry !== null,
+        pairingCodeExpiresAt: activeExpiry,
       });
       return;
     }
@@ -506,24 +488,19 @@ export class VaelNodeServer {
         return;
       }
 
-      const active = this.activePairingCode;
-      if (!active || active.expiresAt <= Date.now()) {
-        this.activePairingCode = null;
-        sendJson(res, 401, {
-          error: {
-            code: "UNAUTHORIZED",
-            message:
-              "Pairing code has expired or is not active. Run 'vael node pair' on the machine to generate a fresh code.",
-          },
-        });
-        return;
-      }
-
-      const normalized = normalizePairingCode(parsed.data.pairingCode);
-      if (!normalized || !constantTimeHexEquals(sha256Hex(normalized), active.codeHash)) {
-        active.failedAttempts += 1;
-        if (active.failedAttempts >= MAX_PAIRING_ATTEMPTS) {
-          this.activePairingCode = null;
+      const verified = this.pairingCodeGate.verify(parsed.data.pairingCode, { consume: false });
+      if (!verified.ok) {
+        if (verified.reason === "inactive" || verified.reason === "expired") {
+          sendJson(res, 401, {
+            error: {
+              code: "UNAUTHORIZED",
+              message:
+                "Pairing code has expired or is not active. Run 'vael node pair' on the machine to generate a fresh code.",
+            },
+          });
+          return;
+        }
+        if (verified.reason === "locked_out") {
           sendJson(res, 401, {
             error: {
               code: "UNAUTHORIZED",
@@ -542,7 +519,7 @@ export class VaelNodeServer {
         return;
       }
 
-      if (this.pairing && this.pairing.hubId !== parsed.data.hubId && !active.rebind) {
+      if (this.pairing && this.pairing.hubId !== parsed.data.hubId && !verified.meta.rebind) {
         sendJson(res, 409, {
           error: {
             code: "CONFLICT",
@@ -553,7 +530,7 @@ export class VaelNodeServer {
       }
 
       // Consume the code immediately (single-use)
-      this.activePairingCode = null;
+      this.pairingCodeGate.clear();
 
       const nodeToken = `vnt_${crypto.randomBytes(32).toString("hex")}`;
       const nextPairing: NodePairingState = {

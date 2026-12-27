@@ -1,4 +1,5 @@
 import { writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createService, type MainService } from "@sovea/electron-ipc-service/main";
 import { createRuntime } from "@sovea/mirel/main";
@@ -30,7 +31,7 @@ import {
   validateExistingAbsolutePath,
 } from "./native/external-apps.js";
 import { getRendererDevUrl } from "./runtime/dev-server.js";
-import { downloadHubBundle, uploadHubBundle } from "./runtime/hub-migration-client.js";
+import { downloadHubBundle, pushHubHandoffViaLocalHub } from "./runtime/hub-migration-client.js";
 import { DesktopConfigStore, LOCAL_HUB_ID } from "./runtime/hub-persistence.js";
 import { probeHubHealth, probeLocalHub } from "./runtime/hub-probe.js";
 import { locateSidecarRuntime } from "./runtime/sidecar-locator.js";
@@ -394,17 +395,18 @@ app.whenReady().then(async () => {
     },
     migrateLocalHubToRemote: async (targetHub, input, signal) => {
       const localHubUrl = stores.runtimeStore.getState().localHubUrl;
-      const exported = await downloadHubBundle(localHubUrl, {
-        token: keychainStore.getHubToken(LOCAL_HUB_ID) ?? undefined,
-        signal,
-      });
-      const uploaded = await uploadHubBundle(targetHub.url, exported.buffer, {
-        token: keychainStore.getHubToken(targetHub.id) ?? undefined,
+      const pushed = await pushHubHandoffViaLocalHub(localHubUrl, {
+        targetUrl: targetHub.url,
+        localToken: keychainStore.getHubToken(LOCAL_HUB_ID) ?? undefined,
+        targetAuthToken: keychainStore.getHubToken(targetHub.id) ?? undefined,
+        handoffCode: input.handoffCode,
         force: input.force ?? true,
         signal,
       });
-      // Stop managed local server if desktop owns it so the machine cleanly transitions to remote Hub
-      if (sidecarSupervisor.getManagedServer()) {
+
+      // Stop managed local server if desktop owns it so the machine cleanly transitions to the new Hub.
+      const ownedLocalServer = Boolean(sidecarSupervisor.getManagedServer());
+      if (ownedLocalServer) {
         await sidecarSupervisor.stopManagedServer();
         stores.runtimeStore.actions.updateLocalProbe({
           localHubStatus: "unavailable",
@@ -413,16 +415,45 @@ app.whenReady().then(async () => {
           localNodeStatus: "idle",
         });
       }
+
+      // If desktop owned the local server and the target Hub hot-reloaded cleanly, automatically
+      // transition this machine into Panel + Node mode pointed at the new Hub using the minted code!
+      let autoReattachedNode = false;
+      if (ownedLocalServer && pushed.reloaded && input.autoReattachNode !== false) {
+        try {
+          const nodeInfo = await sidecarSupervisor.startManagedNodeForHub({
+            hubUrl: pushed.targetUrl,
+            pairingCode: pushed.reattachPairingCode,
+            dataDir: path.join(os.homedir(), BRAND.dataDirName),
+            keepAliveOnQuit: stores.prefsStore.getState().keepLocalServiceOnQuit,
+            signal,
+          });
+          stores.runtimeStore.actions.updateLocalProbe({
+            localNodeStatus: "managed",
+            localNodeId: nodeInfo.nodeId,
+            localNodeTargetHubUrl: pushed.targetUrl,
+          });
+          autoReattachedNode = true;
+        } catch {
+          // Non-fatal: the migration itself succeeded and `reattachCommand` is returned for manual fallback.
+          autoReattachedNode = false;
+        }
+      }
+
       return {
-        targetHubUrl: targetHub.url,
-        importedSourceNodeId: uploaded.importedSourceNodeId,
-        newMachineNodeId: uploaded.newMachineNodeId,
-        reattachPairingCode: uploaded.reattachPairingCode,
-        tasksImported: uploaded.tasksImported,
-        reposImported: uploaded.reposImported,
-        nodesImported: uploaded.nodesImported,
-        attachmentsRestored: uploaded.attachmentsRestored,
-        restartRequired: uploaded.restartRequired,
+        targetHubUrl: pushed.targetUrl,
+        importedSourceNodeId: pushed.importedSourceNodeId,
+        newMachineNodeId: pushed.newMachineNodeId,
+        promotedExistingNode: pushed.promotedExistingNode,
+        reattachPairingCode: pushed.reattachPairingCode,
+        reattachCommand: pushed.reattachCommand,
+        tasksImported: pushed.tasksImported,
+        reposImported: pushed.reposImported,
+        nodesImported: pushed.nodesImported,
+        attachmentsRestored: pushed.attachmentsRestored,
+        reloaded: pushed.reloaded,
+        restartRequired: pushed.restartRequired,
+        autoReattachedNode,
       };
     },
     pickLocalDirectory: async (webContentsId, options) => {

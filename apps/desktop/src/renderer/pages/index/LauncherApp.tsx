@@ -504,12 +504,22 @@ export function LauncherApp() {
               </div>
             )}
             {migrationResult && (
-              <div className="notice" data-tone="warn">
+              <div className="notice" data-tone={migrationResult.reloaded ? "ok" : "warn"}>
                 <div>
-                  Restart the target Hub so it loads the imported database, then re-attach this
-                  machine as node{" "}
-                  <span className="mono">{migrationResult.importedSourceNodeId}</span> with pairing
-                  code <span className="mono">{migrationResult.reattachPairingCode}</span>.
+                  {migrationResult.reloaded
+                    ? "Target Hub hot-reloaded in place — ready immediately."
+                    : "Restart the target Hub so it loads the imported database."}{" "}
+                  {migrationResult.promotedExistingNode
+                    ? "The target machine's existing paired node was promoted seamlessly. "
+                    : ""}
+                  {migrationResult.autoReattachedNode ? (
+                    "This machine has been automatically re-attached as a worker node."
+                  ) : (
+                    <>
+                      Re-attach this machine as a worker node:{" "}
+                      <span className="mono">{migrationResult.reattachCommand}</span>
+                    </>
+                  )}
                 </div>
               </div>
             )}

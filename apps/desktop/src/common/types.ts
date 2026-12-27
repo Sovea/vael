@@ -134,19 +134,25 @@ export interface ExportHubBundleUiResult {
 
 export interface MigrateHubToRemoteInput {
   readonly targetHubId: string;
+  readonly handoffCode?: string;
   readonly force?: boolean;
+  readonly autoReattachNode?: boolean;
 }
 
 export interface MigrateHubToRemoteResult {
   readonly targetHubUrl: string;
   readonly importedSourceNodeId: string | null;
   readonly newMachineNodeId: string;
+  readonly promotedExistingNode: boolean;
   readonly reattachPairingCode: string;
+  readonly reattachCommand: string;
   readonly tasksImported: number;
   readonly reposImported: number;
   readonly nodesImported: number;
   readonly attachmentsRestored: number;
+  readonly reloaded: boolean;
   readonly restartRequired: boolean;
+  readonly autoReattachedNode: boolean;
 }
 
 export interface DesktopAdminApi {

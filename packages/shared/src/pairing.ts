@@ -140,12 +140,58 @@ function formatAltEntry(normalizedUrl: string): string {
     : normalizedUrl;
 }
 
+export interface EndpointCodeSchemes {
+  /** Primary plain-HTTP scheme prefix without `://` (e.g. `vael-pair`, `vael-handoff`). */
+  plain: string;
+  /** Primary HTTPS scheme prefix without `://` (e.g. `vael-pairs`, `vael-handoffs`). */
+  secure: string;
+  /** Optional fallback aliases (for white-label builds accepting `vael-*` links). */
+  fallbackPlain?: string;
+  fallbackSecure?: string;
+}
+
+const PAIRING_SCHEMES: EndpointCodeSchemes = {
+  plain: BRAND.pairScheme,
+  secure: `${BRAND.pairScheme}s`,
+  fallbackPlain: "vael-pair",
+  fallbackSecure: "vael-pairs",
+};
+
+const HUB_HANDOFF_SCHEMES: EndpointCodeSchemes = {
+  plain: `${BRAND.cli}-handoff`,
+  secure: `${BRAND.cli}-handoffs`,
+  fallbackPlain: "vael-handoff",
+  fallbackSecure: "vael-handoffs",
+};
+
+function rewriteSchemeCandidate(raw: string, schemes: EndpointCodeSchemes): string {
+  const candidate = raw.trim();
+  const lower = candidate.toLowerCase();
+  const plainPrefixes = [schemes.plain, schemes.fallbackPlain].filter((s): s is string =>
+    Boolean(s),
+  );
+  const securePrefixes = [schemes.secure, schemes.fallbackSecure].filter((s): s is string =>
+    Boolean(s),
+  );
+  for (const p of plainPrefixes) {
+    if (lower.startsWith(`${p.toLowerCase()}://`)) {
+      return `http://${candidate.slice(p.length + 3)}`;
+    }
+  }
+  for (const s of securePrefixes) {
+    if (lower.startsWith(`${s.toLowerCase()}://`)) {
+      return `https://${candidate.slice(s.length + 3)}`;
+    }
+  }
+  return candidate;
+}
+
 /**
- * Builds a single-line pasteable pairing string (`vael-pair://...` or `vael-pairs://...`)
- * containing the primary machine endpoint, optional alternate candidate endpoints (`?alt=...`),
- * and the one-time pairing code.
+ * Generic encoder for `<scheme>://host:port[?alt=...]#[CODE]` links shared by both
+ * node pairing (`vael-pair://`) and Hub migration handoff (`vael-handoff://`).
  */
-export function buildPairingUri(
+export function buildEndpointCodeUri(
+  schemes: EndpointCodeSchemes,
   httpBaseUrl: string,
   code: string,
   alternateUrls?: readonly string[],
@@ -170,7 +216,32 @@ export function buildPairingUri(
   }
 
   const query = dedupedAlts.length > 0 ? `?alt=${dedupedAlts.join(",")}` : "";
-  return `${isHttps ? `${BRAND.pairScheme}s` : BRAND.pairScheme}://${rest}${query}#${normalizedCode}`;
+  return `${isHttps ? schemes.secure : schemes.plain}://${rest}${query}#${normalizedCode}`;
+}
+
+/**
+ * Builds a single-line pasteable pairing string (`vael-pair://...` or `vael-pairs://...`)
+ * containing the primary machine endpoint, optional alternate candidate endpoints (`?alt=...`),
+ * and the one-time pairing code.
+ */
+export function buildPairingUri(
+  httpBaseUrl: string,
+  code: string,
+  alternateUrls?: readonly string[],
+): string {
+  return buildEndpointCodeUri(PAIRING_SCHEMES, httpBaseUrl, code, alternateUrls);
+}
+
+/**
+ * Builds a single-line Hub handoff receive URI (`vael-handoff://host:7420?alt=...#XXXX-XXXX-XXXX`
+ * or `vael-handoffs://...` for HTTPS) containing the target Hub endpoint(s) and one-time receive code.
+ */
+export function buildHubHandoffUri(
+  httpBaseUrl: string,
+  code: string,
+  alternateUrls?: readonly string[],
+): string {
+  return buildEndpointCodeUri(HUB_HANDOFF_SCHEMES, httpBaseUrl, code, alternateUrls);
 }
 
 export interface ParsedPairingInput {
@@ -181,27 +252,19 @@ export interface ParsedPairingInput {
   matchedCombined: boolean;
 }
 
-function parseNodeUrlWithAlternates(raw: string): { url: string; urls: string[] } {
-  const primary = normalizeNodeHttpUrl(raw);
+function parseUrlWithAlternates(
+  raw: string,
+  schemes: EndpointCodeSchemes,
+): { url: string; urls: string[] } {
+  let candidate = rewriteSchemeCandidate(raw, schemes);
+  const primary = normalizeNodeHttpUrl(candidate);
   const urls: string[] = [primary];
   const seen = new Set<string>([primary]);
 
-  let candidate = raw.trim();
-  const pairPrefix = `${BRAND.pairScheme}://`;
-  const pairSecurePrefix = `${BRAND.pairScheme}s://`;
-  const lower = candidate.toLowerCase();
   if (/^ws:\/\//i.test(candidate)) {
     candidate = `http://${candidate.slice(5)}`;
   } else if (/^wss:\/\//i.test(candidate)) {
     candidate = `https://${candidate.slice(6)}`;
-  } else if (lower.startsWith(pairPrefix)) {
-    candidate = `http://${candidate.slice(pairPrefix.length)}`;
-  } else if (lower.startsWith(pairSecurePrefix)) {
-    candidate = `https://${candidate.slice(pairSecurePrefix.length)}`;
-  } else if (/^vael-pair:\/\//i.test(candidate)) {
-    candidate = `http://${candidate.slice("vael-pair://".length)}`;
-  } else if (/^vael-pairs:\/\//i.test(candidate)) {
-    candidate = `https://${candidate.slice("vael-pairs://".length)}`;
   } else if (!/^https?:\/\//i.test(candidate)) {
     candidate = `http://${candidate}`;
   }
@@ -232,15 +295,14 @@ function parseNodeUrlWithAlternates(raw: string): { url: string; urls: string[] 
 }
 
 /**
- * Parses a pasted pairing string, URL+code pair, or single field.
- * Accepts:
- * - `vael-pair://host:7421#XXXX-XXXX-XXXX`
- * - `vael-pair://host:7421?alt=lan:7421,other:7421#XXXX-XXXX-XXXX`
- * - `vael-pairs://host:7421#XXXX-XXXX-XXXX`
- * - `https://host:7421#XXXX-XXXX-XXXX`
- * - `http://host:7421 XXXX-XXXX-XXXX` (whitespace or newline separated)
+ * Generic parser for `<scheme>://host:port[?alt=...]#CODE`, `<url> <code>`, bare code,
+ * or (when `acceptBareUrl` is true) a bare endpoint URL.
  */
-export function parsePairingInput(raw: string): ParsedPairingInput {
+export function parseEndpointCodeInput(
+  schemes: EndpointCodeSchemes,
+  raw: string,
+  options?: { acceptBareUrl?: boolean },
+): ParsedPairingInput {
   const trimmed = raw.trim();
   if (!trimmed) return { urls: [], matchedCombined: false };
 
@@ -252,7 +314,7 @@ export function parsePairingInput(raw: string): ParsedPairingInput {
     const code = normalizePairingCode(right);
     if (code) {
       try {
-        const { url, urls } = parseNodeUrlWithAlternates(left);
+        const { url, urls } = parseUrlWithAlternates(left, schemes);
         return { url, urls, code, matchedCombined: true };
       } catch {
         // Fall through
@@ -268,7 +330,7 @@ export function parsePairingInput(raw: string): ParsedPairingInput {
     const codeSecond = normalizePairingCode(second);
     if (codeSecond) {
       try {
-        const { url, urls } = parseNodeUrlWithAlternates(first);
+        const { url, urls } = parseUrlWithAlternates(first, schemes);
         return { url, urls, code: codeSecond, matchedCombined: true };
       } catch {
         // Fall through
@@ -277,7 +339,7 @@ export function parsePairingInput(raw: string): ParsedPairingInput {
     const codeFirst = normalizePairingCode(first);
     if (codeFirst) {
       try {
-        const { url, urls } = parseNodeUrlWithAlternates(second);
+        const { url, urls } = parseUrlWithAlternates(second, schemes);
         return { url, urls, code: codeFirst, matchedCombined: true };
       } catch {
         // Fall through
@@ -290,66 +352,23 @@ export function parsePairingInput(raw: string): ParsedPairingInput {
     return { urls: [], code: directCode, matchedCombined: false };
   }
 
-  return { urls: [], matchedCombined: false };
-}
-
-function hubHandoffSchemes(): { plain: string; secure: string } {
-  return {
-    plain: `${BRAND.cli}-handoff`,
-    secure: `${BRAND.cli}-handoffs`,
-  };
-}
-
-function normalizeHubHandoffUrlCandidate(raw: string): string {
-  const candidate = raw.trim();
-  const { plain, secure } = hubHandoffSchemes();
-  const lower = candidate.toLowerCase();
-  if (lower.startsWith(`${plain}://`)) {
-    return `http://${candidate.slice(plain.length + 3)}`;
-  }
-  if (lower.startsWith(`${secure}://`)) {
-    return `https://${candidate.slice(secure.length + 3)}`;
-  }
-  if (/^vael-handoff:\/\//i.test(candidate)) {
-    return `http://${candidate.slice("vael-handoff://".length)}`;
-  }
-  if (/^vael-handoffs:\/\//i.test(candidate)) {
-    return `https://${candidate.slice("vael-handoffs://".length)}`;
-  }
-  return candidate;
-}
-
-/**
- * Builds a single-line Hub handoff receive URI (`vael-handoff://host:7420?alt=...#XXXX-XXXX-XXXX`
- * or `vael-handoffs://...` for HTTPS) containing the target Hub endpoint(s) and one-time receive code.
- */
-export function buildHubHandoffUri(
-  httpBaseUrl: string,
-  code: string,
-  alternateUrls?: readonly string[],
-): string {
-  const normalizedUrl = normalizeNodeHttpUrl(httpBaseUrl);
-  const normalizedCode = normalizePairingCode(code) ?? code.trim().toUpperCase();
-  const isHttps = normalizedUrl.startsWith("https://");
-  const rest = normalizedUrl.replace(/^https?:\/\//i, "");
-  const { plain, secure } = hubHandoffSchemes();
-
-  const dedupedAlts: string[] = [];
-  const seen = new Set<string>([normalizedUrl]);
-  for (const rawAlt of alternateUrls ?? []) {
+  if (options?.acceptBareUrl) {
     try {
-      const normalizedAlt = normalizeNodeHttpUrl(rawAlt);
-      if (seen.has(normalizedAlt)) continue;
-      seen.add(normalizedAlt);
-      dedupedAlts.push(formatAltEntry(normalizedAlt));
-      if (dedupedAlts.length >= 3) break;
+      const { url, urls } = parseUrlWithAlternates(trimmed, schemes);
+      return { url, urls, matchedCombined: false };
     } catch {
-      // Skip malformed alternate URLs
+      return { urls: [], matchedCombined: false };
     }
   }
 
-  const query = dedupedAlts.length > 0 ? `?alt=${dedupedAlts.join(",")}` : "";
-  return `${isHttps ? secure : plain}://${rest}${query}#${normalizedCode}`;
+  return { urls: [], matchedCombined: false };
+}
+
+/**
+ * Parses a pasted pairing string, URL+code pair, or single field.
+ */
+export function parsePairingInput(raw: string): ParsedPairingInput {
+  return parseEndpointCodeInput(PAIRING_SCHEMES, raw, { acceptBareUrl: false });
 }
 
 /**
@@ -357,59 +376,47 @@ export function buildHubHandoffUri(
  * `<url> <code>`, or a single URL / single code).
  */
 export function parseHubHandoffInput(raw: string): ParsedPairingInput {
-  const trimmed = raw.trim();
-  if (!trimmed) return { urls: [], matchedCombined: false };
+  return parseEndpointCodeInput(HUB_HANDOFF_SCHEMES, raw, { acceptBareUrl: true });
+}
 
-  const hashIdx = trimmed.indexOf("#");
-  if (hashIdx > 0 && hashIdx < trimmed.length - 1) {
-    const left = normalizeHubHandoffUrlCandidate(trimmed.slice(0, hashIdx));
-    const right = trimmed.slice(hashIdx + 1).trim();
-    const code = normalizePairingCode(right);
-    if (code) {
-      try {
-        const { url, urls } = parseNodeUrlWithAlternates(left);
-        return { url, urls, code, matchedCombined: true };
-      } catch {
-        // Fall through
-      }
-    }
-  }
-
-  const tokens = trimmed.split(/\s+/).filter(Boolean);
-  if (tokens.length === 2) {
-    const first = tokens[0] ?? "";
-    const second = tokens[1] ?? "";
-    const codeSecond = normalizePairingCode(second);
-    if (codeSecond) {
-      try {
-        const { url, urls } = parseNodeUrlWithAlternates(normalizeHubHandoffUrlCandidate(first));
-        return { url, urls, code: codeSecond, matchedCombined: true };
-      } catch {
-        // Fall through
-      }
-    }
-    const codeFirst = normalizePairingCode(first);
-    if (codeFirst) {
-      try {
-        const { url, urls } = parseNodeUrlWithAlternates(normalizeHubHandoffUrlCandidate(second));
-        return { url, urls, code: codeFirst, matchedCombined: true };
-      } catch {
-        // Fall through
-      }
-    }
-  }
-
-  const directCode = normalizePairingCode(trimmed);
-  if (directCode) {
-    return { urls: [], code: directCode, matchedCombined: false };
-  }
-
+/**
+ * Returns true if the URL's hostname points to a loopback address (`127.0.0.1`, `localhost`, `::1`).
+ */
+export function isLoopbackHttpUrl(url: string): boolean {
   try {
-    const { url, urls } = parseNodeUrlWithAlternates(normalizeHubHandoffUrlCandidate(trimmed));
-    return { url, urls, matchedCombined: false };
+    const host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return host === "127.0.0.1" || host === "localhost" || host === "::1";
   } catch {
-    return { urls: [], matchedCombined: false };
+    return false;
   }
+}
+
+/**
+ * Single source of truth for the CLI command that transitions a retired Hub machine
+ * into a worker node attached to the new Hub while preserving its local `tasks/` directory.
+ */
+export function buildNodeReattachCommand(options: {
+  hubUrl: string;
+  pairingCode: string;
+  nodeId?: string | null;
+  dataDir?: string | null;
+  stopLocalHub?: boolean;
+}): string {
+  const parts: string[] = [
+    BRAND.cli,
+    "node",
+    "join",
+    options.hubUrl,
+    "--code",
+    options.pairingCode,
+  ];
+  if (options.nodeId?.trim()) {
+    parts.push("--id", options.nodeId.trim());
+  }
+  const effectiveDataDir = options.dataDir?.trim() || `~/${BRAND.dataDirName}`;
+  parts.push("--data-dir", effectiveDataDir);
+  const joinCmd = parts.join(" ");
+  return options.stopLocalHub === false ? joinCmd : `${BRAND.cli} down && ${joinCmd}`;
 }
 
 export type TransportSecurityKind = "https" | "loopback" | "tailscale" | "lan_http" | "public_http";

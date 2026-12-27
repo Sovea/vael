@@ -56,6 +56,7 @@ import type {
 } from "@vael/shared";
 import {
   BRAND,
+  buildNodeReattachCommand,
   DEFAULT_NODE_LISTEN_PORT,
   daemonLaunchdLabel,
   daemonServiceName,
@@ -2586,7 +2587,12 @@ function createProgram(): Command {
             "  2. On the old machine, stop its local Hub and attach it as a worker node:",
           );
           console.log(
-            `     ${BRAND.cli} down && ${BRAND.cli} node join <NEW_HUB_URL> --id ${imported.importedSourceNodeId} --code ${imported.reattachPairingCode} --data-dir ${DEFAULT_DAEMON_DATA_DIR}`,
+            `     ${buildNodeReattachCommand({
+              hubUrl: "<NEW_HUB_URL>",
+              pairingCode: imported.reattachPairingCode,
+              nodeId: imported.importedSourceNodeId,
+              dataDir: DEFAULT_DAEMON_DATA_DIR,
+            })}`,
           );
         }
       });

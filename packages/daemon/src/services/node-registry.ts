@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import os from "node:os";
+import { constantTimeHexEquals, sha256Hex } from "@vael/node";
 import type {
   ConnectNodeInput,
   ExchangeHubPairingCodeInput,
@@ -75,17 +76,6 @@ function transportPreferenceRank(kind: ProbeNodeEndpointResult["transportKind"])
     default:
       return 5;
   }
-}
-
-function sha256Hex(value: string): string {
-  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
-}
-
-function constantTimeHexEquals(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 export interface OutboundNodeLink {

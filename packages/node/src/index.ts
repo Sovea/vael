@@ -8,6 +8,7 @@ export * from "./network-addresses.js";
 export * from "./node-rpc-session.js";
 export * from "./node-runtime.js";
 export * from "./node-server.js";
+export * from "./one-time-code.js";
 export * from "./package-update.js";
 export * from "./platform/index.js";
 export * from "./process-groups.js";
