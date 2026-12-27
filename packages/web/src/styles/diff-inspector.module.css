@@ -151,18 +151,24 @@
 }
 
 .tabChip {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  border-bottom: 2px solid transparent;
   margin-bottom: -1px;
-  padding-bottom: 4px;
+  padding-bottom: 6px;
   flex-shrink: 0;
-  transition: border-color 120ms var(--ease-out);
 }
 
-.tabChip[data-active="true"] {
-  border-bottom-color: var(--accent-interactive);
+.tabActiveIndicator {
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--accent-interactive);
+  pointer-events: none;
 }
 
 .tabChipMain {

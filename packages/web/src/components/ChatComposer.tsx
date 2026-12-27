@@ -43,6 +43,8 @@ import {
   Terminal,
   X,
 } from "lucide-react";
+import { AnimatePresence } from "motion/react";
+import * as m from "motion/react-m";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { seedAttachmentBlobUrl, vaelApi } from "../api/client.js";
 import {
@@ -107,7 +109,7 @@ import attStyles from "../styles/attachments.module.css";
 import styles from "../styles/composer.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
-import { toast } from "../ui/index.js";
+import { CollapsibleMotion, toast, VAEL_SPRING_SNAPPY } from "../ui/index.js";
 import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import { AddRepoDialog } from "./AddRepoDialog.js";
 import { AgentIcon } from "./AgentIcon.js";
@@ -2726,7 +2728,7 @@ export function ChatComposer({
         </div>
       )}
 
-      {showQueuedTray && (
+      <CollapsibleMotion open={showQueuedTray}>
         <section
           className={styles.queuedTray}
           data-paused={queuePausedReason ? "true" : "false"}
@@ -2782,122 +2784,132 @@ export function ChatComposer({
           </div>
 
           <div className={styles.queuedTrayList}>
-            {queuedMessages.map((item, idx) => {
-              const rowBusy = queueActionBusyId === item.id;
-              const showModelDiff = Boolean(
-                item.model &&
-                  item.model !== "default" &&
-                  activeRunModel &&
-                  item.model !== activeRunModel,
-              );
-              const attachmentCount = item.attachments?.length ?? 0;
-              const displayPrompt =
-                item.prompt.trim().length > 0
-                  ? item.prompt.trim().replace(/\s+/g, " ")
-                  : attachmentCount > 0
-                    ? `${attachmentCount} attached ${attachmentCount === 1 ? "file" : "files"}`
-                    : "(empty message)";
-              return (
-                <div key={item.id} className={styles.queuedRow}>
-                  <div className={styles.queuedRowMain}>
-                    {queuedMessages.length >= 2 && (
-                      <span className={styles.queuedIndex}>{idx + 1}</span>
-                    )}
-                    <span className={styles.queuedPromptText} title={item.prompt}>
-                      {displayPrompt}
-                    </span>
-                    {attachmentCount > 0 && item.prompt.trim().length > 0 && (
-                      <span className={styles.queuedMetaChip}>
-                        <Paperclip size={10} />
-                        <span>{attachmentCount}</span>
+            <AnimatePresence initial={false}>
+              {queuedMessages.map((item, idx) => {
+                const rowBusy = queueActionBusyId === item.id;
+                const showModelDiff = Boolean(
+                  item.model &&
+                    item.model !== "default" &&
+                    activeRunModel &&
+                    item.model !== activeRunModel,
+                );
+                const attachmentCount = item.attachments?.length ?? 0;
+                const displayPrompt =
+                  item.prompt.trim().length > 0
+                    ? item.prompt.trim().replace(/\s+/g, " ")
+                    : attachmentCount > 0
+                      ? `${attachmentCount} attached ${attachmentCount === 1 ? "file" : "files"}`
+                      : "(empty message)";
+                return (
+                  <m.div
+                    key={item.id}
+                    layout="position"
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -4 }}
+                    transition={VAEL_SPRING_SNAPPY}
+                    className={styles.queuedRow}
+                  >
+                    <div className={styles.queuedRowMain}>
+                      {queuedMessages.length >= 2 && (
+                        <span className={styles.queuedIndex}>{idx + 1}</span>
+                      )}
+                      <span className={styles.queuedPromptText} title={item.prompt}>
+                        {displayPrompt}
                       </span>
-                    )}
-                    {showModelDiff && (
-                      <span className={styles.queuedMetaChip} title={`Model: ${item.model}`}>
-                        {item.profileId ?? item.model}
-                      </span>
-                    )}
-                  </div>
+                      {attachmentCount > 0 && item.prompt.trim().length > 0 && (
+                        <span className={styles.queuedMetaChip}>
+                          <Paperclip size={10} />
+                          <span>{attachmentCount}</span>
+                        </span>
+                      )}
+                      {showModelDiff && (
+                        <span className={styles.queuedMetaChip} title={`Model: ${item.model}`}>
+                          {item.profileId ?? item.model}
+                        </span>
+                      )}
+                    </div>
 
-                  <div className={styles.queuedRowActions}>
-                    {onPromoteQueuedToSteer && (
-                      <button
-                        type="button"
-                        className={styles.queuedActionBtn}
-                        data-kind="steer"
-                        disabled={queueActionBusyId !== null || isOptimisticActiveRun}
-                        title={
-                          isLiveRemoteRun
-                            ? "Redirect current turn and run this immediately"
-                            : "Send this message immediately"
-                        }
-                        onClick={async () => {
-                          setQueueActionBusyId(item.id);
-                          try {
-                            await onPromoteQueuedToSteer(item.id);
-                          } catch (err) {
-                            setError(err instanceof Error ? err.message : String(err));
-                          } finally {
-                            setQueueActionBusyId(null);
+                    <div className={styles.queuedRowActions}>
+                      {onPromoteQueuedToSteer && (
+                        <button
+                          type="button"
+                          className={styles.queuedActionBtn}
+                          data-kind="steer"
+                          disabled={queueActionBusyId !== null || isOptimisticActiveRun}
+                          title={
+                            isLiveRemoteRun
+                              ? "Redirect current turn and run this immediately"
+                              : "Send this message immediately"
                           }
-                        }}
-                      >
-                        <CornerDownRight size={11} />
-                        <span>{rowBusy ? "…" : isLiveRemoteRun ? "Steer" : "Send"}</span>
-                      </button>
-                    )}
-                    {onEditQueuedMessage && (
-                      <button
-                        type="button"
-                        className={styles.queuedActionBtn}
-                        data-kind="icon"
-                        disabled={queueActionBusyId !== null}
-                        aria-label="Edit queued message"
-                        title="Edit in composer"
-                        onClick={async () => {
-                          setQueueActionBusyId(item.id);
-                          try {
-                            await onEditQueuedMessage(item);
-                            focusIfFinePointer(editorRef.current);
-                          } catch (err) {
-                            setError(err instanceof Error ? err.message : String(err));
-                          } finally {
-                            setQueueActionBusyId(null);
-                          }
-                        }}
-                      >
-                        <Pencil size={12} />
-                      </button>
-                    )}
-                    {onDeleteQueuedMessage && (
-                      <button
-                        type="button"
-                        className={styles.queuedActionBtn}
-                        data-kind="icon"
-                        disabled={queueActionBusyId !== null}
-                        aria-label="Remove queued message"
-                        title="Remove from queue"
-                        onClick={async () => {
-                          setQueueActionBusyId(item.id);
-                          try {
-                            await onDeleteQueuedMessage(item.id);
-                          } catch (err) {
-                            setError(err instanceof Error ? err.message : String(err));
-                          } finally {
-                            setQueueActionBusyId(null);
-                          }
-                        }}
-                      >
-                        <X size={13} />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
+                          onClick={async () => {
+                            setQueueActionBusyId(item.id);
+                            try {
+                              await onPromoteQueuedToSteer(item.id);
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setQueueActionBusyId(null);
+                            }
+                          }}
+                        >
+                          <CornerDownRight size={11} />
+                          <span>{rowBusy ? "…" : isLiveRemoteRun ? "Steer" : "Send"}</span>
+                        </button>
+                      )}
+                      {onEditQueuedMessage && (
+                        <button
+                          type="button"
+                          className={styles.queuedActionBtn}
+                          data-kind="icon"
+                          disabled={queueActionBusyId !== null}
+                          aria-label="Edit queued message"
+                          title="Edit in composer"
+                          onClick={async () => {
+                            setQueueActionBusyId(item.id);
+                            try {
+                              await onEditQueuedMessage(item);
+                              focusIfFinePointer(editorRef.current);
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setQueueActionBusyId(null);
+                            }
+                          }}
+                        >
+                          <Pencil size={12} />
+                        </button>
+                      )}
+                      {onDeleteQueuedMessage && (
+                        <button
+                          type="button"
+                          className={styles.queuedActionBtn}
+                          data-kind="icon"
+                          disabled={queueActionBusyId !== null}
+                          aria-label="Remove queued message"
+                          title="Remove from queue"
+                          onClick={async () => {
+                            setQueueActionBusyId(item.id);
+                            try {
+                              await onDeleteQueuedMessage(item.id);
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setQueueActionBusyId(null);
+                            }
+                          }}
+                        >
+                          <X size={13} />
+                        </button>
+                      )}
+                    </div>
+                  </m.div>
+                );
+              })}
+            </AnimatePresence>
           </div>
         </section>
-      )}
+      </CollapsibleMotion>
 
       <section
         className={`${styles.composerSurface} ${attStyles.composerDropHost}`}
@@ -4277,59 +4289,124 @@ export function ChatComposer({
           </div>
 
           <div className={styles.composerActions}>
-            {showLiveDraftActions ? (
-              <>
-                {onCancelRun && (
-                  <>
-                    <button
-                      type="button"
-                      className={styles.stopIconBtn}
-                      aria-label="Stop current run"
-                      title="Stop current run"
-                      disabled={stoppingRun}
-                      onClick={async () => {
-                        if (!activeRunId) return;
-                        setStoppingRun(true);
-                        try {
-                          await onCancelRun(activeRunId);
-                        } finally {
-                          setStoppingRun(false);
-                        }
-                      }}
-                    >
-                      <Square
-                        size={10}
-                        fill="currentColor"
-                        strokeWidth={1.5}
-                        className={styles.stopGlyph}
-                        aria-hidden="true"
-                      />
-                      <span className={styles.stopLiveLabel}>
-                        {stoppingRun ? "Stopping…" : "Stop"}
-                      </span>
-                    </button>
-                    <span className={styles.composerActionsDivider} aria-hidden="true" />
-                  </>
-                )}
-                <button
-                  type="button"
-                  className={styles.steerBtn}
-                  aria-label="Steer current run immediately"
-                  title={`Redirect current turn now (${shortcutLabels.steerTitle})`}
-                  disabled={!canQueueOrSteer}
-                  onClick={() => void submitMessage("steer", "pointer")}
+            <AnimatePresence mode="popLayout" initial={false}>
+              {showLiveDraftActions ? (
+                <m.div
+                  key="actions-live-draft"
+                  initial={{ opacity: 0, x: 8, scale: 0.96 }}
+                  animate={{ opacity: 1, x: 0, scale: 1 }}
+                  exit={{ opacity: 0, x: 6, scale: 0.96 }}
+                  transition={VAEL_SPRING_SNAPPY}
+                  style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
                 >
-                  <CornerDownRight size={13} strokeWidth={2.15} aria-hidden="true" />
-                  <span>Steer</span>
-                  <span className={styles.actionKbd}>{shortcutLabels.steerKey}</span>
-                </button>
-                <button
+                  {onCancelRun && (
+                    <>
+                      <button
+                        type="button"
+                        className={styles.stopIconBtn}
+                        aria-label="Stop current run"
+                        title="Stop current run"
+                        disabled={stoppingRun}
+                        onClick={async () => {
+                          if (!activeRunId) return;
+                          setStoppingRun(true);
+                          try {
+                            await onCancelRun(activeRunId);
+                          } finally {
+                            setStoppingRun(false);
+                          }
+                        }}
+                      >
+                        <Square
+                          size={10}
+                          fill="currentColor"
+                          strokeWidth={1.5}
+                          className={styles.stopGlyph}
+                          aria-hidden="true"
+                        />
+                        <span className={styles.stopLiveLabel}>
+                          {stoppingRun ? "Stopping…" : "Stop"}
+                        </span>
+                      </button>
+                      <span className={styles.composerActionsDivider} aria-hidden="true" />
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className={styles.steerBtn}
+                    aria-label="Steer current run immediately"
+                    title={`Redirect current turn now (${shortcutLabels.steerTitle})`}
+                    disabled={!canQueueOrSteer}
+                    onClick={() => void submitMessage("steer", "pointer")}
+                  >
+                    <CornerDownRight size={13} strokeWidth={2.15} aria-hidden="true" />
+                    <span>Steer</span>
+                    <span className={styles.actionKbd}>{shortcutLabels.steerKey}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.sendBtn}
+                    aria-label="Queue follow-up message"
+                    title={`Send automatically when the current turn finishes (${shortcutLabels.sendTitle})`}
+                    disabled={!canQueueOrSteer}
+                    onClick={() => void submitMessage("queue", "pointer")}
+                  >
+                    <ArrowUp
+                      size={15}
+                      strokeWidth={2.25}
+                      className={styles.sendGlyph}
+                      aria-hidden="true"
+                    />
+                    <span className={styles.sendBtnLabel}>Queue</span>
+                    <span className={styles.actionKbd}>{shortcutLabels.sendKey}</span>
+                  </button>
+                </m.div>
+              ) : activeRunId && onCancelRun ? (
+                <m.button
+                  key="actions-stop"
+                  type="button"
+                  className={styles.stopBtn}
+                  initial={{ opacity: 0, scale: 0.94 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.94 }}
+                  transition={VAEL_SPRING_SNAPPY}
+                  aria-label={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
+                  title={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
+                  disabled={stoppingRun || isOptimisticActiveRun}
+                  onClick={async () => {
+                    if (isOptimisticActiveRun) return;
+                    setStoppingRun(true);
+                    try {
+                      await onCancelRun(activeRunId);
+                    } finally {
+                      setStoppingRun(false);
+                    }
+                  }}
+                >
+                  <Square
+                    size={10}
+                    fill="currentColor"
+                    strokeWidth={1.5}
+                    className={styles.stopGlyph}
+                    aria-hidden="true"
+                  />
+                  <span className={styles.sendBtnLabel}>
+                    {isOptimisticActiveRun ? "Sending…" : stoppingRun ? "Stopping…" : "Stop"}
+                  </span>
+                </m.button>
+              ) : (
+                <m.button
+                  key="actions-send"
                   type="button"
                   className={styles.sendBtn}
-                  aria-label="Queue follow-up message"
-                  title={`Send automatically when the current turn finishes (${shortcutLabels.sendTitle})`}
-                  disabled={!canQueueOrSteer}
-                  onClick={() => void submitMessage("queue", "pointer")}
+                  initial={{ opacity: 0, scale: 0.94 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.94 }}
+                  transition={VAEL_SPRING_SNAPPY}
+                  aria-label={mode === "draft" ? "Start task" : "Send message"}
+                  title={`${mode === "draft" ? "Start task" : "Send message"} (${shortcutLabels.sendTitle})`}
+                  disabled={!canSend}
+                  onClick={() => void submitMessage("default", "pointer")}
                 >
                   <ArrowUp
                     size={15}
@@ -4337,59 +4414,15 @@ export function ChatComposer({
                     className={styles.sendGlyph}
                     aria-hidden="true"
                   />
-                  <span className={styles.sendBtnLabel}>Queue</span>
-                  <span className={styles.actionKbd}>{shortcutLabels.sendKey}</span>
-                </button>
-              </>
-            ) : activeRunId && onCancelRun ? (
-              <button
-                type="button"
-                className={styles.stopBtn}
-                aria-label={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
-                title={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
-                disabled={stoppingRun || isOptimisticActiveRun}
-                onClick={async () => {
-                  if (isOptimisticActiveRun) return;
-                  setStoppingRun(true);
-                  try {
-                    await onCancelRun(activeRunId);
-                  } finally {
-                    setStoppingRun(false);
-                  }
-                }}
-              >
-                <Square
-                  size={10}
-                  fill="currentColor"
-                  strokeWidth={1.5}
-                  className={styles.stopGlyph}
-                  aria-hidden="true"
-                />
-                <span className={styles.sendBtnLabel}>
-                  {isOptimisticActiveRun ? "Sending…" : stoppingRun ? "Stopping…" : "Stop"}
-                </span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                className={styles.sendBtn}
-                aria-label={mode === "draft" ? "Start task" : "Send message"}
-                title={`${mode === "draft" ? "Start task" : "Send message"} (${shortcutLabels.sendTitle})`}
-                disabled={!canSend}
-                onClick={() => void submitMessage("default", "pointer")}
-              >
-                <ArrowUp
-                  size={15}
-                  strokeWidth={2.25}
-                  className={styles.sendGlyph}
-                  aria-hidden="true"
-                />
-                <span className={styles.sendBtnLabel}>
-                  {submitting ? "Sending..." : mode === "draft" ? "Start" : "Send"}
-                </span>
-                {!submitting && <span className={styles.actionKbd}>{shortcutLabels.sendKey}</span>}
-              </button>
-            )}
+                  <span className={styles.sendBtnLabel}>
+                    {submitting ? "Sending..." : mode === "draft" ? "Start" : "Send"}
+                  </span>
+                  {!submitting && (
+                    <span className={styles.actionKbd}>{shortcutLabels.sendKey}</span>
+                  )}
+                </m.button>
+              )}
+            </AnimatePresence>
           </div>
         </div>
       </section>

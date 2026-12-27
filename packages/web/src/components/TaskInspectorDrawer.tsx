@@ -16,7 +16,8 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import * as m from "motion/react-m";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import {
   getVisibleInspectorTabs,
@@ -34,6 +35,7 @@ import styles from "../styles/diff-inspector.module.css";
 import previewStyles from "../styles/file-preview.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
+import { VAEL_SPRING_SNAPPY } from "../ui/index.js";
 import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import { DiffInspectorDrawer } from "./DiffInspectorDrawer.js";
 import { FilePreviewPane } from "./FilePreviewPane.js";
@@ -119,6 +121,7 @@ export function TaskInspectorDrawer({
   );
 
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const tabIndicatorId = useId();
   const [unmountingSlug, setUnmountingSlug] = useState<string | null>(null);
   const [unmountError, setUnmountError] = useState<string | null>(null);
   const [taskDiffs, setTaskDiffs] = useState<TaskRepoDiff[]>([]);
@@ -307,6 +310,14 @@ export function TaskInspectorDrawer({
                     >
                       <X size={11} />
                     </button>
+                    {isActive && (
+                      <m.span
+                        layoutId={tabIndicatorId}
+                        className={styles.tabActiveIndicator}
+                        transition={VAEL_SPRING_SNAPPY}
+                        aria-hidden="true"
+                      />
+                    )}
                   </div>
                 );
               }
@@ -345,6 +356,14 @@ export function TaskInspectorDrawer({
                   >
                     <X size={11} />
                   </button>
+                  {isActive && (
+                    <m.span
+                      layoutId={tabIndicatorId}
+                      className={styles.tabActiveIndicator}
+                      transition={VAEL_SPRING_SNAPPY}
+                      aria-hidden="true"
+                    />
+                  )}
                 </div>
               );
             })

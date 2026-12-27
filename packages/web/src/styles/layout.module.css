@@ -1573,7 +1573,12 @@
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 0px;
+  transition: grid-template-columns 220ms var(--ease-out);
+}
+
+.stageGrid[data-resizing="true"] {
+  transition: none;
 }
 
 .stageGrid[data-inspector-open="true"] {
@@ -1591,6 +1596,13 @@
   display: flex;
   flex-direction: column;
   overflow: visible;
+  transition: opacity 160ms var(--ease-out);
+}
+
+.inspectorSlot[data-open="false"] {
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .splitSash {
@@ -1896,8 +1908,10 @@
     gap: 16px;
   }
 
+  .stageGrid,
   .stageGrid[data-inspector-open="true"] {
     grid-template-columns: minmax(0, 1fr);
+    transition: none;
   }
 }
 

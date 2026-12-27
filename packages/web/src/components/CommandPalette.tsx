@@ -17,11 +17,13 @@ import {
   Sun,
   Terminal,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import * as m from "motion/react-m";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { CURATED_PALETTE_PRESETS, PALETTE_PRESET_ORDER } from "../lib/palette.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/command.module.css";
 import ui from "../styles/ui.module.css";
+import { VAEL_SPRING_SNAPPY } from "../ui/index.js";
 
 interface PaletteItem {
   id: string;
@@ -63,6 +65,7 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const activeItemLayoutId = useId();
 
   useEffect(() => {
     if (open) {
@@ -361,15 +364,24 @@ export function CommandPalette({
                     <div className={styles.groupLabel}>Actions</div>
                     {actionsGroup.map((item) => {
                       const idx = items.indexOf(item);
+                      const isActive = idx === clampedIndex;
                       return (
                         <button
                           key={item.id}
                           type="button"
                           className={styles.item}
-                          data-active={idx === clampedIndex}
+                          data-active={isActive}
                           onMouseEnter={() => setActiveIndex(idx)}
                           onClick={() => executeItem(item)}
                         >
+                          {isActive && (
+                            <m.span
+                              layoutId={activeItemLayoutId}
+                              className={styles.itemActiveBg}
+                              transition={VAEL_SPRING_SNAPPY}
+                              aria-hidden="true"
+                            />
+                          )}
                           <span className={styles.itemLeft}>
                             {item.icon}
                             <span className={styles.itemTitle}>{item.title}</span>
@@ -386,15 +398,24 @@ export function CommandPalette({
                     <div className={styles.groupLabel}>Tasks</div>
                     {tasksGroup.map((item) => {
                       const idx = items.indexOf(item);
+                      const isActive = idx === clampedIndex;
                       return (
                         <button
                           key={item.id}
                           type="button"
                           className={styles.item}
-                          data-active={idx === clampedIndex}
+                          data-active={isActive}
                           onMouseEnter={() => setActiveIndex(idx)}
                           onClick={() => executeItem(item)}
                         >
+                          {isActive && (
+                            <m.span
+                              layoutId={activeItemLayoutId}
+                              className={styles.itemActiveBg}
+                              transition={VAEL_SPRING_SNAPPY}
+                              aria-hidden="true"
+                            />
+                          )}
                           <span className={styles.itemLeft}>
                             {item.icon}
                             <span className={styles.itemTitle}>{item.title}</span>

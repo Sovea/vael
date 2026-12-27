@@ -2961,18 +2961,25 @@
   gap: 16px;
 }
 
-.scrollToBottomBtn {
+.scrollToBottomAnchor {
   position: absolute;
   left: 50%;
   bottom: 14px;
   transform: translateX(-50%);
   z-index: 6;
+  pointer-events: none;
+}
+
+.scrollToBottomBtn {
+  pointer-events: auto;
   height: 32px;
   min-width: 32px;
   padding: 0 9px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-subtle);
-  background: var(--bg-surface-raised);
+  background: color-mix(in srgb, var(--bg-surface-raised) 94%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   color: var(--text-secondary);
   box-shadow: var(--shadow-card);
   display: inline-flex;
@@ -2982,15 +2989,13 @@
   transition:
     color 120ms var(--ease-out),
     border-color 120ms var(--ease-out),
-    background 120ms var(--ease-out),
-    transform 120ms var(--ease-out);
+    background 120ms var(--ease-out);
 }
 
 .scrollToBottomBtn:hover {
   color: var(--text-primary);
   border-color: var(--border-strong);
   background: var(--bg-surface-hover);
-  transform: translateX(-50%) translateY(-1px);
 }
 
 .scrollToBottomBtn[data-unread="true"] {
@@ -3519,46 +3524,142 @@
   margin: 4px 0 6px;
 }
 
+.delegationBranch {
+  position: relative;
+  padding-left: 19px;
+}
+
+/* Delicate curved hairline forking off the parent spine into a borderless subagent branch */
+.delegationBranch::before {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: -6px;
+  width: 13px;
+  height: 20px;
+  border-left: 1.5px solid color-mix(in srgb, var(--accent-companion) 40%, var(--frontier-spine));
+  border-bottom: 1.5px solid color-mix(in srgb, var(--accent-companion) 40%, var(--frontier-spine));
+  border-bottom-left-radius: 9px;
+  pointer-events: none;
+  transition: border-color 200ms var(--ease-out);
+}
+
+.delegationBranch[data-status="failed"]::before {
+  border-left-color: color-mix(in srgb, var(--status-failed) 52%, var(--frontier-spine));
+  border-bottom-color: color-mix(in srgb, var(--status-failed) 52%, var(--frontier-spine));
+}
+
 .delegationCard {
-  border: 1px solid var(--border-hairline);
-  border-left: 2.5px solid var(--border-strong);
+  position: relative;
+  border: 0;
   border-radius: var(--radius-md);
-  background: var(--bg-surface);
-  overflow: hidden;
-}
-
-.delegationCard[data-status="running"],
-.delegationCard[data-status="starting"] {
-  border-left-color: var(--status-active);
-}
-
-.delegationCard[data-status="failed"] {
-  border-left-color: var(--status-failed);
-}
-
-.delegationCard[data-status="waiting_decision"],
-.delegationCard[data-status="waiting_children"] {
-  border-left-color: var(--brand-gold);
+  background: transparent;
 }
 
 .delegationSummary {
+  appearance: none;
+  width: 100%;
+  border: 0;
+  background: transparent;
   cursor: pointer;
-  list-style: none;
-  padding: 10px 14px;
+  padding: 5px 8px 5px 4px;
+  border-radius: var(--radius-sm);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   font-size: 12.5px;
+  text-align: left;
   user-select: none;
-}
-
-.delegationSummary::-webkit-details-marker {
-  display: none;
+  transition: background-color 110ms var(--ease-out);
 }
 
 .delegationSummary:hover {
   background: var(--bg-surface-hover);
+}
+
+.delegationSummary:focus-visible {
+  outline: 1.5px solid var(--accent-interactive);
+  outline-offset: 1px;
+}
+
+.delegationChevron {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  opacity: 0.78;
+  transition: transform 160ms var(--ease-out);
+}
+
+.delegationGlyph {
+  width: 6px;
+  height: 6px;
+  border-radius: 1.5px;
+  transform: rotate(45deg);
+  background: var(--accent-companion);
+  flex-shrink: 0;
+  transition:
+    background-color 180ms var(--ease-out),
+    border-radius 180ms var(--ease-out);
+}
+
+.delegationGlyph[data-status="running"],
+.delegationGlyph[data-status="starting"] {
+  background: var(--accent-companion);
+  animation: delegationBreath 2s ease-in-out infinite;
+}
+
+.delegationGlyph[data-status="completed"] {
+  background: var(--status-review);
+  border-radius: 50%;
+  transform: none;
+}
+
+.delegationGlyph[data-status="failed"] {
+  background: var(--status-failed);
+  border-radius: 50%;
+  transform: none;
+}
+
+@keyframes delegationBreath {
+  0%,
+  100% {
+    transform: rotate(45deg) scale(0.88);
+    opacity: 0.82;
+  }
+  50% {
+    transform: rotate(45deg) scale(1.1);
+    opacity: 1;
+  }
+}
+
+.delegationStatusText {
+  font-size: 11.5px;
+  font-weight: 540;
+  text-transform: capitalize;
+  color: var(--text-muted);
+}
+
+.delegationStatusText[data-tone="review"] {
+  color: var(--status-review);
+}
+
+.delegationStatusText[data-tone="failed"] {
+  color: var(--status-failed);
+}
+
+.delegationStatusText[data-tone="decision"] {
+  color: var(--status-decision);
+}
+
+.delegationStatusText[data-tone="active"] {
+  color: var(--status-active);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .delegationGlyph[data-status="running"],
+  .delegationGlyph[data-status="starting"] {
+    animation: none;
+  }
 }
 
 .reviewCard {
@@ -3699,11 +3800,10 @@
 }
 
 .delegationBody {
-  padding: 10px 14px 14px;
-  border-top: 1px solid var(--border-hairline);
+  padding: 4px 4px 8px 18px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .delegationBrief {

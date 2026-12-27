@@ -115,6 +115,18 @@
   position: relative;
   display: flex;
   flex-direction: column;
+  animation: ledgerRowSettle 220ms var(--ease-out) both;
+}
+
+@keyframes ledgerRowSettle {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .spineNode {
@@ -858,17 +870,25 @@ button.frontierTarget:hover {
 /* =====================================================================
    FLOATING LIVE FRONTIER PILL (Viewport Scroll-Away Telemetry)
    ===================================================================== */
-.frontierPill {
+.frontierPillAnchor {
   position: absolute;
   left: 50%;
   bottom: 14px;
   transform: translateX(-50%);
   z-index: 6;
+  max-width: min(420px, calc(100% - 28px));
+  pointer-events: none;
+}
+
+.frontierPill {
+  pointer-events: auto;
   height: 33px;
   padding: 0 12px 0 10px;
   border-radius: var(--radius-pill);
   border: 1px solid color-mix(in srgb, var(--frontier-live) 34%, var(--border-subtle));
-  background: var(--bg-surface-raised);
+  background: color-mix(in srgb, var(--bg-surface-raised) 94%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   color: var(--text-primary);
   box-shadow: var(--shadow-card);
   display: inline-flex;
@@ -876,16 +896,14 @@ button.frontierTarget:hover {
   gap: 7px;
   font-size: 12px;
   font-weight: 530;
-  max-width: min(420px, calc(100% - 28px));
+  max-width: 100%;
   transition:
     background-color 120ms var(--ease-out),
-    border-color 120ms var(--ease-out),
-    transform 120ms var(--ease-out);
+    border-color 120ms var(--ease-out);
 }
 
 .frontierPill:hover {
   background: var(--bg-surface-hover);
-  transform: translateX(-50%) translateY(-1px);
 }
 
 .frontierPill[data-tone="blocked"] {
@@ -958,6 +976,7 @@ button.frontierTarget:hover {
   .frontierVerb,
   .inkCaret,
   .subagentLiveDot,
+  .ledgerRow,
   .receiptWrap {
     animation: none;
   }

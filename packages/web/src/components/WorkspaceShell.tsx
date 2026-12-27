@@ -1,3 +1,5 @@
+import { AnimatePresence } from "motion/react";
+import * as m from "motion/react-m";
 import {
   type CSSProperties,
   type ReactNode,
@@ -19,6 +21,7 @@ import {
 } from "../lib/pane-sizing.js";
 import { useViewport } from "../lib/viewport.js";
 import layout from "../styles/layout.module.css";
+import { VAEL_SPRING_GENTLE } from "../ui/index.js";
 import { SplitSash } from "./SplitSash.js";
 
 export interface WorkspaceShellProps {
@@ -85,6 +88,7 @@ export function WorkspaceShell({
   const stageGridRef = useRef<HTMLDivElement>(null);
   const inspectorSlotRef = useRef<HTMLDivElement>(null);
   const [sidebarResizing, setSidebarResizing] = useState(false);
+  const [inspectorResizing, setInspectorResizing] = useState(false);
 
   const hasInspector = Boolean(inspector);
   const desktopInspectorShowing = hasInspector && !isCompact;
@@ -250,42 +254,57 @@ export function WorkspaceShell({
             className={layout.stageGrid}
             style={stageGridStyle}
             data-inspector-open={hasInspector}
+            data-resizing={!isCompact && inspectorResizing ? "true" : "false"}
           >
             <section className={layout.detailCol}>
               {stage}
-              {bottomTerminal && (
-                <div
-                  style={{
-                    height: isCompact ? "min(44vh, 320px)" : terminalBottomHeight,
-                    flexShrink: 0,
-                    display: "flex",
-                    flexDirection: "column",
-                  }}
-                >
-                  {bottomTerminal}
-                </div>
-              )}
+              <AnimatePresence initial={false}>
+                {bottomTerminal && (
+                  <m.div
+                    key="bottom-terminal-dock"
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{
+                      height: isCompact ? "min(44vh, 320px)" : terminalBottomHeight,
+                      opacity: 1,
+                    }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={VAEL_SPRING_GENTLE}
+                    style={{
+                      flexShrink: 0,
+                      display: "flex",
+                      flexDirection: "column",
+                      overflow: "hidden",
+                    }}
+                  >
+                    {bottomTerminal}
+                  </m.div>
+                )}
+              </AnimatePresence>
             </section>
 
-            {hasInspector && (
-              <div ref={inspectorSlotRef} className={layout.inspectorSlot}>
-                {!isCompact && (
-                  <SplitSash
-                    edge="left"
-                    ariaLabel="Resize inspector panel"
-                    valueNow={inspectorWidth ?? 480}
-                    valueMin={INSPECTOR_MIN_WIDTH}
-                    valueMax={INSPECTOR_STORED_MAX_WIDTH}
-                    onDragStart={handleInspectorDragStart}
-                    onDrag={handleInspectorDrag}
-                    onDragEnd={handleInspectorDragEnd}
-                    onStep={handleInspectorStep}
-                    onReset={handleInspectorReset}
-                  />
-                )}
-                {inspector}
-              </div>
-            )}
+            <div
+              ref={inspectorSlotRef}
+              className={layout.inspectorSlot}
+              data-open={hasInspector ? "true" : "false"}
+              aria-hidden={!hasInspector}
+            >
+              {hasInspector && !isCompact && (
+                <SplitSash
+                  edge="left"
+                  ariaLabel="Resize inspector panel"
+                  valueNow={inspectorWidth ?? 480}
+                  valueMin={INSPECTOR_MIN_WIDTH}
+                  valueMax={INSPECTOR_STORED_MAX_WIDTH}
+                  onDragStart={handleInspectorDragStart}
+                  onDrag={handleInspectorDrag}
+                  onDragEnd={handleInspectorDragEnd}
+                  onDraggingChange={setInspectorResizing}
+                  onStep={handleInspectorStep}
+                  onReset={handleInspectorReset}
+                />
+              )}
+              {hasInspector && inspector}
+            </div>
           </div>
         )}
       </main>

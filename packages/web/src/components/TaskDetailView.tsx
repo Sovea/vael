@@ -48,7 +48,6 @@ import {
   FolderOpen,
   GitBranch,
   History,
-  Layers,
   Link2,
   MoreHorizontal,
   PanelLeft,
@@ -66,7 +65,19 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence } from "motion/react";
+import * as m from "motion/react-m";
+import {
+  memo,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { ApiError, vaelApi } from "../api/client.js";
 import { deleteComposerDraft } from "../lib/composer-drafts.js";
 import { counselNeedsDecision, counselTargetRunId } from "../lib/counsel.js";
@@ -120,7 +131,14 @@ import liveSpine from "../styles/live-spine.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
-import { AlertDialog, Checkbox, toast } from "../ui/index.js";
+import {
+  AlertDialog,
+  Checkbox,
+  CollapsibleMotion,
+  toast,
+  VAEL_SPRING_GENTLE,
+  VAEL_SPRING_SNAPPY,
+} from "../ui/index.js";
 import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import { RunAttachmentGallery } from "./AttachmentGallery.js";
 import {
@@ -152,6 +170,7 @@ function DecisionCard({
   isPrimaryPending: boolean;
 }) {
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
+  const plateLayoutId = useId();
   const [selected, setSelected] = useState<string>(
     decision.options.find((o) => o.recommended)?.id ?? decision.options[0]?.id ?? "",
   );
@@ -204,81 +223,102 @@ function DecisionCard({
   }, [isPrimaryPending, decision.status, decision.options, submit]);
 
   if (decision.status !== "pending") {
+    const selectedLabel =
+      decision.options.find((o) => o.id === decision.selectedOption)?.label ??
+      decision.selectedOption;
     return (
-      <div
-        style={{
-          padding: "10px 14px",
-          borderLeft: "2px solid var(--status-review)",
-          background: "var(--bg-surface)",
-          borderRadius: "var(--radius-sm)",
-          fontSize: 13,
-          display: "flex",
-          flexDirection: "column",
-          gap: 3,
-        }}
+      <m.div
+        className={ui.decisionSettledRow}
+        initial={{ opacity: 0, y: -4 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={VAEL_SPRING_GENTLE}
       >
-        <div className={ui.rowBetween}>
-          <strong>{decision.title}</strong>
-          {decision.selectedOption && (
-            <span className={ui.badge} data-tone="review">
-              {decision.selectedOption}
+        <span className={ui.decisionSettledDot} aria-hidden="true" />
+        <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+          <div style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap" }}>
+            <strong style={{ color: "var(--text-primary)", fontWeight: 560 }}>
+              {decision.title}
+            </strong>
+            {selectedLabel && (
+              <>
+                <span style={{ color: "var(--text-muted)" }}>·</span>
+                <span style={{ color: "var(--status-review)", fontWeight: 520 }}>
+                  {selectedLabel}
+                </span>
+              </>
+            )}
+          </div>
+          {decision.answerText && (
+            <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
+              {decision.answerText}
             </span>
           )}
         </div>
-        {decision.answerText && (
-          <span style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>
-            {decision.answerText}
-          </span>
-        )}
-      </div>
+      </m.div>
     );
   }
 
   return (
-    <div className={ui.decisionCard}>
+    <m.div
+      className={ui.decisionCard}
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={VAEL_SPRING_GENTLE}
+    >
       <div className={ui.rowBetween}>
-        <strong style={{ fontSize: 14.5 }}>{decision.title}</strong>
-        <span className={ui.badge} data-tone="decision">
-          Decision needed
-        </span>
+        <strong style={{ fontSize: 14, fontWeight: 620, letterSpacing: "-0.015em" }}>
+          {decision.title}
+        </strong>
       </div>
 
       {decision.contextMd && <MarkdownView content={decision.contextMd} taskId={decision.taskId} />}
 
       {decision.options.length > 0 && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          {decision.options.map((opt, idx) => (
-            <button
-              key={opt.id}
-              type="button"
-              className={ui.optionBtn}
-              data-selected={selected === opt.id}
-              onClick={() => setSelected(opt.id)}
-            >
-              <div className={ui.rowBetween}>
-                <span className={ui.row} style={{ gap: 8 }}>
-                  {isPrimaryPending && idx < 9 && <span className={ui.kbd}>{idx + 1}</span>}
-                  <span style={{ fontWeight: 600, fontSize: 13 }}>{opt.label}</span>
-                </span>
-                {opt.recommended && (
-                  <span className={ui.badge} data-tone="review">
-                    Recommended
-                  </span>
+        <div className={ui.decisionOptionsList}>
+          {decision.options.map((opt, idx) => {
+            const isSelected = selected === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                className={ui.optionBtn}
+                data-selected={isSelected}
+                onClick={() => setSelected(opt.id)}
+              >
+                {isSelected && (
+                  <m.span
+                    layoutId={plateLayoutId}
+                    className={ui.optionSelectedPlate}
+                    transition={VAEL_SPRING_SNAPPY}
+                    aria-hidden="true"
+                  />
                 )}
-              </div>
-              {opt.description && (
-                <span
-                  style={{
-                    fontSize: 12.5,
-                    color: "var(--text-secondary)",
-                    paddingLeft: isPrimaryPending && idx < 9 ? 26 : 0,
-                  }}
-                >
-                  {opt.description}
-                </span>
-              )}
-            </button>
-          ))}
+                <div className={ui.optionContent}>
+                  <div className={ui.rowBetween}>
+                    <span className={ui.row} style={{ gap: 9 }}>
+                      {isPrimaryPending && idx < 9 && (
+                        <span className={ui.optionIndex}>{idx + 1}</span>
+                      )}
+                      <span className={ui.optionLabel}>{opt.label}</span>
+                    </span>
+                    {opt.recommended && <span className={ui.optionRecText}>Recommended</span>}
+                  </div>
+                  {opt.description && (
+                    <span
+                      style={{
+                        fontSize: 12,
+                        color: isSelected ? "var(--text-secondary)" : "var(--text-muted)",
+                        paddingLeft: isPrimaryPending && idx < 9 ? 28 : 0,
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      {opt.description}
+                    </span>
+                  )}
+                </div>
+              </button>
+            );
+          })}
         </div>
       )}
 
@@ -293,7 +333,7 @@ function DecisionCard({
 
       <div className={ui.rowBetween}>
         <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-          {isPrimaryPending ? "Press 1–9 to pick, ⌘↵ to confirm" : ""}
+          {isPrimaryPending ? "Press 1–9 to pick · ⌘↵ to confirm" : ""}
         </span>
         <button
           type="button"
@@ -304,7 +344,7 @@ function DecisionCard({
           {submitting ? "Resuming..." : "Confirm & resume"}
         </button>
       </div>
-    </div>
+    </m.div>
   );
 }
 
@@ -358,14 +398,20 @@ function PermissionApprovalCard({
   }
 
   return (
-    <div className={ui.decisionCard} data-tone="approval">
+    <m.div
+      className={ui.decisionCard}
+      data-tone="approval"
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={VAEL_SPRING_GENTLE}
+    >
       <div className={ui.rowBetween}>
         <div className={ui.row} style={{ gap: 7 }}>
           <Shield size={14} color="var(--status-approval)" />
-          <strong style={{ fontSize: 13.5 }}>Tool approval needed</strong>
+          <strong style={{ fontSize: 13.5, fontWeight: 620 }}>Tool approval needed</strong>
           {request.toolKind && <span className={ui.monoChip}>{request.toolKind}</span>}
         </div>
-        <span className={ui.badge} data-tone="approval">
+        <span style={{ fontSize: 11.5, fontWeight: 560, color: "var(--status-approval)" }}>
           Waiting for approval
         </span>
       </div>
@@ -374,26 +420,7 @@ function PermissionApprovalCard({
         {request.toolTitle}
       </div>
 
-      {inputText && (
-        <pre
-          className="mono"
-          style={{
-            margin: 0,
-            padding: "8px 10px",
-            borderRadius: "var(--radius-sm)",
-            background: "var(--bg-canvas)",
-            border: "1px solid var(--border-hairline)",
-            fontSize: 11.5,
-            color: "var(--text-secondary)",
-            maxHeight: 160,
-            overflow: "auto",
-            whiteSpace: "pre-wrap",
-            wordBreak: "break-word",
-          }}
-        >
-          {inputText}
-        </pre>
-      )}
+      {inputText && <pre className={`mono ${ui.approvalPayloadPre}`}>{inputText}</pre>}
 
       <div className={ui.row} style={{ flexWrap: "wrap", gap: 6 }}>
         {request.options.length > 0 ? (
@@ -458,6 +485,54 @@ function PermissionApprovalCard({
             <span>Switch turn to Auto-All</span>
           </button>
         )}
+      </div>
+    </m.div>
+  );
+}
+
+function DelegatedBranchCard({
+  status,
+  defaultOpen,
+  headerLeft,
+  headerRight,
+  children,
+}: {
+  status: RunRecord["status"];
+  defaultOpen: boolean;
+  headerLeft: ReactNode;
+  headerRight: ReactNode;
+  children: ReactNode;
+}) {
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+  const expanded = userExpanded ?? defaultOpen;
+
+  return (
+    <div className={styles.delegationBranch} data-status={status}>
+      <div className={styles.delegationCard} data-status={status}>
+        <button
+          type="button"
+          className={styles.delegationSummary}
+          aria-expanded={expanded}
+          onClick={() => setUserExpanded(!expanded)}
+        >
+          <div className={ui.row} style={{ gap: 7, minWidth: 0, flexWrap: "wrap" }}>
+            <ChevronRight
+              size={12}
+              className={styles.delegationChevron}
+              style={expanded ? { transform: "rotate(90deg)" } : undefined}
+              aria-hidden="true"
+            />
+            <span className={styles.delegationGlyph} data-status={status} aria-hidden="true" />
+            {headerLeft}
+          </div>
+          <div className={ui.row} style={{ gap: 8, flexShrink: 0 }}>
+            {headerRight}
+          </div>
+        </button>
+
+        <CollapsibleMotion open={expanded}>
+          <div className={styles.delegationBody}>{children}</div>
+        </CollapsibleMotion>
       </div>
     </div>
   );
@@ -1592,15 +1667,12 @@ const RunTurn = memo(function RunTurn({
   if (isDelegatedChild) {
     return (
       <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <details
-          className={styles.delegationCard}
-          data-status={run.status}
-          open={isStreaming || run.status === "failed" || decisions.length > 0}
-        >
-          <summary className={styles.delegationSummary}>
-            <div className={ui.row} style={{ gap: 8, minWidth: 0, flexWrap: "wrap" }}>
-              <Layers size={13} color="var(--brand-gold)" />
-              <strong style={{ color: "var(--text-primary)", fontSize: 12.5 }}>
+        <DelegatedBranchCard
+          status={run.status}
+          defaultOpen={isStreaming || run.status === "failed" || decisions.length > 0}
+          headerLeft={
+            <>
+              <strong style={{ color: "var(--text-primary)", fontSize: 12.5, fontWeight: 600 }}>
                 {profileDisplayName ?? run.alias}
               </strong>
               <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
@@ -1641,8 +1713,10 @@ const RunTurn = memo(function RunTurn({
                   <span>{runLiveState.frontierLabel}</span>
                 </span>
               )}
-            </div>
-            <div className={ui.row} style={{ gap: 8, flexShrink: 0 }}>
+            </>
+          }
+          headerRight={
+            <>
               {tokenLabel && (
                 <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
                   {tokenLabel}
@@ -1665,7 +1739,7 @@ const RunTurn = memo(function RunTurn({
               )}
               {!isStreaming && (
                 <span
-                  className={ui.badge}
+                  className={styles.delegationStatusText}
                   data-tone={
                     run.status === "completed"
                       ? "review"
@@ -1679,85 +1753,83 @@ const RunTurn = memo(function RunTurn({
                   {run.status.replace(/_/g, " ")}
                 </span>
               )}
-            </div>
-          </summary>
+            </>
+          }
+        >
+          {run.routingSource !== "legacy" && run.routingReason && (
+            <div className={styles.routingReason}>{run.routingReason}</div>
+          )}
+          <div className={styles.delegationBrief}>
+            {(() => {
+              const allAtts = run.attachments ?? [];
+              const citedIds = extractCitedAttachmentIds(run.prompt, allAtts);
+              const unreferencedAtts = allAtts.filter((a) => !citedIds.has(a.id));
+              return (
+                <>
+                  {run.prompt.trim().length > 0 && (
+                    <PromptRichText
+                      text={run.prompt}
+                      catalog={promptCatalog}
+                      attachments={allAtts}
+                      onOpenFile={(filePath) => onOpenFile({ path: filePath })}
+                      onOpenRepoFiles={() => onOpenInspectorTool("files")}
+                    />
+                  )}
+                  {unreferencedAtts.length > 0 && (
+                    <RunAttachmentGallery
+                      attachments={unreferencedAtts}
+                      allTurnAttachments={allAtts}
+                      hasPromptText={run.prompt.trim().length > 0}
+                      align="start"
+                      onOpenFile={(filePath) => onOpenFile({ path: filePath })}
+                    />
+                  )}
+                </>
+              );
+            })()}
+          </div>
 
-          <div className={styles.delegationBody}>
-            {run.routingSource !== "legacy" && run.routingReason && (
-              <div className={styles.routingReason}>{run.routingReason}</div>
-            )}
-            <div className={styles.delegationBrief}>
-              {(() => {
-                const allAtts = run.attachments ?? [];
-                const citedIds = extractCitedAttachmentIds(run.prompt, allAtts);
-                const unreferencedAtts = allAtts.filter((a) => !citedIds.has(a.id));
-                return (
-                  <>
-                    {run.prompt.trim().length > 0 && (
-                      <PromptRichText
-                        text={run.prompt}
-                        catalog={promptCatalog}
-                        attachments={allAtts}
-                        onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-                        onOpenRepoFiles={() => onOpenInspectorTool("files")}
-                      />
-                    )}
-                    {unreferencedAtts.length > 0 && (
-                      <RunAttachmentGallery
-                        attachments={unreferencedAtts}
-                        allTurnAttachments={allAtts}
-                        hasPromptText={run.prompt.trim().length > 0}
-                        align="start"
-                        onOpenFile={(filePath) => onOpenFile({ path: filePath })}
-                      />
-                    )}
-                  </>
-                );
-              })()}
-            </div>
-
-            <RunTranscriptTimeline
-              run={run}
-              blocks={blocks}
-              runMountEvents={runMountEvents}
-              delegatedChildren={renderedDelegatedChildren}
-              stoppedActions={
-                isUserStoppedRun(run) ? (
-                  <StoppedTurnActions
-                    run={run}
-                    canRetry={canRetry && isLatestAttempt}
-                    onRetryRun={onRetryRun}
-                  />
-                ) : undefined
-              }
-              activeSubagentCount={activeSubagentCount}
-              hasPendingPermission={hasPendingPermission}
-              hasPendingDecision={hasPendingDecision}
-              hasDeltaContext={hasDeltaContext}
-              isStreaming={isStreaming}
-              idlePlaceholder="Waking subagent"
-              taskId={run.taskId}
-              baseDir={run.cwdScope}
-              onOpenFile={handleOpenRunFile}
-              onOpenToolOutput={onOpenToolOutput}
-              onOpenInspectorTool={onOpenInspectorTool}
-              knownFileRefs={knownFileRefs}
-              mountedSlugs={mountedSlugs}
-              skillPathByNamespacedName={skillPathByNamespacedName}
-            />
-
-            {!isUserStoppedRun(run) &&
-              (Boolean(run.errorMessage?.trim()) ||
-                run.status === "failed" ||
-                (run.status === "cancelled" && run.interruptedReason !== "steered")) && (
-                <RunErrorCard
+          <RunTranscriptTimeline
+            run={run}
+            blocks={blocks}
+            runMountEvents={runMountEvents}
+            delegatedChildren={renderedDelegatedChildren}
+            stoppedActions={
+              isUserStoppedRun(run) ? (
+                <StoppedTurnActions
                   run={run}
                   canRetry={canRetry && isLatestAttempt}
                   onRetryRun={onRetryRun}
                 />
-              )}
-          </div>
-        </details>
+              ) : undefined
+            }
+            activeSubagentCount={activeSubagentCount}
+            hasPendingPermission={hasPendingPermission}
+            hasPendingDecision={hasPendingDecision}
+            hasDeltaContext={hasDeltaContext}
+            isStreaming={isStreaming}
+            idlePlaceholder="Waking subagent"
+            taskId={run.taskId}
+            baseDir={run.cwdScope}
+            onOpenFile={handleOpenRunFile}
+            onOpenToolOutput={onOpenToolOutput}
+            onOpenInspectorTool={onOpenInspectorTool}
+            knownFileRefs={knownFileRefs}
+            mountedSlugs={mountedSlugs}
+            skillPathByNamespacedName={skillPathByNamespacedName}
+          />
+
+          {!isUserStoppedRun(run) &&
+            (Boolean(run.errorMessage?.trim()) ||
+              run.status === "failed" ||
+              (run.status === "cancelled" && run.interruptedReason !== "steered")) && (
+              <RunErrorCard
+                run={run}
+                canRetry={canRetry && isLatestAttempt}
+                onRetryRun={onRetryRun}
+              />
+            )}
+        </DelegatedBranchCard>
 
         {decisions.map((d) => (
           <DecisionCard
@@ -5883,30 +5955,41 @@ export function TaskDetailView({
           </div>
         </div>
 
-        {showScrollToBottom &&
-          (activeRun && activeRunFrontier ? (
-            <LiveFrontierPill
-              label={activeRunFrontier.frontierLabel}
-              tone={activeRunFrontier.tone === "blocked" ? "blocked" : "live"}
-              blockedReason={activeRunFrontier.blockedReason}
-              startedAt={activeRun.startedAt}
-              createdAt={activeRun.createdAt}
-              paused={activeRunFrontier.tone === "blocked"}
-              onClick={() => enterFollowing()}
-            />
-          ) : (
-            <button
-              type="button"
-              className={styles.scrollToBottomBtn}
-              data-unread={hasUnreadBelow ? "true" : "false"}
-              aria-label="Scroll to latest message"
-              title="Scroll to latest message"
-              onClick={() => enterFollowing()}
-            >
-              {hasUnreadBelow && <span className={styles.scrollToBottomDot} aria-hidden="true" />}
-              <ArrowDown size={14} />
-            </button>
-          ))}
+        <AnimatePresence>
+          {showScrollToBottom &&
+            (activeRun && activeRunFrontier ? (
+              <LiveFrontierPill
+                key="live-frontier-pill"
+                label={activeRunFrontier.frontierLabel}
+                tone={activeRunFrontier.tone === "blocked" ? "blocked" : "live"}
+                blockedReason={activeRunFrontier.blockedReason}
+                startedAt={activeRun.startedAt}
+                createdAt={activeRun.createdAt}
+                paused={activeRunFrontier.tone === "blocked"}
+                onClick={() => enterFollowing()}
+              />
+            ) : (
+              <div key="scroll-to-bottom-pill" className={styles.scrollToBottomAnchor}>
+                <m.button
+                  type="button"
+                  className={styles.scrollToBottomBtn}
+                  data-unread={hasUnreadBelow ? "true" : "false"}
+                  aria-label="Scroll to latest message"
+                  title="Scroll to latest message"
+                  initial={{ opacity: 0, y: 12, scale: 0.92 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 10, scale: 0.92 }}
+                  transition={VAEL_SPRING_SNAPPY}
+                  onClick={() => enterFollowing()}
+                >
+                  {hasUnreadBelow && (
+                    <span className={styles.scrollToBottomDot} aria-hidden="true" />
+                  )}
+                  <ArrowDown size={14} />
+                </m.button>
+              </div>
+            ))}
+        </AnimatePresence>
       </div>
 
       {/* Pinned Bottom Composer */}

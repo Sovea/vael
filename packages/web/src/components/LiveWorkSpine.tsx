@@ -1,5 +1,6 @@
 import type { RunRecord, RunToolCallRecord, RunTranscriptBlock, VaelEvent } from "@vael/shared";
 import { ArrowDown, ChevronRight, CornerDownRight, FileCode2, PanelRightOpen } from "lucide-react";
+import * as m from "motion/react-m";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import {
   ACTIVE_COMPRESS_THRESHOLD,
@@ -18,6 +19,7 @@ import {
   type WorkGroupSegment,
 } from "../lib/live-activity.js";
 import styles from "../styles/live-spine.module.css";
+import { CollapsibleMotion, VAEL_SPRING_SNAPPY } from "../ui/index.js";
 import { MarkdownView, type ParsedFileReference } from "./MarkdownView.js";
 
 const LONG_TOOL_THRESHOLD_MS = 12_000;
@@ -124,26 +126,32 @@ export function LiveFrontierPill({
   onClick: () => void;
 }) {
   return (
-    <button
-      type="button"
-      className={styles.frontierPill}
-      data-tone={tone}
-      data-blocked-kind={tone === "blocked" ? (blockedReason ?? undefined) : undefined}
-      aria-label={`Jump to live progress: ${label}`}
-      title="Jump to latest live activity"
-      onClick={onClick}
-    >
-      <span className={styles.frontierPillDot} aria-hidden="true" />
-      <span className={styles.frontierPillText}>{label}</span>
-      <LiveElapsedClock
-        startedAt={startedAt}
-        createdAt={createdAt}
-        active
-        paused={paused}
-        showDot={false}
-      />
-      <ArrowDown size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
-    </button>
+    <div className={styles.frontierPillAnchor}>
+      <m.button
+        type="button"
+        className={styles.frontierPill}
+        data-tone={tone}
+        data-blocked-kind={tone === "blocked" ? (blockedReason ?? undefined) : undefined}
+        aria-label={`Jump to live progress: ${label}`}
+        title="Jump to latest live activity"
+        initial={{ opacity: 0, y: 14, scale: 0.94 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        exit={{ opacity: 0, y: 10, scale: 0.95 }}
+        transition={VAEL_SPRING_SNAPPY}
+        onClick={onClick}
+      >
+        <span className={styles.frontierPillDot} aria-hidden="true" />
+        <span className={styles.frontierPillText}>{label}</span>
+        <LiveElapsedClock
+          startedAt={startedAt}
+          createdAt={createdAt}
+          active
+          paused={paused}
+          showDot={false}
+        />
+        <ArrowDown size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+      </m.button>
+    </div>
   );
 }
 
@@ -262,7 +270,7 @@ function SettledToolRow({
         </span>
       </div>
 
-      {expanded && hasDetails && (
+      <CollapsibleMotion open={expanded && hasDetails}>
         <div className={styles.ledgerRowIO}>
           {inputText && <pre className={styles.ledgerIOPre}>{inputText}</pre>}
           {outputText && (
@@ -271,7 +279,7 @@ function SettledToolRow({
             </pre>
           )}
         </div>
-      )}
+      </CollapsibleMotion>
     </div>
   );
 }
@@ -374,11 +382,11 @@ function CompletedWorkGroup({
         <span className={styles.receiptLabel}>{group.summaryLabel}</span>
       </button>
 
-      {expanded && (
+      <CollapsibleMotion open={expanded}>
         <div className={styles.workSpine} data-state="settled">
           <ProgressiveLedgerList entries={group.entries} renderEntry={renderEntry} />
         </div>
-      )}
+      </CollapsibleMotion>
     </div>
   );
 }
@@ -694,11 +702,16 @@ export function LiveWorkSpine({
                       </span>
                     </button>
                   )}
-                  {activeTailExpanded && activeTailCanCompress ? (
-                    <ProgressiveLedgerList
-                      entries={activeTailSettledTools}
-                      renderEntry={renderEntry}
-                    />
+                  {activeTailCanCompress ? (
+                    <>
+                      <CollapsibleMotion open={activeTailExpanded}>
+                        <ProgressiveLedgerList
+                          entries={activeTailSettledTools.slice(0, -ACTIVE_RECENT_STEPS_WINDOW)}
+                          renderEntry={renderEntry}
+                        />
+                      </CollapsibleMotion>
+                      {activeTailSettledTools.slice(-ACTIVE_RECENT_STEPS_WINDOW).map(renderEntry)}
+                    </>
                   ) : (
                     activeTailVisibleTools.map(renderEntry)
                   )}
@@ -745,7 +758,10 @@ export function LiveWorkSpine({
                         aria-expanded={whisperExpanded}
                         onClick={() => setWhisperExpanded((v) => !v)}
                       >
-                        {whisperExpanded ? (
+                        {!whisperExpanded && (
+                          <div className={styles.thoughtWhisperMask}>{live.latestThought}</div>
+                        )}
+                        <CollapsibleMotion open={whisperExpanded}>
                           <div className={styles.thoughtWhisperExpanded}>
                             <MarkdownView
                               content={
@@ -761,9 +777,7 @@ export function LiveWorkSpine({
                               mountedSlugs={mountedSlugs}
                             />
                           </div>
-                        ) : (
-                          <div className={styles.thoughtWhisperMask}>{live.latestThought}</div>
-                        )}
+                        </CollapsibleMotion>
                         <span className={styles.thoughtWhisperHint}>
                           {whisperExpanded ? "Collapse reasoning" : "Inspect reasoning"}
                         </span>
@@ -880,7 +894,7 @@ export function LiveWorkSpine({
                     {showStoppedInlineOnReceipt && stoppedActions}
                   </div>
 
-                  {receiptExpanded && (
+                  <CollapsibleMotion open={receiptExpanded}>
                     <div className={styles.workSpine} data-state="settled">
                       {runMountEvents.map((ev) => (
                         <div key={`mnt-${ev.seq}`}>{renderMountEvent(ev)}</div>
@@ -890,7 +904,7 @@ export function LiveWorkSpine({
                         renderEntry={renderEntry}
                       />
                     </div>
-                  )}
+                  </CollapsibleMotion>
                 </>
               ) : (
                 <div className={styles.redirectedNote}>
