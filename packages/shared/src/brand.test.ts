@@ -17,6 +17,7 @@ describe("brand configuration", () => {
   it("defaults to Vael identifiers and standard ports", () => {
     expect(DEFAULT_BRAND).toMatchObject({
       name: "Vael",
+      description: "Task-centric AI engineering orchestrator.",
       cli: "vael",
       daemonBin: "vaeld",
       nodeBin: "vael-node",

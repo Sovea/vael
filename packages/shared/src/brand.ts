@@ -150,8 +150,7 @@ export function resolveBrandConfig(input?: BrandConfigInput | null): BrandConfig
   const tokenPrefix = parsed.tokenPrefix ?? `${identLower}_tok_`;
   const branchPrefix = parsed.branchPrefix ?? cli;
   const iconsDir = parsed.iconsDir?.trim() || null;
-  const description =
-    parsed.description?.trim() || `${name} — Task-Centric Multi-Agent & Multi-Device Orchestrator`;
+  const description = parsed.description?.trim() || "Task-centric AI engineering orchestrator.";
 
   return Object.freeze({
     name,

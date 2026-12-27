@@ -2,7 +2,7 @@
   "id": "/",
   "name": "Vael",
   "short_name": "Vael",
-  "description": "Multi-repo, multi-device coding agent orchestrator.",
+  "description": "Task-centric AI engineering orchestrator.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

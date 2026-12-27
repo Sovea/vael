@@ -15,7 +15,7 @@ function createProgram(): Command {
 
   program
     .name(BRAND.cli)
-    .description(`${BRAND.description} CLI`)
+    .description(BRAND.description)
     .version(ctx.runtimeMeta.currentVersion)
     .option("--url <url>", `${BRAND.daemonBin} HTTP URL`, readBrandEnv("URL") ?? defaultHubUrl())
     .option("--token <token>", "Auth bearer token", readBrandEnv("AUTH_TOKEN"))
