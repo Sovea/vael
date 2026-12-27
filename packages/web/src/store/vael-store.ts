@@ -8,6 +8,7 @@ import {
   countAttentionBadge,
   type GlobalSettings,
   type GlobalSkillRecord,
+  type HubMigrationState,
   type NodeRecord,
   type PendingPermissionRequest,
   type RelayAuthCallbackResult,
@@ -595,6 +596,7 @@ interface VaelStoreState {
   serverVersion: string | null;
   initialWebBuildHash: string | null;
   staleWebUi: boolean;
+  hubMigrated: HubMigrationState | null;
   nodes: NodeRecord[];
   agents: AgentCatalogEntry[];
   agentsByNode: Record<string, AgentCatalogEntry[]>;
@@ -750,6 +752,7 @@ interface VaelStoreState {
   cancelAgentAuth: (sessionId: string) => Promise<AuthSessionState>;
   logoutAgent: (agentId: string, nodeId?: string) => Promise<AgentProbeResult>;
   clearAuthSession: (agentId: string, nodeId?: string) => void;
+  setHubMigrated: (state: HubMigrationState | null) => void;
   connectWebSocket: () => () => void;
   /** Cancels any reconnect backoff and immediately revives WebSocket + resyncs live state. */
   reconnectNow: () => void;
@@ -859,6 +862,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   serverVersion: null,
   initialWebBuildHash: null,
   staleWebUi: false,
+  hubMigrated: null,
   nodes: [],
   agents: [],
   agentsByNode: {},
@@ -2455,6 +2459,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     });
   },
 
+  setHubMigrated(state) {
+    set({ hubMigrated: state });
+  },
+
   connectWebSocket() {
     let closedByCleanup = false;
     let socket: WebSocket | null = null;
@@ -2719,8 +2727,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                   resyncRequired?: boolean;
                   serverVersion?: string;
                   webBuildHash?: string;
+                  migrated?: HubMigrationState | null;
                 }
               | undefined;
+            if (hello && "migrated" in hello) {
+              set({ hubMigrated: hello.migrated ?? null });
+            }
             if (typeof hello?.latestSeq === "number") {
               const helloSeq = hello.latestSeq;
               set((s) => ({ lastSeq: Math.max(s.lastSeq, helloSeq) }));
@@ -2849,6 +2861,11 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                 return nextTasks === s.tasks ? s : { tasks: nextTasks };
               });
             }
+            return;
+          }
+          if (parsed.method === "vael.hubMigrated" && parsed.params) {
+            const payload = parsed.params as { migrated?: HubMigrationState | null };
+            set({ hubMigrated: payload.migrated ?? null });
             return;
           }
           if (parsed.method === "vael.runStream" && parsed.params) {

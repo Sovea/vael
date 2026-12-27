@@ -1312,3 +1312,85 @@ export interface NodeExecutor {
   cleanupTask(input: NodeCleanupTaskRequest): Promise<NodeCleanupTaskResult>;
   reconcile(input: NodeReconcileRequest): Promise<NodeReconcileResult>;
 }
+
+// --- Hub Migration & Seamless Handoff ---
+
+export interface HubMigrationState {
+  migratedToUrl: string;
+  targetNodeId: string | null;
+  migratedAt: number;
+  reattachPairingCode: string | null;
+  reattachCodeExpiresAt: number | null;
+}
+
+export interface HubHandoffPairedMachineHint {
+  nodeId: string;
+  name: string;
+  status: string;
+  connectionMode: string;
+  endpointUrl: string | null;
+  suggestedHubUrl: string | null;
+}
+
+export interface HubHandoffStatusResponse {
+  migrated: HubMigrationState | null;
+  localNodeId: string | null;
+  mode: "hub-only" | "embedded";
+  activeRuns: number;
+  pairedMachines: HubHandoffPairedMachineHint[];
+}
+
+export interface HubHandoffReceiveCodeResponse {
+  code: string;
+  handoffUri: string;
+  url: string;
+  alternateUrls: string[];
+  expiresAt: number;
+  targetNodeId: string | null;
+}
+
+export interface HubBundleImportResponse {
+  targetDataDir: string;
+  targetDbPath: string;
+  importedSourceNodeId: string | null;
+  newMachineNodeId: string;
+  promotedExistingNode: boolean;
+  reattachPairingCode: string;
+  reattachCodeExpiresAt: number;
+  tasksImported: number;
+  nodesImported: number;
+  reposImported: number;
+  attachmentsRestored: number;
+  backupDbPath: string | null;
+  reloaded: boolean;
+  restartRequired: boolean;
+}
+
+export const HubHandoffPushInputSchema = z.object({
+  targetUrl: z.string().min(1),
+  alternateUrls: z.array(z.string().min(1)).max(6).optional(),
+  handoffCode: z.string().min(1).optional(),
+  targetAuthToken: z.string().min(1).optional(),
+  force: z.boolean().default(true),
+  allowActiveRuns: z.boolean().default(false),
+  markMigrated: z.boolean().default(true),
+});
+export type HubHandoffPushInput = z.infer<typeof HubHandoffPushInputSchema>;
+
+export interface HubHandoffPushResult {
+  ok: true;
+  targetUrl: string;
+  targetNodeId: string | null;
+  importedSourceNodeId: string | null;
+  promotedExistingNode: boolean;
+  reattachPairingCode: string;
+  reattachCodeExpiresAt: number;
+  reattachCommand: string;
+  tasksImported: number;
+  nodesImported: number;
+  reposImported: number;
+  attachmentsRestored: number;
+  reloaded: boolean;
+  restartRequired: boolean;
+  migrated: HubMigrationState | null;
+}

@@ -168,10 +168,12 @@ export class VaelControlPlane {
   readonly pushService: VaelPushService;
 
   private readonly ctx: ControlPlaneContext;
+  private readonly initOptions: ControlPlaneOptions;
 
   private outboxTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: ControlPlaneOptions) {
+    this.initOptions = { ...options };
     this.ctx = new ControlPlaneContext({
       ...options,
       mcpBinPath: options.mcpBinPath ?? defaultMcpBinPath(),
@@ -323,6 +325,19 @@ export class VaelControlPlane {
     this.services.nodes.dispose();
     this.services.runs.dispose();
     this.ctx.dbHandle.close();
+  }
+
+  /**
+   * Creates a fresh `VaelControlPlane` bound to the same `dataDir` and runtime configuration
+   * after an in-place Hub bundle import. Intentionally drops any pinned `localNode` / `localNodeId`
+   * so the reloaded instance adopts the imported database and persistent `machine-identity.json`.
+   */
+  recreateForReload(): VaelControlPlane {
+    const { localNode: _ignoredNode, localNodeId: _ignoredNodeId, ...rest } = this.initOptions;
+    return new VaelControlPlane({
+      ...rest,
+      hubUrl: this.getHubUrl() ?? rest.hubUrl,
+    });
   }
 
   subscribe(listener: EventListener): () => void {

@@ -11,6 +11,7 @@ import {
   Archive,
   Check,
   ChevronRight,
+  ExternalLink,
   FolderGit2,
   FolderPlus,
   Link2,
@@ -490,6 +491,7 @@ export function App() {
   const systemUpdate = useVaelStore((s) => s.systemUpdate);
   const serverVersion = useVaelStore((s) => s.serverVersion);
   const staleWebUi = useVaelStore((s) => s.staleWebUi);
+  const hubMigrated = useVaelStore((s) => s.hubMigrated);
   const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
   const targetRunId = useVaelStore((s) => s.targetRunId);
   const loadedTaskDetails = useVaelStore((s) => s.loadedTaskDetails);
@@ -2257,7 +2259,11 @@ export function App() {
   );
 
   const hasTopBanner = Boolean(
-    errorBanner || sidebarActionError || staleWebUi || (showAttentionBar && nextAttentionTask),
+    errorBanner ||
+      sidebarActionError ||
+      hubMigrated ||
+      staleWebUi ||
+      (showAttentionBar && nextAttentionTask),
   );
 
   const bannersContent = (
@@ -2275,6 +2281,40 @@ export function App() {
           >
             Dismiss
           </button>
+        </div>
+      )}
+
+      {hubMigrated && (
+        <div className={layout.attentionBar} aria-live="polite">
+          <span className={ui.row} style={{ gap: 8, minWidth: 0 }}>
+            <span
+              className={layout.attentionDot}
+              style={{ background: "var(--status-decision)" }}
+              aria-hidden="true"
+            />
+            <strong>Hub migrated</strong>
+            <span style={{ color: "var(--text-secondary)" }}>
+              Moved to <span className="mono">{hubMigrated.migratedToUrl}</span> — this Hub is
+              read-only to prevent split-brain.
+            </span>
+          </span>
+          <span className={ui.row} style={{ gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className={ui.btn}
+              style={{ padding: "4px 9px", fontSize: 12 }}
+              onClick={() => openSettingsAndCloseDrawer("general")}
+            >
+              Manage
+            </button>
+            <a
+              href={hubMigrated.migratedToUrl}
+              className={`${ui.btn} ${ui.btnPrimary}`}
+              style={{ padding: "4px 10px", fontSize: 12, textDecoration: "none" }}
+            >
+              <ExternalLink size={12} /> Open new Hub
+            </a>
+          </span>
         </div>
       )}
 

@@ -4,6 +4,13 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { LEGACY_LOCAL_NODE_ID } from "@vael/node";
+import {
+  buildHubHandoffUri,
+  type HubHandoffPushResult,
+  type HubHandoffReceiveCodeResponse,
+  type HubHandoffStatusResponse,
+  parseHubHandoffInput,
+} from "@vael/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
 import { exportHubBundle, importHubBundle } from "../src/hub-migration.js";
@@ -185,5 +192,214 @@ describe("Hub Handoff migration (exportHubBundle / importHubBundle + HTTP)", () 
     expect(() =>
       importHubBundle({ targetDataDir: dstDir, bundleBuffer: badMagic, force: true }),
     ).toThrow(/unrecognized file header/);
+  });
+
+  it("parses and builds vael-handoff:// URIs with alternate candidates", () => {
+    const uri = buildHubHandoffUri("http://100.64.0.12:7420", "ABCD-2345-EFGH", [
+      "http://192.168.1.50:7420",
+      "https://mac-mini.ts.net:7420",
+    ]);
+    expect(uri).toBe(
+      "vael-handoff://100.64.0.12:7420?alt=192.168.1.50:7420,https://mac-mini.ts.net:7420#ABCD-2345-EFGH",
+    );
+    const parsed = parseHubHandoffInput(uri);
+    expect(parsed.matchedCombined).toBe(true);
+    expect(parsed.url).toBe("http://100.64.0.12:7420");
+    expect(parsed.code).toBe("ABCD-2345-EFGH");
+    expect(parsed.urls).toEqual([
+      "http://100.64.0.12:7420",
+      "http://192.168.1.50:7420",
+      "https://mac-mini.ts.net:7420",
+    ]);
+
+    const httpsUri = buildHubHandoffUri("https://hub.example.com", "2345-6789-ABCD");
+    expect(httpsUri).toBe("vael-handoffs://hub.example.com#2345-6789-ABCD");
+    const parsedHttps = parseHubHandoffInput(httpsUri);
+    expect(parsedHttps.url).toBe("https://hub.example.com");
+    expect(parsedHttps.code).toBe("2345-6789-ABCD");
+  });
+
+  it("supports seamless server-to-server Hub A -> Hub B push with one-time receive code, hot-reload, existing paired node promotion, and split-brain lock", async () => {
+    const dirA = await makeTempDir("vael-live-handoff-a-");
+    const dirB = await makeTempDir("vael-live-handoff-b-");
+    const tokenB = "vt_target_secret_token_for_hub_b";
+
+    const cpA = new VaelControlPlane({ dataDir: dirA, enableMockAgent: true });
+    const cpB = new VaelControlPlane({ dataDir: dirB, enableMockAgent: true });
+    const serverA = new VaelServer(cpA, { host: "127.0.0.1", port: 0, webDistDir: null });
+    const serverB = new VaelServer(cpB, {
+      host: "127.0.0.1",
+      port: 0,
+      authToken: tokenB,
+      webDistDir: null,
+    });
+
+    const boundA = await serverA.start();
+    const boundB = await serverB.start();
+
+    try {
+      const nodeIdA = cpA.localNodeId;
+      const nodeIdB = cpB.localNodeId;
+      expect(nodeIdA).toBeTruthy();
+      expect(nodeIdB).toBeTruthy();
+      expect(nodeIdA).not.toBe(nodeIdB);
+
+      // Seed Hub A with a task, an attachment, and simulate Machine B already paired as a direct-link node on Hub A
+      const taskA = await cpA.createTask({
+        title: "Seamless Web Handoff Task",
+        specMd: "Move cleanly from Hub A to Hub B without restarting Hub B",
+      });
+      const attPath = path.join(dirA, "attachments", taskA.id, "spec.txt");
+      await mkdir(path.dirname(attPath), { recursive: true });
+      await writeFile(attPath, "handoff-payload", "utf8");
+
+      const now = Date.now();
+      cpA.sqlite
+        .prepare(
+          `INSERT INTO nodes (
+             id, name, transport, connection_mode, endpoint_url, os, arch,
+             tags_json, agents_json, max_concurrency, status, capabilities_json,
+             update_strategy, last_heartbeat_at, created_at, updated_at
+           ) VALUES (?, 'Mac-Mini-B', 'ws', 'hub_outbound', 'http://192.168.1.88:7421', 'darwin', 'arm64', '[]', '["mock"]', 4, 'offline', '[]', 'manual', ?, ?, ?)`,
+        )
+        .run(nodeIdB, now, now, now);
+      cpA.sqlite
+        .prepare(
+          `INSERT INTO node_links (node_id, endpoint_url, outbound_token, paired_at, updated_at)
+           VALUES (?, 'http://192.168.1.88:7421', 'stale_outbound_token_to_b', ?, ?)`,
+        )
+        .run(nodeIdB, now, now);
+
+      // Hub A handoff status lists paired Machine B with suggested Hub URL (:7420)
+      const statusBeforeRes = await fetch(`${boundA.url}/api/system/hub-handoff/status`);
+      expect(statusBeforeRes.status).toBe(200);
+      const statusBefore = (await statusBeforeRes.json()) as HubHandoffStatusResponse;
+      expect(statusBefore.migrated).toBeNull();
+      const machineBHint = statusBefore.pairedMachines.find((m) => m.nodeId === nodeIdB);
+      expect(machineBHint?.suggestedHubUrl).toBe("http://192.168.1.88:7420");
+
+      // 1. Hub B generates a one-time handoff receive code (authenticated with Hub B's Bearer token)
+      const receiveRes = await fetch(`${boundB.url}/api/system/hub-handoff/receive-code`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tokenB}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ttlSeconds: 300 }),
+      });
+      expect(receiveRes.status).toBe(201);
+      const issued = (await receiveRes.json()) as HubHandoffReceiveCodeResponse;
+      expect(issued.code).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+      expect(issued.targetNodeId).toBe(nodeIdB);
+
+      // Build explicit loopback handoff URI targeting boundB directly
+      const loopbackHandoffUri = buildHubHandoffUri(boundB.url, issued.code);
+
+      // 2. Hub A pushes directly server-to-server to Hub B using ONLY the one-time receive link (no tokenB!)
+      const pushRes = await fetch(`${boundA.url}/api/system/hub-handoff/push`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          targetUrl: loopbackHandoffUri,
+          force: true,
+        }),
+      });
+      expect(pushRes.status).toBe(200);
+      const pushed = (await pushRes.json()) as HubHandoffPushResult;
+      expect(pushed.ok).toBe(true);
+      expect(pushed.targetUrl).toBe(boundB.url);
+      expect(pushed.reloaded).toBe(true);
+      expect(pushed.restartRequired).toBe(false);
+      expect(pushed.promotedExistingNode).toBe(true);
+      expect(pushed.tasksImported).toBe(1);
+      expect(pushed.attachmentsRestored).toBe(1);
+      expect(pushed.migrated?.migratedToUrl).toBe(boundB.url);
+
+      // 3. Hub B hot-reloaded in place (HTTP server never stopped!) and immediately serves Hub A's task & promoted node
+      const tasksBRes = await fetch(`${boundB.url}/api/tasks`, {
+        headers: { Authorization: `Bearer ${tokenB}` },
+      });
+      expect(tasksBRes.status).toBe(200);
+      const tasksBJson = (await tasksBRes.json()) as {
+        tasks: Array<{ id: string; title: string }>;
+      };
+      expect(tasksBJson.tasks.map((t) => t.id)).toContain(taskA.id);
+
+      const nodesBRes = await fetch(`${boundB.url}/api/nodes`, {
+        headers: { Authorization: `Bearer ${tokenB}` },
+      });
+      const nodesBJson = (await nodesBRes.json()) as {
+        nodes: Array<{ id: string; transport: string; status: string; connectionMode: string }>;
+      };
+      expect(nodesBJson.nodes).toHaveLength(2);
+      const promotedB = nodesBJson.nodes.find((n) => n.id === nodeIdB);
+      const retiredA = nodesBJson.nodes.find((n) => n.id === nodeIdA);
+      expect(promotedB?.transport).toBe("in_process");
+      expect(promotedB?.status).toBe("online");
+      expect(retiredA?.transport).toBe("ws");
+      expect(retiredA?.connectionMode).toBe("node_outbound");
+
+      // Stale node_links pointing to nodeIdB were cleared so Hub B never dials itself
+      expect(serverB.controlPlane.getOutboundNodeLink(nodeIdB)).toBeNull();
+
+      // Attachment restored byte-for-byte on Hub B
+      expect(await readFile(path.join(dirB, "attachments", taskA.id, "spec.txt"), "utf8")).toBe(
+        "handoff-payload",
+      );
+
+      // 4. Re-using the consumed one-time receive code is rejected (401)
+      const replayRes = await fetch(`${boundB.url}/api/system/hub-bundle/import?force=1`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Vael-Handoff-Code": issued.code,
+        },
+        body: new Uint8Array([1, 2, 3, 4]),
+      });
+      expect(replayRes.status).toBe(401);
+
+      // 5. Re-attach pairing code works immediately on the hot-reloaded Hub B
+      const pairRes = await fetch(`${boundB.url}/api/nodes/pair-exchange`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          pairingCode: pushed.reattachPairingCode,
+          nodeId: nodeIdA,
+          name: "Old-Hub-A",
+        }),
+      });
+      expect(pairRes.status).toBe(200);
+      const pairJson = (await pairRes.json()) as { nodeId: string; nodeToken: string };
+      expect(pairJson.nodeId).toBe(nodeIdA);
+      expect(pairJson.nodeToken.length).toBeGreaterThan(10);
+
+      // 6. Hub A is locked read-only (split-brain guard) and reports migrated state on /health
+      const healthARes = await fetch(`${boundA.url}/health`);
+      const healthA = (await healthARes.json()) as { migrated: { migratedToUrl: string } | null };
+      expect(healthA.migrated?.migratedToUrl).toBe(boundB.url);
+
+      const blockedTaskRes = await fetch(`${boundA.url}/api/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Should be blocked on retired Hub" }),
+      });
+      expect(blockedTaskRes.status).toBe(409);
+
+      // 7. Unlocking Hub A clears the split-brain lock and restores normal writes
+      const unlockRes = await fetch(`${boundA.url}/api/system/hub-handoff/clear`, {
+        method: "POST",
+      });
+      expect(unlockRes.status).toBe(200);
+
+      const allowedTaskRes = await fetch(`${boundA.url}/api/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Allowed after unlock" }),
+      });
+      expect(allowedTaskRes.status).toBe(201);
+    } finally {
+      await serverA.stop();
+      await serverB.stop();
+    }
   });
 });

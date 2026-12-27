@@ -293,6 +293,125 @@ export function parsePairingInput(raw: string): ParsedPairingInput {
   return { urls: [], matchedCombined: false };
 }
 
+function hubHandoffSchemes(): { plain: string; secure: string } {
+  return {
+    plain: `${BRAND.cli}-handoff`,
+    secure: `${BRAND.cli}-handoffs`,
+  };
+}
+
+function normalizeHubHandoffUrlCandidate(raw: string): string {
+  const candidate = raw.trim();
+  const { plain, secure } = hubHandoffSchemes();
+  const lower = candidate.toLowerCase();
+  if (lower.startsWith(`${plain}://`)) {
+    return `http://${candidate.slice(plain.length + 3)}`;
+  }
+  if (lower.startsWith(`${secure}://`)) {
+    return `https://${candidate.slice(secure.length + 3)}`;
+  }
+  if (/^vael-handoff:\/\//i.test(candidate)) {
+    return `http://${candidate.slice("vael-handoff://".length)}`;
+  }
+  if (/^vael-handoffs:\/\//i.test(candidate)) {
+    return `https://${candidate.slice("vael-handoffs://".length)}`;
+  }
+  return candidate;
+}
+
+/**
+ * Builds a single-line Hub handoff receive URI (`vael-handoff://host:7420?alt=...#XXXX-XXXX-XXXX`
+ * or `vael-handoffs://...` for HTTPS) containing the target Hub endpoint(s) and one-time receive code.
+ */
+export function buildHubHandoffUri(
+  httpBaseUrl: string,
+  code: string,
+  alternateUrls?: readonly string[],
+): string {
+  const normalizedUrl = normalizeNodeHttpUrl(httpBaseUrl);
+  const normalizedCode = normalizePairingCode(code) ?? code.trim().toUpperCase();
+  const isHttps = normalizedUrl.startsWith("https://");
+  const rest = normalizedUrl.replace(/^https?:\/\//i, "");
+  const { plain, secure } = hubHandoffSchemes();
+
+  const dedupedAlts: string[] = [];
+  const seen = new Set<string>([normalizedUrl]);
+  for (const rawAlt of alternateUrls ?? []) {
+    try {
+      const normalizedAlt = normalizeNodeHttpUrl(rawAlt);
+      if (seen.has(normalizedAlt)) continue;
+      seen.add(normalizedAlt);
+      dedupedAlts.push(formatAltEntry(normalizedAlt));
+      if (dedupedAlts.length >= 3) break;
+    } catch {
+      // Skip malformed alternate URLs
+    }
+  }
+
+  const query = dedupedAlts.length > 0 ? `?alt=${dedupedAlts.join(",")}` : "";
+  return `${isHttps ? secure : plain}://${rest}${query}#${normalizedCode}`;
+}
+
+/**
+ * Parses a pasted Hub handoff receive string (`vael-handoff://...#CODE`, `https://...#CODE`,
+ * `<url> <code>`, or a single URL / single code).
+ */
+export function parseHubHandoffInput(raw: string): ParsedPairingInput {
+  const trimmed = raw.trim();
+  if (!trimmed) return { urls: [], matchedCombined: false };
+
+  const hashIdx = trimmed.indexOf("#");
+  if (hashIdx > 0 && hashIdx < trimmed.length - 1) {
+    const left = normalizeHubHandoffUrlCandidate(trimmed.slice(0, hashIdx));
+    const right = trimmed.slice(hashIdx + 1).trim();
+    const code = normalizePairingCode(right);
+    if (code) {
+      try {
+        const { url, urls } = parseNodeUrlWithAlternates(left);
+        return { url, urls, code, matchedCombined: true };
+      } catch {
+        // Fall through
+      }
+    }
+  }
+
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length === 2) {
+    const first = tokens[0] ?? "";
+    const second = tokens[1] ?? "";
+    const codeSecond = normalizePairingCode(second);
+    if (codeSecond) {
+      try {
+        const { url, urls } = parseNodeUrlWithAlternates(normalizeHubHandoffUrlCandidate(first));
+        return { url, urls, code: codeSecond, matchedCombined: true };
+      } catch {
+        // Fall through
+      }
+    }
+    const codeFirst = normalizePairingCode(first);
+    if (codeFirst) {
+      try {
+        const { url, urls } = parseNodeUrlWithAlternates(normalizeHubHandoffUrlCandidate(second));
+        return { url, urls, code: codeFirst, matchedCombined: true };
+      } catch {
+        // Fall through
+      }
+    }
+  }
+
+  const directCode = normalizePairingCode(trimmed);
+  if (directCode) {
+    return { urls: [], code: directCode, matchedCombined: false };
+  }
+
+  try {
+    const { url, urls } = parseNodeUrlWithAlternates(normalizeHubHandoffUrlCandidate(trimmed));
+    return { url, urls, matchedCombined: false };
+  } catch {
+    return { urls: [], matchedCombined: false };
+  }
+}
+
 export type TransportSecurityKind = "https" | "loopback" | "tailscale" | "lan_http" | "public_http";
 
 export interface TransportSecurityAssessment {

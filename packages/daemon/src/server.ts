@@ -1,4 +1,12 @@
-import { createReadStream, existsSync, type FSWatcher, statSync, watch } from "node:fs";
+import crypto from "node:crypto";
+import {
+  copyFileSync,
+  createReadStream,
+  existsSync,
+  type FSWatcher,
+  statSync,
+  watch,
+} from "node:fs";
 import { readFile } from "node:fs/promises";
 import type { Server as HttpServer } from "node:http";
 import https from "node:https";
@@ -7,7 +15,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
-import { discoverHostAddresses } from "@vael/node";
+import { discoverHostAddresses, selectAlternateCandidateUrls } from "@vael/node";
 import {
   AgentConfigInputSchema,
   type AgentSetupProgress,
@@ -16,6 +24,7 @@ import {
   BatchDiscardAttachmentsInputSchema,
   BRAND,
   BrowseDirectoryInputSchema,
+  buildHubHandoffUri,
   CloneRepoInputSchema,
   CloseTaskInputSchema,
   ConnectNodeInputSchema,
@@ -23,11 +32,20 @@ import {
   CreateRepoInputSchema,
   CreateTaskInputSchema,
   CreateTerminalInputSchema,
+  DEFAULT_PAIRING_TTL_MS,
   DeleteTaskInputSchema,
   EnqueueMessageInputSchema,
   ExchangeHubPairingCodeInputSchema,
   GlobalSettingsSchema,
+  generatePairingCode,
   HUB_CAPABILITIES,
+  type HubBundleImportResponse,
+  type HubHandoffPairedMachineHint,
+  HubHandoffPushInputSchema,
+  type HubHandoffPushResult,
+  type HubHandoffReceiveCodeResponse,
+  type HubHandoffStatusResponse,
+  type HubMigrationState,
   type HubTlsStatus,
   isProtocolCompatible,
   isVaelError,
@@ -49,12 +67,15 @@ import {
   type NodeTerminalExitEvent,
   type NodeTerminalOutputEvent,
   type NormalizedRunEvent,
+  normalizeNodeHttpUrl,
+  normalizePairingCode,
   type PendingPermissionRequest,
   PROTOCOL_VERSION,
   ProbeNodeEndpointsInputSchema,
   PublishArtifactInputSchema,
   PushSubscribeInputSchema,
   PushUnsubscribeInputSchema,
+  parseHubHandoffInput,
   ReadTaskFileInputSchema,
   RegisterRepoInputSchema,
   RelayAuthCallbackInputSchema,
@@ -86,7 +107,14 @@ import { ZodError } from "zod";
 import { isInlineSafeMimeType, parseByteRangeHeader } from "./attachments.js";
 import { ClientEventSync, type HelloParams, isDetailEvent } from "./client-event-sync.js";
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
-import { exportHubBundle, importHubBundle } from "./hub-migration.js";
+import {
+  clearHubMigrationState,
+  exportHubBundle,
+  importHubBundle,
+  parseAndVerifyHubBundle,
+  readHubMigrationState,
+  writeHubMigrationState,
+} from "./hub-migration.js";
 import { HubOutboundNodeManager } from "./outbound-node-manager.js";
 import { RemoteWsNodeExecutor } from "./remote-node.js";
 import { UpdateService } from "./services/update-service.js";
@@ -158,9 +186,51 @@ function buildSafeContentDisposition(
   return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
 }
 
+interface ActiveHandoffReceiveCode {
+  codeHash: string;
+  expiresAt: number;
+  failedAttempts: number;
+}
+
+const MAX_HANDOFF_CODE_ATTEMPTS = 5;
+const HANDOFF_PROBE_TIMEOUT_MS = 4_000;
+const HANDOFF_PUSH_TIMEOUT_MS = 120_000;
+
+function sha256Hex(value: string): string {
+  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function constantTimeHexEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function suggestHubUrlFromNodeEndpoint(endpointUrl: string | null | undefined): string | null {
+  if (!endpointUrl) return null;
+  try {
+    const parsed = new URL(normalizeNodeHttpUrl(endpointUrl));
+    const protocol = parsed.protocol === "https:" ? "https:" : "http:";
+    const host = parsed.hostname.includes(":") ? `[${parsed.hostname}]` : parsed.hostname;
+    return `${protocol}//${host}:${BRAND.defaultHubPort}`;
+  } catch {
+    return null;
+  }
+}
+
+function isMigratedBlockedMutation(method: string, reqPath: string): boolean {
+  if (method !== "POST") return false;
+  if (reqPath === "/api/tasks") return true;
+  if (/^\/api\/tasks\/[^/]+\/(runs|queue|steer|reviews|counsel|mounts)(?:\/|$)/.test(reqPath)) {
+    return true;
+  }
+  return false;
+}
+
 export class VaelServer {
   readonly app: Hono;
-  readonly controlPlane: VaelControlPlane;
+  controlPlane: VaelControlPlane;
   private readonly host: string;
   private readonly port: number;
   private readonly authToken?: string;
@@ -174,6 +244,7 @@ export class VaelServer {
   private tlsWatchers: FSWatcher[] = [];
   private tlsReloadTimer: NodeJS.Timeout | null = null;
   private httpServer: HttpServer | https.Server | null = null;
+  private boundUrl: string | null = null;
   private wss: WebSocketServer | null = null;
   private unsubscribeEvents: (() => void) | null = null;
   private unsubscribeTransient: (() => void) | null = null;
@@ -184,6 +255,9 @@ export class VaelServer {
   private readonly clientSync: ClientEventSync;
   private readonly outboundNodes: HubOutboundNodeManager;
   private readonly updateService: UpdateService;
+  private reloadingControlPlane = false;
+  private activeHandoffReceiveCode: ActiveHandoffReceiveCode | null = null;
+  private migratedState: HubMigrationState | null = null;
 
   get appVersion(): string {
     return this.updateService.appVersion;
@@ -192,9 +266,16 @@ export class VaelServer {
 
   constructor(controlPlane: VaelControlPlane, options: VaelServerOptions = {}) {
     this.controlPlane = controlPlane;
-    this.clientSync = new ClientEventSync(controlPlane, {
-      helloGraceMs: options.helloGraceMs,
-    });
+    this.migratedState = readHubMigrationState(controlPlane.dataDir);
+    this.clientSync = new ClientEventSync(
+      {
+        getLatestEventSeq: () => this.controlPlane.getLatestEventSeq(),
+        listEvents: (opts) => this.controlPlane.listEvents(opts),
+      },
+      {
+        helloGraceMs: options.helloGraceMs,
+      },
+    );
     this.host = options.host ?? "127.0.0.1";
     this.port = options.port ?? BRAND.defaultHubPort;
     this.authToken = options.authToken;
@@ -209,7 +290,7 @@ export class VaelServer {
         dataDir: controlPlane.dataDir,
         webDistDir: this.webDistDir,
         disableAutoCheck: options.disableAutoUpdateCheck,
-        getProxyConfig: () => controlPlane.getLocalNodeProxyConfig(),
+        getProxyConfig: () => this.controlPlane.getLocalNodeProxyConfig(),
       });
     this.outboundNodes = new HubOutboundNodeManager({
       listLinks: () => this.controlPlane.listOutboundNodeLinks(),
@@ -269,7 +350,8 @@ export class VaelServer {
 
     // User/Client API auth (MCP endpoints use their own run-scoped token; /api/auth/status is
     // an unauthenticated probe returning only booleans so browsers can render the Auth Gate;
-    // /api/nodes/pair-exchange authenticates via a single-use Hub pairing code).
+    // /api/nodes/pair-exchange authenticates via a single-use Hub pairing code;
+    // /api/system/hub-bundle/import may authenticate via a single-use X-Vael-Handoff-Code header).
     app.use("/api/*", async (c, next) => {
       if (
         c.req.path.startsWith("/api/mcp/") ||
@@ -279,11 +361,27 @@ export class VaelServer {
         await next();
         return;
       }
+      const hasHandoffCodeHeader =
+        c.req.path === "/api/system/hub-bundle/import" &&
+        Boolean(c.req.header("x-vael-handoff-code")?.trim());
       if (
+        !hasHandoffCodeHeader &&
         this.authToken &&
         !constantTimeEquals(parseBearerToken(c.req.header("authorization")), this.authToken)
       ) {
         return c.json({ error: { code: "UNAUTHORIZED", message: "Invalid auth token" } }, 401);
+      }
+      if (this.migratedState && isMigratedBlockedMutation(c.req.method, c.req.path)) {
+        return c.json(
+          {
+            error: {
+              code: "CONFLICT",
+              message: `This Hub was migrated to ${this.migratedState.migratedToUrl}. Open the new Hub or unlock this Hub in Settings → General to resume writing here.`,
+              details: { migrated: this.migratedState },
+            },
+          },
+          409,
+        );
       }
       await next();
     });
@@ -333,6 +431,7 @@ export class VaelServer {
         webBuildHash: this.updateService.currentWebBuildHash,
         hubCapabilities: [...HUB_CAPABILITIES],
         tls: { enabled: this.tlsStatus.enabled },
+        migrated: this.migratedState,
         ...this.controlPlane.getRuntimeHealth(),
       });
     });
@@ -372,7 +471,33 @@ export class VaelServer {
       return c.json({ result });
     });
 
-    // --- Hub Migration Bundle Export / Import (Handoff) ---
+    // --- Hub Migration Bundle Export / Import & Seamless Handoff ---
+    app.get("/api/system/hub-handoff/status", (c) => {
+      return c.json(this.getHubHandoffStatus());
+    });
+
+    app.post("/api/system/hub-handoff/receive-code", async (c) => {
+      const body = (await c.req.json().catch(() => ({}))) as { ttlSeconds?: unknown };
+      const ttlSeconds =
+        typeof body.ttlSeconds === "number" && Number.isFinite(body.ttlSeconds)
+          ? body.ttlSeconds
+          : undefined;
+      const hostHeader = c.req.header("host") ?? undefined;
+      const issued = await this.issueHandoffReceiveCode({ ttlSeconds, hostHeader });
+      return c.json(issued, 201);
+    });
+
+    app.post("/api/system/hub-handoff/push", async (c) => {
+      const input = HubHandoffPushInputSchema.parse(await c.req.json());
+      const result = await this.pushHubHandoffToTarget(input);
+      return c.json(result, 200);
+    });
+
+    app.post("/api/system/hub-handoff/clear", (c) => {
+      const cleared = this.clearMigratedState();
+      return c.json({ ok: true, cleared, migrated: this.migratedState });
+    });
+
     app.post("/api/system/hub-bundle/export", async (c) => {
       const allowActiveRuns = c.req.query("allowActiveRuns") === "1";
       const exported = exportHubBundle({
@@ -397,24 +522,17 @@ export class VaelServer {
     });
 
     app.post("/api/system/hub-bundle/import", async (c) => {
-      const health = this.controlPlane.getRuntimeHealth();
-      if (health.activeRuns > 0) {
-        throw new VaelError(
-          "CONFLICT",
-          `Cannot import Hub bundle while ${health.activeRuns} run(s) are active on this Hub.`,
-        );
+      const handoffCodeHeader = c.req.header("x-vael-handoff-code");
+      if (handoffCodeHeader !== undefined) {
+        this.consumeHandoffReceiveCode(handoffCodeHeader);
       }
       const force = c.req.query("force") === "1";
       const arrayBuf = await c.req.arrayBuffer();
       if (arrayBuf.byteLength === 0) {
         throw new VaelError("VALIDATION_ERROR", "Request body must contain a .vael-hub bundle.");
       }
-      const result = importHubBundle({
-        targetDataDir: this.controlPlane.dataDir,
-        bundleBuffer: Buffer.from(arrayBuf),
-        force,
-      });
-      return c.json({ ...result, restartRequired: true }, 201);
+      const result = await this.importAndReloadHubBundle(Buffer.from(arrayBuf), { force });
+      return c.json(result, 201);
     });
 
     // --- Settings & ACP Agent Catalog ---
@@ -1815,6 +1933,35 @@ export class VaelServer {
       });
     });
 
+    this.subscribeControlPlaneEvents();
+
+    const addr = server.address() as AddressInfo;
+    const boundHost = addr.address === "::" ? "127.0.0.1" : addr.address;
+    const httpScheme = tlsMaterial ? "https" : "http";
+    const wsScheme = tlsMaterial ? "wss" : "ws";
+    const url = `${httpScheme}://${boundHost}:${addr.port}`;
+    this.boundUrl = url;
+    this.controlPlane.setHubUrl(url);
+    if (!this.migratedState) {
+      this.outboundNodes.startAll();
+    }
+    this.updateService.start();
+    if (tlsMaterial) {
+      this.startTlsWatchers();
+    }
+
+    return {
+      host: boundHost,
+      port: addr.port,
+      url,
+      wsUrl: `${wsScheme}://${boundHost}:${addr.port}/ws/client`,
+    };
+  }
+
+  private subscribeControlPlaneEvents(): void {
+    this.unsubscribeEvents?.();
+    this.unsubscribeTransient?.();
+
     this.unsubscribeEvents = this.controlPlane.subscribe((event) => {
       if (this.wsClients.size === 0) return;
       // Summary events carry the records they touched so clients can apply them without a
@@ -1852,25 +1999,482 @@ export class VaelServer {
         client.send(msg);
       }
     });
+  }
 
-    const addr = server.address() as AddressInfo;
-    const boundHost = addr.address === "::" ? "127.0.0.1" : addr.address;
-    const httpScheme = tlsMaterial ? "https" : "http";
-    const wsScheme = tlsMaterial ? "wss" : "ws";
-    const url = `${httpScheme}://${boundHost}:${addr.port}`;
-    this.controlPlane.setHubUrl(url);
-    this.outboundNodes.startAll();
-    this.updateService.start();
-    if (tlsMaterial) {
-      this.startTlsWatchers();
+  private broadcastTransientToClients(method: string, params: unknown): void {
+    if (this.wsClients.size === 0) return;
+    const msg = JSON.stringify({ jsonrpc: "2.0", method, params });
+    for (const client of this.wsClients) {
+      if (client.readyState === client.OPEN) {
+        client.send(msg);
+      }
+    }
+  }
+
+  private assertNotMigrated(): void {
+    if (this.migratedState) {
+      throw new VaelError(
+        "CONFLICT",
+        `This Hub was migrated to ${this.migratedState.migratedToUrl}. Open the new Hub or unlock this Hub in Settings → General to resume writing here.`,
+        { migrated: this.migratedState },
+      );
+    }
+  }
+
+  private getHubHandoffStatus(): HubHandoffStatusResponse {
+    const health = this.controlPlane.getRuntimeHealth();
+    const allNodes = this.controlPlane.listNodes();
+    const pairedMachines: HubHandoffPairedMachineHint[] = allNodes
+      .filter((n) => n.transport !== "in_process" && n.id !== health.localNodeId)
+      .map((n) => ({
+        nodeId: n.id,
+        name: n.name,
+        status: n.status,
+        connectionMode: n.connectionMode,
+        endpointUrl: n.endpointUrl,
+        suggestedHubUrl: suggestHubUrlFromNodeEndpoint(n.endpointUrl),
+      }));
+    return {
+      migrated: this.migratedState,
+      localNodeId: health.localNodeId,
+      mode: health.mode,
+      activeRuns: health.activeRuns,
+      pairedMachines,
+    };
+  }
+
+  private async issueHandoffReceiveCode(options?: {
+    ttlSeconds?: number;
+    hostHeader?: string;
+  }): Promise<HubHandoffReceiveCodeResponse> {
+    const ttlMs = Math.max(
+      60_000,
+      Math.min(3_600_000, options?.ttlSeconds ? options.ttlSeconds * 1000 : DEFAULT_PAIRING_TTL_MS),
+    );
+    const code = generatePairingCode();
+    const expiresAt = Date.now() + ttlMs;
+    this.activeHandoffReceiveCode = {
+      codeHash: sha256Hex(code),
+      expiresAt,
+      failedAttempts: 0,
+    };
+
+    const addr = this.httpServer?.address();
+    const listenPort =
+      addr && typeof addr === "object" && typeof addr.port === "number" ? addr.port : this.port;
+    const protocol = this.tlsStatus.enabled ? "https" : "http";
+    const discovered = await discoverHostAddresses({
+      boundHost: this.host,
+      port: listenPort,
+      protocol,
+    });
+
+    const hostHeaderUrl = (() => {
+      const rawHost = options?.hostHeader?.trim();
+      if (!rawHost) return null;
+      try {
+        return normalizeNodeHttpUrl(`${protocol}://${rawHost}`);
+      } catch {
+        return null;
+      }
+    })();
+
+    const isLoopbackUrl = (url: string): boolean => {
+      try {
+        const h = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+        return h === "127.0.0.1" || h === "localhost" || h === "::1";
+      } catch {
+        return false;
+      }
+    };
+
+    // Prefer a reachable non-loopback candidate over a loopback browser Host header so
+    // copying a receive code from the target machine's own browser works remotely.
+    const discoveredPrimary = discovered.candidates[0]?.url ?? null;
+    const primaryUrl =
+      hostHeaderUrl && !isLoopbackUrl(hostHeaderUrl)
+        ? hostHeaderUrl
+        : (discoveredPrimary ?? hostHeaderUrl ?? `${protocol}://127.0.0.1:${listenPort}`);
+
+    const alternateUrls = selectAlternateCandidateUrls(discovered.candidates, primaryUrl, 3);
+    const handoffUri = buildHubHandoffUri(primaryUrl, code, alternateUrls);
+
+    return {
+      code,
+      handoffUri,
+      url: primaryUrl,
+      alternateUrls,
+      expiresAt,
+      targetNodeId: this.controlPlane.localNodeId,
+    };
+  }
+
+  private consumeHandoffReceiveCode(rawCode: string): void {
+    const active = this.activeHandoffReceiveCode;
+    if (!active) {
+      throw new VaelError(
+        "UNAUTHORIZED",
+        "No active Hub handoff receive code on this Hub. Generate a fresh receive code on the target Hub first.",
+      );
+    }
+    if (Date.now() > active.expiresAt) {
+      this.activeHandoffReceiveCode = null;
+      throw new VaelError(
+        "UNAUTHORIZED",
+        "Hub handoff receive code has expired. Generate a new code on the target Hub.",
+      );
+    }
+    const normalized = normalizePairingCode(rawCode);
+    if (!normalized) {
+      active.failedAttempts += 1;
+      if (active.failedAttempts >= MAX_HANDOFF_CODE_ATTEMPTS) {
+        this.activeHandoffReceiveCode = null;
+      }
+      throw new VaelError("UNAUTHORIZED", "Invalid Hub handoff receive code format.");
+    }
+    const providedHash = sha256Hex(normalized);
+    if (!constantTimeHexEquals(providedHash, active.codeHash)) {
+      active.failedAttempts += 1;
+      if (active.failedAttempts >= MAX_HANDOFF_CODE_ATTEMPTS) {
+        this.activeHandoffReceiveCode = null;
+      }
+      throw new VaelError("UNAUTHORIZED", "Invalid Hub handoff receive code.");
+    }
+    // Single-use: consume immediately once verified.
+    this.activeHandoffReceiveCode = null;
+  }
+
+  private async importAndReloadHubBundle(
+    bundleBuffer: Buffer,
+    options: { force: boolean },
+  ): Promise<HubBundleImportResponse> {
+    if (this.reloadingControlPlane) {
+      throw new VaelError("CONFLICT", "A Hub bundle import/reload is already in progress.");
+    }
+
+    const health = this.controlPlane.getRuntimeHealth();
+    if (health.activeRuns > 0) {
+      throw new VaelError(
+        "CONFLICT",
+        `Cannot import Hub bundle while ${health.activeRuns} run(s) are active on this Hub.`,
+      );
+    }
+
+    // Validate the entire bundle in memory BEFORE stopping the running ControlPlane so
+    // malformed bundles or force conflicts never disrupt a healthy Hub.
+    parseAndVerifyHubBundle(bundleBuffer);
+
+    const dataDir = this.controlPlane.dataDir;
+    const targetDbPath = path.join(path.resolve(dataDir), `${BRAND.cli}.db`);
+    if (existsSync(targetDbPath) && !options.force) {
+      throw new VaelError(
+        "CONFLICT",
+        `Target Hub database already exists at ${targetDbPath}. Pass force=1 to back it up and replace it.`,
+      );
+    }
+
+    this.reloadingControlPlane = true;
+    const oldControlPlane = this.controlPlane;
+    const wasStarted = this.httpServer !== null;
+    let backupDbPath: string | null = null;
+
+    try {
+      // Tear down live ControlPlane and close SQLite cleanly BEFORE replacing `vael.db`
+      // (essential on Windows where open SQLite files cannot be atomically overwritten).
+      this.outboundNodes.stopAll();
+      this.unsubscribeEvents?.();
+      this.unsubscribeEvents = null;
+      this.unsubscribeTransient?.();
+      this.unsubscribeTransient = null;
+
+      for (const client of this.wsClients) {
+        client.close(1012, "Hub Reloading");
+      }
+      this.wsClients.clear();
+      for (const nodeWs of this.wsNodes) {
+        nodeWs.close(1012, "Hub Reloading");
+      }
+      this.wsNodes.clear();
+      this.wsNodeById.clear();
+      for (const termWs of this.wsTerminals) {
+        termWs.close(1012, "Hub Reloading");
+      }
+      this.wsTerminals.clear();
+
+      oldControlPlane.stop();
+
+      const imported = importHubBundle({
+        targetDataDir: dataDir,
+        bundleBuffer,
+        force: options.force,
+      });
+      backupDbPath = imported.backupDbPath;
+
+      const nextControlPlane = oldControlPlane.recreateForReload();
+      await nextControlPlane.start();
+      if (this.boundUrl) {
+        nextControlPlane.setHubUrl(this.boundUrl);
+      }
+
+      this.controlPlane = nextControlPlane;
+      this.migratedState = null;
+
+      if (wasStarted) {
+        this.subscribeControlPlaneEvents();
+        this.outboundNodes.startAll();
+      }
+
+      return {
+        ...imported,
+        reloaded: true,
+        restartRequired: false,
+      };
+    } catch (err) {
+      // Best-effort recovery: restore backup DB (if written) and bring the ControlPlane back online.
+      try {
+        if (backupDbPath && existsSync(backupDbPath)) {
+          copyFileSync(backupDbPath, targetDbPath);
+        }
+        const recovered = oldControlPlane.recreateForReload();
+        await recovered.start();
+        if (this.boundUrl) {
+          recovered.setHubUrl(this.boundUrl);
+        }
+        this.controlPlane = recovered;
+        if (wasStarted) {
+          this.subscribeControlPlaneEvents();
+          if (!this.migratedState) {
+            this.outboundNodes.startAll();
+          }
+        }
+      } catch (recoveryErr) {
+        oldControlPlane.logger.error(
+          { err: recoveryErr },
+          "Failed to recover ControlPlane after aborted Hub bundle import",
+        );
+      }
+      throw err;
+    } finally {
+      this.reloadingControlPlane = false;
+    }
+  }
+
+  private async pushHubHandoffToTarget(input: {
+    targetUrl: string;
+    alternateUrls?: string[];
+    handoffCode?: string;
+    targetAuthToken?: string;
+    force?: boolean;
+    allowActiveRuns?: boolean;
+    markMigrated?: boolean;
+  }): Promise<HubHandoffPushResult> {
+    // Allow pasting a combined `vael-handoff://host:port?alt=...#CODE` URI directly in `targetUrl`
+    const parsedTarget = parseHubHandoffInput(input.targetUrl);
+    const candidateRawUrls: string[] = [];
+    if (parsedTarget.urls.length > 0) {
+      candidateRawUrls.push(...parsedTarget.urls);
+    } else {
+      candidateRawUrls.push(input.targetUrl);
+    }
+    if (input.alternateUrls?.length) {
+      candidateRawUrls.push(...input.alternateUrls);
+    }
+
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of candidateRawUrls) {
+      try {
+        const normalized = normalizeNodeHttpUrl(raw);
+        if (!seen.has(normalized)) {
+          seen.add(normalized);
+          candidates.push(normalized);
+        }
+      } catch {
+        // Ignore malformed secondary candidate; primary checked below
+      }
+    }
+    if (candidates.length === 0) {
+      throw new VaelError("VALIDATION_ERROR", `Invalid target Hub URL: '${input.targetUrl}'.`);
+    }
+
+    const effectiveHandoffCode = input.handoffCode?.trim() || parsedTarget.code || undefined;
+    const effectiveAuthToken = input.targetAuthToken?.trim() || undefined;
+
+    // 1. Probe target Hub candidates in order via `/health`
+    let reachableUrl: string | null = null;
+    let targetHealth: { ok?: boolean; localNodeId?: string | null } | null = null;
+    const probeErrors: string[] = [];
+
+    for (const candidate of candidates) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), HANDOFF_PROBE_TIMEOUT_MS);
+      try {
+        const res = await fetch(`${candidate}/health`, {
+          method: "GET",
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          probeErrors.push(`${candidate} (HTTP ${res.status})`);
+          continue;
+        }
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          localNodeId?: string | null;
+        } | null;
+        if (!json?.ok) {
+          probeErrors.push(`${candidate} (not a ${BRAND.name} Hub)`);
+          continue;
+        }
+        reachableUrl = candidate;
+        targetHealth = json;
+        break;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        probeErrors.push(`${candidate} (${msg})`);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (!reachableUrl || !targetHealth) {
+      throw new VaelError(
+        "NODE_OFFLINE",
+        `Could not reach target Hub: ${probeErrors.join("; ") || "connection failed"}.`,
+      );
+    }
+
+    // Refuse self-push (same persistent machine nodeId or same bound URL)
+    const selfLocalId = this.controlPlane.localNodeId;
+    if (
+      (selfLocalId && targetHealth.localNodeId && targetHealth.localNodeId === selfLocalId) ||
+      (this.boundUrl && normalizeNodeHttpUrl(this.boundUrl) === reachableUrl)
+    ) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        "Target Hub resolves to this same Hub instance. Enter the URL of the new Hub host instead.",
+      );
+    }
+
+    // 2. Export a clean atomic snapshot of this Hub (without mutating live DB)
+    const exported = exportHubBundle({
+      dataDir: this.controlPlane.dataDir,
+      sqlite: this.controlPlane.sqlite,
+      allowActiveRuns: input.allowActiveRuns === true,
+    });
+
+    // 3. Push bundle directly server-to-server to the target Hub
+    const headers: Record<string, string> = {
+      "Content-Type": "application/octet-stream",
+      Accept: "application/json",
+    };
+    if (effectiveHandoffCode) {
+      headers["X-Vael-Handoff-Code"] = effectiveHandoffCode;
+    }
+    if (effectiveAuthToken) {
+      headers.Authorization = `Bearer ${effectiveAuthToken}`;
+    }
+
+    const pushController = new AbortController();
+    const pushTimer = setTimeout(() => pushController.abort(), HANDOFF_PUSH_TIMEOUT_MS);
+    let importPayload: HubBundleImportResponse & { error?: { code?: string; message?: string } };
+    let importStatus: number;
+    try {
+      const importUrl = `${reachableUrl}/api/system/hub-bundle/import?force=${input.force === false ? "0" : "1"}`;
+      const res = await fetch(importUrl, {
+        method: "POST",
+        headers,
+        body: new Uint8Array(exported.buffer),
+        signal: pushController.signal,
+      });
+      importStatus = res.status;
+      importPayload = (await res.json().catch(() => ({}))) as HubBundleImportResponse & {
+        error?: { code?: string; message?: string };
+      };
+    } catch (err) {
+      throw new VaelError(
+        "NODE_OFFLINE",
+        `Failed to upload Hub bundle to ${reachableUrl}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      clearTimeout(pushTimer);
+    }
+
+    if (importStatus < 200 || importStatus >= 300) {
+      const remoteMsg =
+        importPayload.error?.message ?? `Target Hub rejected import (HTTP ${importStatus}).`;
+      const code =
+        importStatus === 401
+          ? "UNAUTHORIZED"
+          : importStatus === 409
+            ? "CONFLICT"
+            : importStatus === 400
+              ? "VALIDATION_ERROR"
+              : "INTERNAL_ERROR";
+      throw new VaelError(code, remoteMsg);
+    }
+
+    const targetNodeId = importPayload.newMachineNodeId ?? targetHealth.localNodeId ?? null;
+    const reattachCommand = `${BRAND.cli} node serve --mode join ${reachableUrl} --code ${importPayload.reattachPairingCode}`;
+
+    let migrated: HubMigrationState | null = null;
+    if (input.markMigrated !== false) {
+      migrated = {
+        migratedToUrl: reachableUrl,
+        targetNodeId,
+        migratedAt: Date.now(),
+        reattachPairingCode: importPayload.reattachPairingCode,
+        reattachCodeExpiresAt: importPayload.reattachCodeExpiresAt,
+      };
+      writeHubMigrationState(this.controlPlane.dataDir, migrated);
+      this.migratedState = migrated;
+
+      // Stop dialing remote direct-link nodes from this retired Hub so the new Hub owns them cleanly.
+      this.outboundNodes.stopAll();
+
+      // If the promoted target machine was connected to this Hub as a standalone worker node,
+      // disconnect it with 4003 so it stops trying to reconnect to the retired Hub.
+      if (targetNodeId) {
+        const promotedNodeWs = this.wsNodeById.get(targetNodeId);
+        if (promotedNodeWs) {
+          try {
+            promotedNodeWs.close(4003, "Promoted to Hub");
+          } catch {
+            promotedNodeWs.terminate();
+          }
+        }
+      }
+
+      this.broadcastTransientToClients("vael.hubMigrated", { migrated });
     }
 
     return {
-      host: boundHost,
-      port: addr.port,
-      url,
-      wsUrl: `${wsScheme}://${boundHost}:${addr.port}/ws/client`,
+      ok: true,
+      targetUrl: reachableUrl,
+      targetNodeId,
+      importedSourceNodeId: importPayload.importedSourceNodeId ?? null,
+      promotedExistingNode: Boolean(importPayload.promotedExistingNode),
+      reattachPairingCode: importPayload.reattachPairingCode,
+      reattachCodeExpiresAt: importPayload.reattachCodeExpiresAt,
+      reattachCommand,
+      tasksImported: importPayload.tasksImported,
+      nodesImported: importPayload.nodesImported,
+      reposImported: importPayload.reposImported,
+      attachmentsRestored: importPayload.attachmentsRestored,
+      reloaded: Boolean(importPayload.reloaded),
+      restartRequired: Boolean(importPayload.restartRequired),
+      migrated,
     };
+  }
+
+  private clearMigratedState(): boolean {
+    const hadState = this.migratedState !== null;
+    const removed = clearHubMigrationState(this.controlPlane.dataDir);
+    this.migratedState = null;
+    if (this.httpServer) {
+      this.outboundNodes.startAll();
+    }
+    this.broadcastTransientToClients("vael.hubMigrated", { migrated: null });
+    return hadState || removed;
   }
 
   private async handleNodeMcpProxy(rawParams: unknown): Promise<NodeMcpProxyResponse> {
@@ -2432,6 +3036,7 @@ export class VaelServer {
           serverVersion: this.updateService.appVersion,
           webBuildHash: this.updateService.currentWebBuildHash,
           hubCapabilities: [...HUB_CAPABILITIES],
+          migrated: this.migratedState,
         };
       }
       case "subscribe": {
@@ -2477,6 +3082,7 @@ export class VaelServer {
         return { tasks: this.controlPlane.listTasks(status) };
       }
       case "tasks.create": {
+        this.assertNotMigrated();
         const input = CreateTaskInputSchema.parse(params);
         return { task: await this.controlPlane.createTask(input) };
       }
@@ -2510,6 +3116,7 @@ export class VaelServer {
         return { file: await this.controlPlane.readTaskFile(p.taskId, input) };
       }
       case "tasks.startRun": {
+        this.assertNotMigrated();
         const p = (params ?? {}) as { taskId?: string };
         if (!p.taskId) throw new VaelError("VALIDATION_ERROR", "taskId is required");
         const input = StartRunInputSchema.parse(params);

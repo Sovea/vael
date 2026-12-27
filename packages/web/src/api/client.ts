@@ -17,6 +17,12 @@ import type {
   GlobalSkillRecord,
   HubAddressesResponse,
   HubAuthStatus,
+  HubBundleImportResponse,
+  HubHandoffPushInput,
+  HubHandoffPushResult,
+  HubHandoffReceiveCodeResponse,
+  HubHandoffStatusResponse,
+  HubMigrationState,
   HubPairingCodeRecord,
   HubTlsStatus,
   InitialRepoMountSpec,
@@ -1342,5 +1348,102 @@ export const vaelApi = {
     if (opts?.runId) params.set("runId", opts.runId);
     if (opts?.tail) params.set("tail", "true");
     return apiFetch<{ events: VaelEvent[] }>("GET", `/api/events?${params.toString()}`);
+  },
+
+  // --- Hub Migration & Seamless Handoff ---
+  getHubHandoffStatus: () =>
+    apiFetch<HubHandoffStatusResponse>("GET", "/api/system/hub-handoff/status"),
+
+  issueHubHandoffReceiveCode: (ttlSeconds?: number) =>
+    apiFetch<HubHandoffReceiveCodeResponse>(
+      "POST",
+      "/api/system/hub-handoff/receive-code",
+      ttlSeconds ? { ttlSeconds } : {},
+    ),
+
+  pushHubHandoff: (input: HubHandoffPushInput) =>
+    apiFetch<HubHandoffPushResult>("POST", "/api/system/hub-handoff/push", input),
+
+  clearHubMigrationState: () =>
+    apiFetch<{ ok: true; cleared: boolean; migrated: HubMigrationState | null }>(
+      "POST",
+      "/api/system/hub-handoff/clear",
+      {},
+    ),
+
+  exportHubBundle: async (options?: {
+    allowActiveRuns?: boolean;
+  }): Promise<{
+    blob: Blob;
+    filename: string;
+    sourceNodeId: string | null;
+    remappedFromLegacy: boolean;
+  }> => {
+    const token = getSavedAuthToken();
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const query = options?.allowActiveRuns ? "?allowActiveRuns=1" : "";
+    const res = await fetch(`/api/system/hub-bundle/export${query}`, {
+      method: "POST",
+      headers,
+    });
+    if (!res.ok) {
+      const payload = (await res.json().catch(() => ({}))) as {
+        error?: { code?: string; message?: string; details?: Record<string, unknown> };
+      };
+      throw new ApiError(
+        payload.error?.message ?? `HTTP ${res.status}`,
+        payload.error?.details,
+        res.status,
+        payload.error?.code,
+      );
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get("content-disposition") ?? "";
+    const filenameMatch = disposition.match(/filename="([^"]+)"/i);
+    const defaultDate = new Date().toISOString().slice(0, 10);
+    const filename = filenameMatch?.[1]
+      ? filenameMatch[1].replace(/\.vael-hub$/i, `-${defaultDate}.vael-hub`)
+      : `vael-hub-${defaultDate}.vael-hub`;
+    return {
+      blob,
+      filename,
+      sourceNodeId: res.headers.get("x-vael-source-node-id"),
+      remappedFromLegacy: res.headers.get("x-vael-remapped-legacy") === "1",
+    };
+  },
+
+  importHubBundle: async (
+    file: File | Blob,
+    options?: { force?: boolean },
+  ): Promise<HubBundleImportResponse> => {
+    const token = getSavedAuthToken();
+    const headers: Record<string, string> = {
+      "Content-Type": "application/octet-stream",
+      Accept: "application/json",
+    };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const query = options?.force === false ? "?force=0" : "?force=1";
+    const res = await fetch(`/api/system/hub-bundle/import${query}`, {
+      method: "POST",
+      headers,
+      body: file,
+    });
+    const payload = (await res.json().catch(() => ({}))) as HubBundleImportResponse & {
+      error?: { code?: string; message?: string; details?: Record<string, unknown> };
+    };
+    if (!res.ok) {
+      throw new ApiError(
+        payload.error?.message ?? `HTTP ${res.status}`,
+        payload.error?.details,
+        res.status,
+        payload.error?.code,
+      );
+    }
+    return payload;
   },
 };

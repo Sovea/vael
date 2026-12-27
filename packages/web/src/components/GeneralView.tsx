@@ -61,6 +61,7 @@ import styles from "../styles/general.module.css";
 import layout from "../styles/layout.module.css";
 import ui from "../styles/ui.module.css";
 import { Input, OptionCardGroup, SegmentedControl, Select } from "../ui/index.js";
+import { HubMigrationSection } from "./HubMigrationSection.js";
 import { PwaInstallGeneralRow } from "./PwaInstallPrompt.js";
 import { PalettePicker, ThemeSpecimenPicker } from "./ThemeControls.js";
 
@@ -1128,6 +1129,9 @@ export function GeneralView() {
 
               {/* Desktop & Mobile App (PWA Install) */}
               <PwaInstallGeneralRow />
+
+              {/* Hub Migration & Snapshot Backup */}
+              <HubMigrationSection />
 
               {/* Push Notifications & PWA */}
               <div className={styles.rowStack}>

@@ -45,6 +45,8 @@ import type {
   AgentCatalogEntry,
   DecisionRecord,
   ExchangeHubPairingCodeResult,
+  HubHandoffPushResult,
+  HubHandoffReceiveCodeResponse,
   NodeRecord,
   NodeSelfUpdateResult,
   RepoWithLocations,
@@ -2570,7 +2572,9 @@ function createProgram(): Command {
         console.log(
           `  Tasks: ${imported.tasksImported} · Repos: ${imported.reposImported} · Nodes: ${imported.nodesImported} · Attachments: ${imported.attachmentsRestored}`,
         );
-        console.log(`  New Hub machine nodeId: ${imported.newMachineNodeId}`);
+        console.log(
+          `  New Hub machine nodeId: ${imported.newMachineNodeId}${imported.promotedExistingNode ? " (promoted existing paired node)" : ""}`,
+        );
         if (imported.backupDbPath) {
           console.log(`  Previous DB backed up to: ${imported.backupDbPath}`);
         }
@@ -2585,6 +2589,109 @@ function createProgram(): Command {
             `     ${BRAND.cli} down && ${BRAND.cli} node join <NEW_HUB_URL> --id ${imported.importedSourceNodeId} --code ${imported.reattachPairingCode} --data-dir ${DEFAULT_DAEMON_DATA_DIR}`,
           );
         }
+      });
+    });
+
+  hubCmd
+    .command("receive")
+    .description(
+      "Generate a one-time handoff receive link on this target Hub to accept a live migration push",
+    )
+    .option("--ttl <seconds>", "Receive code lifetime in seconds (default 600)")
+    .option("--no-qr", "Suppress terminal QR output")
+    .action(async (opts: { ttl?: string; qr?: boolean }) => {
+      const ttlSeconds = opts.ttl ? Number(opts.ttl) : undefined;
+      const issued = await getClient().request<HubHandoffReceiveCodeResponse>(
+        "POST",
+        "/api/system/hub-handoff/receive-code",
+        ttlSeconds && Number.isFinite(ttlSeconds) ? { ttlSeconds } : {},
+      );
+      printOutput({ ok: true, ...issued }, () => {
+        console.log("Hub handoff receive link ready (single-use):");
+        console.log(`  ${issued.handoffUri}`);
+        console.log(`  Code: ${issued.code}`);
+        console.log(`  Expires: ${new Date(issued.expiresAt).toLocaleTimeString()}`);
+        if (opts.qr !== false && process.stdout.isTTY) {
+          console.log("");
+          console.log(renderTerminalQr(issued.handoffUri));
+        }
+        console.log("");
+        console.log(
+          "Paste this link into the old Hub's Settings → General → Hub Migration, or run:",
+        );
+        console.log(`  ${BRAND.cli} hub push "${issued.handoffUri}"`);
+      });
+    });
+
+  hubCmd
+    .command("push <target>")
+    .description(
+      "Push this running Hub directly to a target Hub (accepts vael-handoff://...#CODE or a Hub URL)",
+    )
+    .option("--code <code>", "One-time handoff receive code issued by the target Hub")
+    .option("--target-token <token>", "Bearer auth token for the target Hub (if not using --code)")
+    .option("--no-force", "Fail instead of backing up and replacing an existing target DB")
+    .option("--allow-active-runs", "Allow export even while runs are active", false)
+    .option("--keep-active", "Do not mark this Hub as migrated after push", false)
+    .action(
+      async (
+        target: string,
+        opts: {
+          code?: string;
+          targetToken?: string;
+          force: boolean;
+          allowActiveRuns: boolean;
+          keepActive: boolean;
+        },
+      ) => {
+        const res = await getClient().request<HubHandoffPushResult>(
+          "POST",
+          "/api/system/hub-handoff/push",
+          {
+            targetUrl: target,
+            handoffCode: opts.code,
+            targetAuthToken: opts.targetToken,
+            force: opts.force,
+            allowActiveRuns: opts.allowActiveRuns,
+            markMigrated: !opts.keepActive,
+          },
+        );
+        printOutput(res, () => {
+          console.log(`Hub migrated to ${res.targetUrl}`);
+          console.log(
+            `  Tasks: ${res.tasksImported} · Repos: ${res.reposImported} · Nodes: ${res.nodesImported} · Attachments: ${res.attachmentsRestored}`,
+          );
+          if (res.promotedExistingNode) {
+            console.log(
+              "  Target machine's existing paired node was promoted to the local Hub node.",
+            );
+          }
+          console.log(
+            res.reloaded
+              ? "  Target Hub hot-reloaded in place — ready immediately."
+              : "  Restart the target Hub to activate the imported database.",
+          );
+          console.log("");
+          console.log("Re-attach this old machine as a worker node:");
+          console.log(`  ${res.reattachCommand}`);
+        });
+      },
+    );
+
+  hubCmd
+    .command("unlock")
+    .description("Clear the retired/migrated lock on this Hub and resume local writes")
+    .action(async () => {
+      const res = await getClient().request<{ ok: true; cleared: boolean }>(
+        "POST",
+        "/api/system/hub-handoff/clear",
+      );
+      printOutput(res, () => {
+        console.log(
+          res.cleared
+            ? "Cleared Hub migration lock — this Hub can now accept new tasks and runs again."
+            : "This Hub is not locked.",
+        );
       });
     });
 

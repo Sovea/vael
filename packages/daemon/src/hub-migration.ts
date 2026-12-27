@@ -18,7 +18,13 @@ import {
   resolveOrCreateMachineIdentitySync,
   writeMachineIdentitySync,
 } from "@vael/node";
-import { BRAND, createPrefixedId, generatePairingCode, VaelError } from "@vael/shared";
+import {
+  BRAND,
+  createPrefixedId,
+  generatePairingCode,
+  type HubMigrationState,
+  VaelError,
+} from "@vael/shared";
 import Database from "better-sqlite3";
 import {
   findExistingInProcessNodeId,
@@ -81,6 +87,7 @@ export interface ImportHubBundleResult {
   readonly targetDbPath: string;
   readonly importedSourceNodeId: string | null;
   readonly newMachineNodeId: string;
+  readonly promotedExistingNode: boolean;
   readonly reattachPairingCode: string;
   readonly reattachCodeExpiresAt: number;
   readonly tasksImported: number;
@@ -88,6 +95,112 @@ export interface ImportHubBundleResult {
   readonly reposImported: number;
   readonly attachmentsRestored: number;
   readonly backupDbPath: string | null;
+}
+
+export interface ParsedHubBundle {
+  readonly manifest: HubBundleManifest;
+  readonly dbBuffer: Buffer;
+  readonly attachments: ReadonlyArray<{ relPath: string; payload: Buffer }>;
+}
+
+const HUB_MIGRATION_STATE_FILENAME = "hub-migrated.json";
+
+export function readHubMigrationState(dataDir: string): HubMigrationState | null {
+  const filePath = path.join(path.resolve(dataDir), HUB_MIGRATION_STATE_FILENAME);
+  if (!existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as Partial<HubMigrationState>;
+    if (
+      typeof parsed.migratedToUrl !== "string" ||
+      !parsed.migratedToUrl.trim() ||
+      typeof parsed.migratedAt !== "number"
+    ) {
+      return null;
+    }
+    return {
+      migratedToUrl: parsed.migratedToUrl.trim(),
+      targetNodeId: typeof parsed.targetNodeId === "string" ? parsed.targetNodeId : null,
+      migratedAt: parsed.migratedAt,
+      reattachPairingCode:
+        typeof parsed.reattachPairingCode === "string" ? parsed.reattachPairingCode : null,
+      reattachCodeExpiresAt:
+        typeof parsed.reattachCodeExpiresAt === "number" ? parsed.reattachCodeExpiresAt : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeHubMigrationState(dataDir: string, state: HubMigrationState): void {
+  const filePath = path.join(path.resolve(dataDir), HUB_MIGRATION_STATE_FILENAME);
+  writeFileAtomicSync(filePath, Buffer.from(`${JSON.stringify(state, null, 2)}\n`, "utf8"));
+}
+
+export function clearHubMigrationState(dataDir: string): boolean {
+  const filePath = path.join(path.resolve(dataDir), HUB_MIGRATION_STATE_FILENAME);
+  if (!existsSync(filePath)) return false;
+  rmSync(filePath, { force: true });
+  return true;
+}
+
+/**
+ * Fully decompresses and verifies a `.vael-hub` bundle in memory without touching disk.
+ * Used before tearing down a live `VaelControlPlane` during hot-reload imports so invalid
+ * bundles never disrupt a running Hub.
+ */
+export function parseAndVerifyHubBundle(rawBundle: Buffer): ParsedHubBundle {
+  if (rawBundle.length < 4 || !rawBundle.subarray(0, 4).equals(BUNDLE_MAGIC)) {
+    throw new VaelError("VALIDATION_ERROR", "Invalid Hub bundle: unrecognized file header.");
+  }
+
+  let decompressed: Buffer;
+  try {
+    decompressed = gunzipSync(rawBundle.subarray(4), {
+      maxOutputLength: MAX_DECOMPRESSED_BUNDLE_BYTES,
+    });
+  } catch (err) {
+    throw new VaelError(
+      "VALIDATION_ERROR",
+      `Failed to decompress Hub bundle: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  const records = decodeRecords(decompressed);
+  const manifestRecord = records.find((r) => r.meta.kind === "manifest");
+  const dbRecord = records.find((r) => r.meta.kind === "database");
+  if (!manifestRecord || !dbRecord) {
+    throw new VaelError("VALIDATION_ERROR", "Hub bundle is missing required manifest or database.");
+  }
+
+  let manifest: HubBundleManifest;
+  try {
+    manifest = JSON.parse(manifestRecord.payload.toString("utf8")) as HubBundleManifest;
+  } catch {
+    throw new VaelError("VALIDATION_ERROR", "Hub bundle manifest is not valid JSON.");
+  }
+
+  if (manifest.formatVersion !== BUNDLE_FORMAT_VERSION) {
+    throw new VaelError(
+      "VALIDATION_ERROR",
+      `Unsupported Hub bundle format version: ${String(manifest.formatVersion)}`,
+    );
+  }
+  if (sha256Hex(dbRecord.payload) !== manifest.dbSha256) {
+    throw new VaelError("VALIDATION_ERROR", "Hub bundle database checksum mismatch.");
+  }
+
+  const attachments: Array<{ relPath: string; payload: Buffer }> = [];
+  for (const record of records) {
+    if (record.meta.kind !== "attachment" || !record.meta.relPath) continue;
+    const safeRel = assertSafeRelativeAttachmentPath(record.meta.relPath);
+    attachments.push({ relPath: safeRel, payload: record.payload });
+  }
+
+  return {
+    manifest,
+    dbBuffer: dbRecord.payload,
+    attachments,
+  };
 }
 
 interface BundleRecordMeta {
@@ -389,39 +502,8 @@ export function importHubBundle(options: ImportHubBundleOptions): ImportHubBundl
   if (!rawBundle) {
     throw new VaelError("VALIDATION_ERROR", "Either bundlePath or bundleBuffer must be provided.");
   }
-  if (rawBundle.length < 4 || !rawBundle.subarray(0, 4).equals(BUNDLE_MAGIC)) {
-    throw new VaelError("VALIDATION_ERROR", "Invalid Hub bundle: unrecognized file header.");
-  }
 
-  let decompressed: Buffer;
-  try {
-    decompressed = gunzipSync(rawBundle.subarray(4), {
-      maxOutputLength: MAX_DECOMPRESSED_BUNDLE_BYTES,
-    });
-  } catch (err) {
-    throw new VaelError(
-      "VALIDATION_ERROR",
-      `Failed to decompress Hub bundle: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-
-  const records = decodeRecords(decompressed);
-  const manifestRecord = records.find((r) => r.meta.kind === "manifest");
-  const dbRecord = records.find((r) => r.meta.kind === "database");
-  if (!manifestRecord || !dbRecord) {
-    throw new VaelError("VALIDATION_ERROR", "Hub bundle is missing required manifest or database.");
-  }
-
-  const manifest = JSON.parse(manifestRecord.payload.toString("utf8")) as HubBundleManifest;
-  if (manifest.formatVersion !== BUNDLE_FORMAT_VERSION) {
-    throw new VaelError(
-      "VALIDATION_ERROR",
-      `Unsupported Hub bundle format version: ${String(manifest.formatVersion)}`,
-    );
-  }
-  if (sha256Hex(dbRecord.payload) !== manifest.dbSha256) {
-    throw new VaelError("VALIDATION_ERROR", "Hub bundle database checksum mismatch.");
-  }
+  const { manifest, dbBuffer, attachments } = parseAndVerifyHubBundle(rawBundle);
 
   const targetDataDir = path.resolve(options.targetDataDir);
   mkdirSync(targetDataDir, { recursive: true });
@@ -457,25 +539,41 @@ export function importHubBundle(options: ImportHubBundleOptions): ImportHubBundl
     writeMachineIdentitySync(targetDataDir, newMachineIdentity);
   }
 
-  writeFileAtomicSync(targetDbPath, dbRecord.payload);
+  writeFileAtomicSync(targetDbPath, dbBuffer);
 
   // Restore attachments safely inside `<targetDataDir>/attachments/`
   const attachmentsRoot = path.join(targetDataDir, "attachments");
   let attachmentsRestored = 0;
-  for (const record of records) {
-    if (record.meta.kind !== "attachment" || !record.meta.relPath) continue;
-    const safeRel = assertSafeRelativeAttachmentPath(record.meta.relPath);
-    const destPath = path.resolve(attachmentsRoot, safeRel);
+  for (const att of attachments) {
+    const destPath = path.resolve(attachmentsRoot, att.relPath);
     if (!destPath.startsWith(`${path.resolve(attachmentsRoot)}${path.sep}`)) {
-      throw new VaelError("VALIDATION_ERROR", `Attachment path escapes target root: '${safeRel}'.`);
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Attachment path escapes target root: '${att.relPath}'.`,
+      );
     }
-    writeFileAtomicSync(destPath, record.payload);
+    writeFileAtomicSync(destPath, att.payload);
     attachmentsRestored += 1;
   }
 
-  // Open imported DB via standard migration path, verify FK integrity, and mint a re-attach pairing code.
+  // Clear any previous "migrated out" marker on this target host since it is now the active Hub.
+  clearHubMigrationState(targetDataDir);
+
+  // Open imported DB via standard migration path, verify FK integrity, clean stale self node_links,
+  // and mint a re-attach pairing code.
   const handle = openVaelDatabase(targetDbPath);
   try {
+    // If this target machine was previously paired to the old Hub as a remote node (e.g. direct-link
+    // `hub_outbound`), remove its stale `node_links` row so the promoted Hub never attempts to dial itself.
+    const existingSelfNode = handle.sqlite
+      .prepare("SELECT id FROM nodes WHERE id = ? AND removed_at IS NULL")
+      .get(newMachineIdentity.nodeId) as { id: string } | undefined;
+    const promotedExistingNode = Boolean(existingSelfNode);
+
+    handle.sqlite
+      .prepare("DELETE FROM node_links WHERE node_id = ?")
+      .run(newMachineIdentity.nodeId);
+
     const fkViolations = handle.sqlite.pragma("foreign_key_check") as Array<
       Record<string, unknown>
     >;
@@ -517,6 +615,7 @@ export function importHubBundle(options: ImportHubBundleOptions): ImportHubBundl
       targetDbPath,
       importedSourceNodeId: manifest.sourceNodeId,
       newMachineNodeId: newMachineIdentity.nodeId,
+      promotedExistingNode,
       reattachPairingCode,
       reattachCodeExpiresAt: expiresAt,
       tasksImported: tasksCount,
