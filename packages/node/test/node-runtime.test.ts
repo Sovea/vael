@@ -38,7 +38,9 @@ describe("node-runtime config and PID persistence", () => {
     expect(savedPath).toBe(nodeConfigFilePath(dataDir));
 
     const st = await stat(savedPath);
-    expect(st.mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(st.mode & 0o777).toBe(0o600);
+    }
 
     const loaded = await readNodeConfig(dataDir);
     expect(loaded).toEqual({

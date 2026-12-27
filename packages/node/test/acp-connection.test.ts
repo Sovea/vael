@@ -1,4 +1,6 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { AuthSessionState, NodeExecuteRunRequest, NormalizedRunEvent } from "@vael/shared";
@@ -522,7 +524,7 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
   });
 
   afterEach(async () => {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("spawns, negotiates v2 capabilities, forwards cwd/env, and disposes process group and listeners", async () => {
@@ -1080,6 +1082,44 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
       "utf8",
     );
 
+    const progressDetails: string[] = [];
+    const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir));
+
+    if (process.platform === "win32") {
+      // On Windows, resolveSpawnInvocation invokes Node's bundled npx-cli.js directly instead of
+      // a PATH shell shim. Point npm_config_registry at an offline local 404 stub so real npx
+      // exercises npm_config_loglevel=http without touching the network.
+      const stubServer = http.createServer((_req, res) => {
+        res.statusCode = 404;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ error: "Not found" }));
+      });
+      await new Promise<void>((resolve) => stubServer.listen(0, "127.0.0.1", () => resolve()));
+      const port = (stubServer.address() as AddressInfo).port;
+      try {
+        const res = await adapter.probe(
+          "npx-fail-agent",
+          {
+            hostEnv: {
+              npm_config_registry: `http://127.0.0.1:${port}`,
+              npm_config_cache: path.join(tmpDir, "npm-cache"),
+              npm_config_fetch_retries: "0",
+            },
+          },
+          (progress) => {
+            if (progress.detail) progressDetails.push(progress.detail);
+          },
+        );
+        expect(res.status).toBe("error");
+        expect(res.error).toContain("404");
+        expect(res.error).toContain("Custom Command");
+        expect(progressDetails.some((d) => /npm http/i.test(d))).toBe(true);
+      } finally {
+        await new Promise<void>((resolve) => stubServer.close(() => resolve()));
+      }
+      return;
+    }
+
     // Place a deterministic fake `npx` executable at the front of PATH
     const fakeBinDir = path.join(tmpDir, "fake-bin");
     await mkdir(fakeBinDir, { recursive: true });
@@ -1094,8 +1134,6 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
       { mode: 0o755 },
     );
 
-    const progressDetails: string[] = [];
-    const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir));
     const res = await adapter.probe(
       "npx-fail-agent",
       {

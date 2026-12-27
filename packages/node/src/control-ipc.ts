@@ -56,7 +56,9 @@ export function controlIpcEndpoint(
   options?: { platform?: NodeJS.Platform; tmpDir?: string; cliName?: string },
 ): string {
   const platform = options?.platform ?? process.platform;
-  const resolvedDir = path.resolve(dataDir);
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  const resolvedDir =
+    platform === process.platform ? path.resolve(dataDir) : pathMod.resolve(dataDir);
   const hashInput = platform === "win32" ? resolvedDir.toLowerCase() : resolvedDir;
   const cliSlug = (options?.cliName ?? BRAND.cli).replace(/[^a-z0-9_-]+/gi, "-");
   const hash = crypto.createHash("sha256").update(hashInput).digest("hex").slice(0, 12);
@@ -65,12 +67,12 @@ export function controlIpcEndpoint(
     return `\\\\.\\pipe\\${cliSlug}-${kind}-${hash}`;
   }
 
-  const direct = path.join(resolvedDir, `${kind}.ctl.sock`);
+  const direct = pathMod.join(resolvedDir, `${kind}.ctl.sock`);
   if (Buffer.byteLength(direct, "utf8") <= MAX_UNIX_SOCKET_BYTES) {
     return direct;
   }
   const tmpBase = options?.tmpDir ?? os.tmpdir();
-  return path.join(tmpBase, `${cliSlug}-${kind}-${hash}.sock`);
+  return pathMod.join(tmpBase, `${cliSlug}-${kind}-${hash}.sock`);
 }
 
 function isUnixSocketPath(endpoint: string): boolean {

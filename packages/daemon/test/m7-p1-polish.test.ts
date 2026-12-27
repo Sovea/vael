@@ -210,7 +210,9 @@ describe("Vael P1 Polish (Startup Orphan Recovery, Retry, Repo CRUD & Remote Bin
     expect(firstRemote.tokenFilePath).toBeTruthy();
 
     const fileStat = await stat(firstRemote.tokenFilePath ?? "");
-    expect(fileStat.mode & 0o077).toBe(0);
+    if (process.platform !== "win32") {
+      expect(fileStat.mode & 0o077).toBe(0);
+    }
 
     // Subsequent remote start reuses the exact persisted token
     const secondRemote = await resolveDaemonAuthToken({ host: "0.0.0.0", dataDir });

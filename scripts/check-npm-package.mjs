@@ -119,9 +119,9 @@ function verifyManifestAndStaticClosure({ expectName = null, expectVersion = nul
     if (pkg.license !== "MIT") {
       throw new Error(`Expected license="MIT" for ${pkg.name}, got ${JSON.stringify(pkg.license)}`);
     }
-    if (pkg.repository?.url !== "git+https://github.com/Sovea/Vael.git") {
+    if (pkg.repository?.url !== "git+https://github.com/Sovea/vael.git") {
       throw new Error(
-        `Expected repository.url="git+https://github.com/Sovea/Vael.git" for npm provenance, got ${JSON.stringify(pkg.repository)}`,
+        `Expected repository.url="git+https://github.com/Sovea/vael.git" for npm provenance, got ${JSON.stringify(pkg.repository)}`,
       );
     }
     if (pkg.publishConfig?.access !== "public") {

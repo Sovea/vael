@@ -252,7 +252,7 @@ describe("AcpAgentAdapter.completeText & warm utility pool", () => {
 
   afterEach(async () => {
     await adapter.disposeUtilityPool();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("runs in an isolated empty cwd with zero MCP servers, denies tools, filters thoughts, and reuses the warm process", async () => {

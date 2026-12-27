@@ -290,14 +290,14 @@ describe("Layer 1: cross-platform OS primitives", () => {
       platform: "win32",
       execFn: async (file, args) => {
         winCalls.push({ file, args });
-        if (file === "tar") throw new Error("old windows without tar");
+        if (file === "tar" || /\\tar\.exe$/i.test(file)) {
+          throw new Error("old windows without tar");
+        }
         return { stdout: "", stderr: "" };
       },
     });
-    expect(winCalls[0]).toEqual({
-      file: "tar",
-      args: ["-xf", "C:\\tmp\\agent.zip", "-C", "C:\\tmp\\out"],
-    });
+    expect(winCalls[0]?.file).toMatch(/^(?:tar|.*\\tar\.exe)$/i);
+    expect(winCalls[0]?.args).toEqual(["-xf", "C:\\tmp\\agent.zip", "-C", "C:\\tmp\\out"]);
     expect(winCalls[1]?.file).toBe("powershell.exe");
     expect(winCalls[1]?.args.join(" ")).toContain("Expand-Archive");
 

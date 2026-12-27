@@ -84,7 +84,7 @@ describe("Vael M1 Orchestration, Multi-Repo Skills & Dual-Layer Delta Sync", () 
 
   afterEach(async () => {
     await server.stop();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("discovers per-repo instructions & skills and projects collision-free namespaced symlinks", async () => {

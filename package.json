@@ -5,13 +5,13 @@
   "type": "module",
   "author": "Sovea",
   "license": "MIT",
-  "homepage": "https://github.com/Sovea/Vael#readme",
+  "homepage": "https://github.com/Sovea/vael#readme",
   "bugs": {
-    "url": "https://github.com/Sovea/Vael/issues"
+    "url": "https://github.com/Sovea/vael/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Sovea/Vael.git"
+    "url": "git+https://github.com/Sovea/vael.git"
   },
   "keywords": [
     "ai",

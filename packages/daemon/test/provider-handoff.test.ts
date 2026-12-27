@@ -617,9 +617,17 @@ describe("Provider Context Handoff (Full, Enriched Delta, Budgeted Omission & Fe
       });
       await cp.waitForRun(r1.id);
 
-      // Advance HEAD in the mounted worktree
+      // Advance HEAD in the mounted worktree (retry briefly if post-run git probe holds index.lock)
       await writeFile(path.join(mounted.worktreePath, "feature.txt"), "v2\n");
-      execFileSync("git", ["add", "feature.txt"], { cwd: mounted.worktreePath });
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        try {
+          execFileSync("git", ["add", "feature.txt"], { cwd: mounted.worktreePath });
+          break;
+        } catch (err) {
+          if (attempt === 9 || !String(err).includes("index.lock")) throw err;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
       execFileSync("git", ["commit", "-m", "feat: add feature"], {
         cwd: mounted.worktreePath,
       });

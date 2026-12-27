@@ -210,7 +210,9 @@ describe("WorktreeManager", () => {
     });
 
     expect(firstMount.barePath).toBe(path.join(dataDir, "repo-pool", "svc.git"));
-    expect(await readFile(path.join(firstMount.worktreePath, "v.txt"), "utf8")).toBe("v1\n");
+    expect(
+      (await readFile(path.join(firstMount.worktreePath, "v.txt"), "utf8")).replace(/\r\n/g, "\n"),
+    ).toBe("v1\n");
 
     // Push a new commit into originRepo and mount a second task with fetchRemote: true
     await writeFile(path.join(originRepo, "v.txt"), "v2\n", "utf8");
@@ -235,7 +237,9 @@ describe("WorktreeManager", () => {
     });
 
     expect(secondMount.fetchWarning).toBeNull();
-    expect(await readFile(path.join(secondMount.worktreePath, "v.txt"), "utf8")).toBe("v2\n");
+    expect(
+      (await readFile(path.join(secondMount.worktreePath, "v.txt"), "utf8")).replace(/\r\n/g, "\n"),
+    ).toBe("v2\n");
 
     // Missing both localPath and remoteUrl should fail with GIT_ERROR
     await expect(

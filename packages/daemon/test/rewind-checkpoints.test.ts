@@ -20,6 +20,7 @@ async function initTempGitRepo(dir: string, files: Record<string, string>): Prom
   await execGit(["init", "-b", "main"], dir);
   await execGit(["config", "user.email", "test@vael.dev"], dir);
   await execGit(["config", "user.name", "Vael Test"], dir);
+  await execGit(["config", "core.autocrlf", "false"], dir);
   for (const [rel, content] of Object.entries(files)) {
     const full = path.join(dir, rel);
     await mkdir(path.dirname(full), { recursive: true });

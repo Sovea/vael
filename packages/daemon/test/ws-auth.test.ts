@@ -163,7 +163,9 @@ describe("Hub auth: constant-time token checks and single-use WebSocket tickets"
     });
     const tokenPath = await writePersistedDaemonAuthToken(cfgDir, TOKEN);
     const st = await stat(tokenPath);
-    expect(st.mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(st.mode & 0o777).toBe(0o600);
+    }
 
     const cfg = await readDaemonConfig(cfgDir);
     expect(cfg).toEqual({
