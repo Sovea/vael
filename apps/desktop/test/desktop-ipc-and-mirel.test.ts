@@ -17,7 +17,7 @@ import {
 } from "../src/common/store-contracts.js";
 import type { DesktopHubEntry, HubProbeResult } from "../src/common/types.js";
 import { extractOrigin } from "../src/common/utils/window.js";
-import { registerDesktopIpcHandlers } from "../src/main/ipc/index.js";
+import { applyLocalProbeToStores, registerDesktopIpcHandlers } from "../src/main/ipc/index.js";
 import { OriginAuthorizer } from "../src/main/security/origin-authorizer.js";
 import { createDesktopStores } from "../src/main/stores/index.js";
 
@@ -232,6 +232,39 @@ describe("Desktop IPC + Mirel integration (Electron-free harness)", () => {
     unsubRuntime();
     unsubPrefs();
     ipc.dispose();
+    mirelTest.dispose();
+  });
+
+  it("keeps runtimeStore.lastError null when local Hub is simply not running on startup", () => {
+    const mirelTest = createTestRuntime({
+      namespace: DESKTOP_MIREL_NAMESPACE,
+    });
+    const stores = createDesktopStores({
+      runtime: mirelTest.runtime,
+      onPersist: () => {},
+    });
+
+    applyLocalProbeToStores(
+      stores,
+      {
+        reachable: false,
+        url: "http://127.0.0.1:7420",
+        latencyMs: null,
+        appVersion: null,
+        protocolVersion: null,
+        localNodeId: null,
+        mode: null,
+        tlsEnabled: false,
+        error: "fetch failed",
+      },
+      null,
+      null,
+    );
+
+    const state = stores.runtimeStore.getState();
+    expect(state.localHubStatus).toBe("unavailable");
+    expect(state.lastError).toBeNull();
+
     mirelTest.dispose();
   });
 });

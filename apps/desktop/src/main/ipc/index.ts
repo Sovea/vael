@@ -133,7 +133,8 @@ export function applyLocalProbeToStores(
     localNodeStatus: managedNode ? "managed" : "idle",
     localNodeTargetHubUrl: managedNode?.hubUrl ?? null,
     lastCheckedAt: now,
-    lastError: result.error,
+    // A missing local daemon on startup is a normal idle state, not an error banner.
+    lastError: null,
   });
 }
 
