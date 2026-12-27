@@ -88,6 +88,7 @@ export interface DesktopHubsState {
 export interface DesktopPrefsState {
   readonly closeToTray: boolean;
   readonly keepLocalServiceOnQuit: boolean;
+  readonly reopenLastHubOnStartup: boolean;
   readonly preferredEditor: string;
 }
 

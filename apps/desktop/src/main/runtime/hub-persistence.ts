@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { DesktopHubEntry, DesktopPrefsState } from "../../common/types.js";
+import type { DesktopHubEntry, DesktopPrefsState, HubProbeResult } from "../../common/types.js";
 import { normalizeHubUrl } from "../../common/utils/window.js";
 import { defaultLocalHubUrl } from "./hub-probe.js";
 
@@ -10,8 +10,61 @@ export const LOCAL_HUB_ID = "hub_local";
 export const DEFAULT_DESKTOP_PREFS: DesktopPrefsState = {
   closeToTray: true,
   keepLocalServiceOnQuit: false,
+  reopenLastHubOnStartup: true,
   preferredEditor: "vscode",
 };
+
+export interface StartupHubResolutionInput {
+  readonly forceLauncher: boolean;
+  readonly reopenLastHubOnStartup: boolean;
+  readonly lastActiveHubId: string | null;
+  readonly hubs: readonly DesktopHubEntry[];
+  readonly localProbeReachable: boolean;
+  readonly localHubIncompatible: boolean;
+  readonly probeRemoteHub?: (hub: DesktopHubEntry) => Promise<HubProbeResult>;
+}
+
+/**
+ * Decides whether Desktop startup should open directly into a Hub workspace or fall back
+ * to the Launcher:
+ * - Honors `--launcher` and the `reopenLastHubOnStartup` preference.
+ * - If the last active Hub is a saved remote Hub, probes it with a bounded timeout and
+ *   opens straight into it when reachable (falling back to Launcher if offline/auth-gated).
+ * - Otherwise preserves Attach-first behavior for a compatible local `vaeld`.
+ */
+export async function resolveStartupHubTarget(
+  input: StartupHubResolutionInput,
+): Promise<DesktopHubEntry | null> {
+  if (input.forceLauncher || !input.reopenLastHubOnStartup) {
+    return null;
+  }
+
+  const lastHub = input.lastActiveHubId
+    ? (input.hubs.find((h) => h.id === input.lastActiveHubId) ?? null)
+    : null;
+
+  if (lastHub && lastHub.kind !== "local") {
+    if (!input.probeRemoteHub) {
+      return lastHub;
+    }
+    try {
+      const probe = await input.probeRemoteHub(lastHub);
+      if (probe.reachable) {
+        return lastHub;
+      }
+    } catch {
+      // Fall back cleanly to Launcher if the remote probe fails or times out.
+    }
+    return null;
+  }
+
+  const localEntry = input.hubs.find((h) => h.id === LOCAL_HUB_ID) ?? null;
+  if (input.localProbeReachable && localEntry && !input.localHubIncompatible) {
+    return localEntry;
+  }
+
+  return null;
+}
 
 export function createDefaultLocalHubEntry(url = defaultLocalHubUrl()): DesktopHubEntry {
   return {
@@ -97,6 +150,10 @@ export class DesktopConfigStore {
           typeof rawPrefs?.keepLocalServiceOnQuit === "boolean"
             ? rawPrefs.keepLocalServiceOnQuit
             : DEFAULT_DESKTOP_PREFS.keepLocalServiceOnQuit,
+        reopenLastHubOnStartup:
+          typeof rawPrefs?.reopenLastHubOnStartup === "boolean"
+            ? rawPrefs.reopenLastHubOnStartup
+            : DEFAULT_DESKTOP_PREFS.reopenLastHubOnStartup,
         preferredEditor:
           typeof rawPrefs?.preferredEditor === "string" && rawPrefs.preferredEditor.trim()
             ? rawPrefs.preferredEditor.trim()

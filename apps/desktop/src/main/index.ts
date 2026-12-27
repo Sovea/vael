@@ -32,7 +32,11 @@ import {
 } from "./native/external-apps.js";
 import { getRendererDevUrl } from "./runtime/dev-server.js";
 import { downloadHubBundle, pushHubHandoffViaLocalHub } from "./runtime/hub-migration-client.js";
-import { DesktopConfigStore, LOCAL_HUB_ID } from "./runtime/hub-persistence.js";
+import {
+  DesktopConfigStore,
+  LOCAL_HUB_ID,
+  resolveStartupHubTarget,
+} from "./runtime/hub-persistence.js";
 import { probeHubHealth, probeLocalHub } from "./runtime/hub-probe.js";
 import { HubSessionManager } from "./runtime/hub-session-manager.js";
 import { locateSidecarRuntime } from "./runtime/sidecar-locator.js";
@@ -730,21 +734,59 @@ app.whenReady().then(async () => {
     void sidecarSupervisor.shutdownOnAppQuit(stores.prefsStore.getState().keepLocalServiceOnQuit);
   });
 
-  // Attach-first startup: if a compatible local `vaeld` is already running, jump straight into it
-  // unless `--launcher` was explicitly passed or the service requires an incompatible protocol upgrade.
+  // Startup routing: honor `--launcher` and `reopenLastHubOnStartup`. When reopening is enabled,
+  // probe the local daemon in parallel with any last-used remote Hub (2.5s timeout) so daily users
+  // land directly in their last workspace, falling back cleanly to the Launcher when unreachable.
   const forceLauncher = process.argv.includes("--launcher");
-  const localProbe = await runLocalProbe();
-  const localEntry = stores.hubsStore.getState().hubs.find((h) => h.id === LOCAL_HUB_ID);
-  const runtimeSnapshot = stores.runtimeStore.getState();
+  const prefsSnapshot = stores.prefsStore.getState();
+  const hubsSnapshot = stores.hubsStore.getState();
+  const localProbePromise = runLocalProbe();
 
-  if (
-    !forceLauncher &&
-    localProbe.reachable &&
-    localEntry &&
-    !runtimeSnapshot.localHubIncompatible
-  ) {
-    stores.hubsStore.actions.setActiveHub(localEntry.id, "hub");
-    windowManager.createWindow({ hub: localEntry });
+  const lastHubCandidate =
+    !forceLauncher && prefsSnapshot.reopenLastHubOnStartup && hubsSnapshot.activeHubId
+      ? (hubsSnapshot.hubs.find((h) => h.id === hubsSnapshot.activeHubId) ?? null)
+      : null;
+  const remoteProbePromise =
+    lastHubCandidate && lastHubCandidate.kind !== "local"
+      ? probeHubViaSession(
+          lastHubCandidate.url,
+          AbortSignal.timeout(2_500),
+          lastHubCandidate.id,
+        ).catch(() => null)
+      : Promise.resolve(null);
+
+  const [localProbe, remoteProbe] = await Promise.all([localProbePromise, remoteProbePromise]);
+  const runtimeSnapshot = stores.runtimeStore.getState();
+  const startupHub = await resolveStartupHubTarget({
+    forceLauncher,
+    reopenLastHubOnStartup: prefsSnapshot.reopenLastHubOnStartup,
+    lastActiveHubId: hubsSnapshot.activeHubId,
+    hubs: stores.hubsStore.getState().hubs,
+    localProbeReachable: localProbe.reachable,
+    localHubIncompatible: runtimeSnapshot.localHubIncompatible,
+    probeRemoteHub: async () =>
+      remoteProbe ?? {
+        reachable: false,
+        status: "unreachable",
+        authRequired: false,
+        authHint: null,
+        url: lastHubCandidate?.url ?? "",
+        resolvedUrl: lastHubCandidate?.url ?? "",
+        redirectTarget: null,
+        httpStatus: null,
+        latencyMs: null,
+        appVersion: null,
+        protocolVersion: null,
+        localNodeId: null,
+        mode: null,
+        tlsEnabled: false,
+        error: "Remote Hub probe failed.",
+      },
+  });
+
+  if (startupHub) {
+    stores.hubsStore.actions.setActiveHub(startupHub.id, "hub");
+    windowManager.createWindow({ hub: startupHub });
   } else {
     stores.hubsStore.actions.setActiveHub(stores.hubsStore.getState().activeHubId, "launcher");
     windowManager.createWindow(null);

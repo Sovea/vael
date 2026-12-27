@@ -1236,6 +1236,17 @@ export function LauncherApp() {
               </div>
 
               <div className="pref-row">
+                <span className="pref-label">Reopen last Hub on startup</span>
+                <DesktopSwitch
+                  checked={prefsState.reopenLastHubOnStartup}
+                  ariaLabel="Reopen last Hub on startup"
+                  onChange={(checked) => {
+                    void useDesktopPrefs.actions.updatePrefs({ reopenLastHubOnStartup: checked });
+                  }}
+                />
+              </div>
+
+              <div className="pref-row">
                 <span className="pref-label">Hide to system tray when closing window</span>
                 <DesktopSwitch
                   checked={prefsState.closeToTray}

@@ -7,7 +7,11 @@ import {
   normalizeHubUrl,
   sanitizeAuthUserAgent,
 } from "../src/common/utils/window.js";
-import { DesktopConfigStore, LOCAL_HUB_ID } from "../src/main/runtime/hub-persistence.js";
+import {
+  DesktopConfigStore,
+  LOCAL_HUB_ID,
+  resolveStartupHubTarget,
+} from "../src/main/runtime/hub-persistence.js";
 import { probeHubHealth, probeLocalHub } from "../src/main/runtime/hub-probe.js";
 
 const tempDirs: string[] = [];
@@ -90,6 +94,7 @@ describe("hub-probe and DesktopConfigStore", () => {
     expect(initial.hubs.some((h) => h.id === LOCAL_HUB_ID)).toBe(true);
     expect(initial.prefs.closeToTray).toBe(true);
     expect(initial.prefs.keepLocalServiceOnQuit).toBe(false);
+    expect(initial.prefs.reopenLastHubOnStartup).toBe(true);
 
     store.save({
       hubs: [
@@ -108,6 +113,7 @@ describe("hub-probe and DesktopConfigStore", () => {
       prefs: {
         closeToTray: false,
         keepLocalServiceOnQuit: true,
+        reopenLastHubOnStartup: false,
         preferredEditor: "cursor",
       },
     });
@@ -117,6 +123,7 @@ describe("hub-probe and DesktopConfigStore", () => {
     expect(reloaded.lastActiveHubId).toBe("hub_macmini");
     expect(reloaded.prefs.closeToTray).toBe(false);
     expect(reloaded.prefs.keepLocalServiceOnQuit).toBe(true);
+    expect(reloaded.prefs.reopenLastHubOnStartup).toBe(false);
     expect(reloaded.prefs.preferredEditor).toBe("cursor");
 
     await writeFile(path.join(dir, "vael-desktop.json"), "{corrupt", "utf8");
@@ -209,5 +216,102 @@ describe("hub-probe and DesktopConfigStore", () => {
     const tlsProbe = await probeHubHealth("https://192.168.1.50:7420", { fetchFn: tlsFetch });
     expect(tlsProbe.status).toBe("tls_untrusted");
     expect(tlsProbe.authRequired).toBe(false);
+  });
+
+  it("reopens the last active remote Hub on startup when reachable and falls back cleanly otherwise", async () => {
+    const localHub = {
+      id: LOCAL_HUB_ID,
+      label: "This Machine",
+      url: "http://127.0.0.1:7420",
+      kind: "local" as const,
+      lastConnectedAt: null,
+      lastVersion: null,
+      lastLocalNodeId: null,
+    };
+    const remoteHub = {
+      id: "hub_remote_1",
+      label: "vael-cael.sovea.top",
+      url: "https://vael-cael.sovea.top",
+      kind: "remote" as const,
+      lastConnectedAt: 1000,
+      lastVersion: "0.1.0",
+      lastLocalNodeId: null,
+    };
+    const hubs = [localHub, remoteHub];
+    const readyProbe = {
+      reachable: true,
+      status: "ready" as const,
+      authRequired: false,
+      authHint: null,
+      url: remoteHub.url,
+      resolvedUrl: remoteHub.url,
+      redirectTarget: null,
+      httpStatus: 200,
+      latencyMs: 32,
+      appVersion: "0.1.0",
+      protocolVersion: 1,
+      localNodeId: null,
+      mode: "hub-only" as const,
+      tlsEnabled: true,
+      error: null,
+    };
+
+    // Reachable last remote Hub opens directly without going through Launcher
+    const directRemote = await resolveStartupHubTarget({
+      forceLauncher: false,
+      reopenLastHubOnStartup: true,
+      lastActiveHubId: remoteHub.id,
+      hubs,
+      localProbeReachable: false,
+      localHubIncompatible: false,
+      probeRemoteHub: async () => readyProbe,
+    });
+    expect(directRemote?.id).toBe(remoteHub.id);
+
+    // Unreachable or auth-gated remote Hub falls back to Launcher
+    const offlineFallback = await resolveStartupHubTarget({
+      forceLauncher: false,
+      reopenLastHubOnStartup: true,
+      lastActiveHubId: remoteHub.id,
+      hubs,
+      localProbeReachable: false,
+      localHubIncompatible: false,
+      probeRemoteHub: async () => ({ ...readyProbe, reachable: false, status: "unreachable" }),
+    });
+    expect(offlineFallback).toBeNull();
+
+    // Respects reopenLastHubOnStartup=false and --launcher flag
+    const prefDisabled = await resolveStartupHubTarget({
+      forceLauncher: false,
+      reopenLastHubOnStartup: false,
+      lastActiveHubId: remoteHub.id,
+      hubs,
+      localProbeReachable: true,
+      localHubIncompatible: false,
+      probeRemoteHub: async () => readyProbe,
+    });
+    expect(prefDisabled).toBeNull();
+
+    const flagForced = await resolveStartupHubTarget({
+      forceLauncher: true,
+      reopenLastHubOnStartup: true,
+      lastActiveHubId: remoteHub.id,
+      hubs,
+      localProbeReachable: true,
+      localHubIncompatible: false,
+      probeRemoteHub: async () => readyProbe,
+    });
+    expect(flagForced).toBeNull();
+
+    // Preserves local Attach-first when last Hub was local or unset
+    const localAttach = await resolveStartupHubTarget({
+      forceLauncher: false,
+      reopenLastHubOnStartup: true,
+      lastActiveHubId: null,
+      hubs,
+      localProbeReachable: true,
+      localHubIncompatible: false,
+    });
+    expect(localAttach?.id).toBe(LOCAL_HUB_ID);
   });
 });

@@ -316,6 +316,21 @@ export class DesktopWindowManager {
       }
     });
 
+    win.webContents.on(
+      "did-fail-load",
+      (_event, errorCode, _errorDescription, _url, isMainFrame) => {
+        // ERR_ABORTED (-3) happens normally on intercepted SSO redirects or window replacement.
+        if (!isMainFrame || errorCode === -3 || !record.hubId || this.swappingWindows.has(win)) {
+          return;
+        }
+        this.options.stores.hubsStore.actions.setActiveHub(
+          this.options.stores.hubsStore.getState().activeHubId,
+          "launcher",
+        );
+        void this.openLauncherInWindow(webContentsId);
+      },
+    );
+
     const targetUrl = initialTarget ? initialTarget.hub.url : this.getLauncherUrl();
     void win.loadURL(targetUrl).catch(() => {
       // Aborted navigations (e.g. intercepted SSO redirect or cert prompt) are handled gracefully.

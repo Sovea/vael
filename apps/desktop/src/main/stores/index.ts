@@ -176,6 +176,9 @@ export function createDesktopStores(options: CreateDesktopStoresOptions) {
           if (typeof patch.keepLocalServiceOnQuit === "boolean") {
             draft.keepLocalServiceOnQuit = patch.keepLocalServiceOnQuit;
           }
+          if (typeof patch.reopenLastHubOnStartup === "boolean") {
+            draft.reopenLastHubOnStartup = patch.reopenLastHubOnStartup;
+          }
           if (typeof patch.preferredEditor === "string" && patch.preferredEditor.trim()) {
             draft.preferredEditor = patch.preferredEditor.trim();
           }
