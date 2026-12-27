@@ -3,6 +3,7 @@ import {
   HOST_BRIDGE_PROTOCOL_VERSION,
   type HostBridge,
   type HostCapabilities,
+  type HostLifecycleEvent,
   type HostNavigationEvent,
   type HostNotificationInput,
   type HostPlatform,
@@ -102,6 +103,20 @@ export function createWebHostAdapter(): HostBridge {
       };
       window.navigator.serviceWorker.addEventListener("message", onSwMessage);
       return () => window.navigator.serviceWorker.removeEventListener("message", onSwMessage);
+    },
+
+    subscribeLifecycle(listener: (event: HostLifecycleEvent) => void): () => void {
+      if (typeof document === "undefined" || typeof document.addEventListener !== "function") {
+        return () => {};
+      }
+      const onResume = () => listener({ type: "resume" });
+      const onFreeze = () => listener({ type: "suspend" });
+      document.addEventListener("resume", onResume);
+      document.addEventListener("freeze", onFreeze);
+      return () => {
+        document.removeEventListener("resume", onResume);
+        document.removeEventListener("freeze", onFreeze);
+      };
     },
 
     async openExternalUrl(url: string): Promise<void> {

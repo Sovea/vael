@@ -1385,7 +1385,11 @@ export class VaelServer {
         return { ok: true, taskIds };
       }
       case "ping":
-        return { ok: true, serverTime: Date.now() };
+        return {
+          ok: true,
+          serverTime: Date.now(),
+          lastDeliveredSeq: this.clientSync.getLastDeliveredSeq(ws),
+        };
       case "inbox.get":
         return { inbox: this.controlPlane.getInbox() };
       case "nodes.list":

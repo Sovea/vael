@@ -5,6 +5,7 @@ import ghosttyWasmUrl from "@wterm/ghostty/ghostty-vt.wasm?url";
 import { Terminal, type TerminalHandle } from "@wterm/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { buildWsAuthParams } from "../api/client.js";
+import { subscribeConnectionWakeup } from "../lib/connection-lifecycle.js";
 import { focusIfFinePointer } from "../lib/input-device.js";
 import styles from "../styles/terminal.module.css";
 
@@ -184,8 +185,40 @@ export function TerminalSurface({ taskId, sessionId, active, onExit }: TerminalS
 
     void connect();
 
+    const unsubscribeWakeup = subscribeConnectionWakeup({
+      onWakeup: ({ reason }) => {
+        if (closedByCleanup) return;
+        const current = wsRef.current;
+        if (
+          !current ||
+          current.readyState === WebSocket.CLOSED ||
+          current.readyState === WebSocket.CLOSING
+        ) {
+          if (retryTimer) {
+            clearTimeout(retryTimer);
+            retryTimer = null;
+            void connect();
+          }
+          return;
+        }
+        if (
+          current.readyState === WebSocket.CONNECTING &&
+          (reason === "online" || reason === "host-resume" || reason === "pageshow")
+        ) {
+          if (retryTimer) {
+            clearTimeout(retryTimer);
+            retryTimer = null;
+          }
+          wsRef.current = null;
+          current.close();
+          void connect();
+        }
+      },
+    });
+
     return () => {
       closedByCleanup = true;
+      unsubscribeWakeup();
       if (retryTimer) clearTimeout(retryTimer);
       if (wsRef.current) {
         wsRef.current.close();

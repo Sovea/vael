@@ -64,6 +64,10 @@ export type HostNavigationEvent = {
   readonly taskId: string;
 };
 
+export type HostLifecycleEvent = {
+  readonly type: "resume" | "suspend";
+};
+
 export interface HostOpenInEditorInput {
   readonly path: string;
   readonly editorId?: string;
@@ -96,6 +100,8 @@ export interface HostBridge {
   reauthenticate?(): Promise<boolean>;
   /** Synchronizes native desktop window chrome (e.g. Windows titleBarOverlay) with the active Web theme. */
   setTitleBarTheme?(input: HostTitleBarThemeInput): Promise<void>;
+  /** Subscribes to OS/container lifecycle transitions such as system sleep resume. */
+  subscribeLifecycle?(listener: (event: HostLifecycleEvent) => void): () => void;
 }
 
 const VALID_HOST_KINDS = new Set<string>(["web", "electron"]);

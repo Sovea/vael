@@ -6,6 +6,7 @@ import {
   HOST_BRIDGE_GLOBAL_KEY,
   HOST_BRIDGE_PROTOCOL_VERSION,
   type HostBridge,
+  type HostLifecycleEvent,
   type HostNavigationEvent,
   type HostPlatform,
   type HostWindowChromeState,
@@ -86,6 +87,7 @@ if (isLauncherPage()) {
 
   const chromeListeners = new Set<(state: HostWindowChromeState) => void>();
   const navigationListeners = new Set<(event: HostNavigationEvent) => void>();
+  const lifecycleListeners = new Set<(event: HostLifecycleEvent) => void>();
 
   ipc.on("chromeChanged", (_ctx, state) => {
     latestChromeState = state;
@@ -102,6 +104,17 @@ if (isLauncherPage()) {
     if (typeof taskId !== "string" || !taskId) return;
     const event: HostNavigationEvent = { type: "open-task", taskId };
     for (const listener of navigationListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+  });
+
+  ipc.on("lifecycleChanged", (_ctx, event) => {
+    if (!event || (event.type !== "resume" && event.type !== "suspend")) return;
+    for (const listener of lifecycleListeners) {
       try {
         listener(event);
       } catch {
@@ -171,6 +184,12 @@ if (isLauncherPage()) {
     openInTerminal: (absolutePath) => ipc.invoke("host:openInTerminal", absolutePath),
     reauthenticate: () => ipc.invoke("host:reauthenticate"),
     setTitleBarTheme: (input) => ipc.invoke("host:setTitleBarTheme", input),
+    subscribeLifecycle: (listener) => {
+      lifecycleListeners.add(listener);
+      return () => {
+        lifecycleListeners.delete(listener);
+      };
+    },
   };
 
   contextBridge.exposeInMainWorld(HOST_BRIDGE_GLOBAL_KEY, Object.freeze(hostBridge));

@@ -12,6 +12,7 @@ import {
   type MenuItemConstructorOptions,
   Notification,
   nativeTheme,
+  powerMonitor,
   safeStorage,
   shell,
 } from "electron";
@@ -745,7 +746,18 @@ app.whenReady().then(async () => {
     }
   });
 
+  const onPowerResume = () => {
+    ipc.broadcast("lifecycleChanged", { type: "resume" });
+  };
+  const onPowerSuspend = () => {
+    ipc.broadcast("lifecycleChanged", { type: "suspend" });
+  };
+  powerMonitor.on("resume", onPowerResume);
+  powerMonitor.on("suspend", onPowerSuspend);
+
   app.once("will-quit", () => {
+    powerMonitor.off("resume", onPowerResume);
+    powerMonitor.off("suspend", onPowerSuspend);
     globalShortcut.unregisterAll();
     tray.dispose();
     ipc.dispose();

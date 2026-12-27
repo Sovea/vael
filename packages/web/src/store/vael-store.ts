@@ -39,6 +39,13 @@ import {
 } from "../api/client.js";
 import { getHostBridge } from "../host/index.js";
 import { deleteComposerDraft } from "../lib/composer-drafts.js";
+import {
+  type ConnectionWakeupReason,
+  decideForegroundAction,
+  shouldResyncAfterPong,
+  subscribeConnectionWakeup,
+  toSocketLifecycleState,
+} from "../lib/connection-lifecycle.js";
 import type { SendShortcutMode } from "../lib/input-device.js";
 import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
 import {
@@ -495,7 +502,6 @@ const MAX_STORED_EVENTS_PER_TASK = 2000;
 const HELLO_RPC_ID = 1;
 const SUBSCRIBE_RPC_ID = 2;
 const PING_RPC_ID_START = 1000;
-const FOREGROUND_RESYNC_MIN_AWAY_MS = 3_000;
 const WS_PROBE_TIMEOUT_MS = 2_200;
 const RESYNC_COALESCE_COOLDOWN_MS = 500;
 const TASK_TAIL_EVENTS_LIMIT = 500;
@@ -2513,7 +2519,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     let probeTimer: ReturnType<typeof setTimeout> | null = null;
     let pendingPingId: number | null = null;
     let nextPingId = PING_RPC_ID_START;
-    let hiddenAt: number | null = null;
+    let lastWsActivityAt = 0;
     let awaitingHello = false;
     let inFlightResync: Promise<void> | null = null;
     let lastResyncCompletedAt = 0;
@@ -2721,6 +2727,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
       currentSocket.addEventListener("open", () => {
         if (socket !== currentSocket) return;
+        lastWsActivityAt = Date.now();
         const wasReconnect = get().lastSeq > 0;
         awaitingHello = wasReconnect;
         set((s) => ({
@@ -2748,6 +2755,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
       currentSocket.addEventListener("message", (msgEv) => {
         if (socket !== currentSocket) return;
+        lastWsActivityAt = Date.now();
         try {
           const parsed = JSON.parse(String(msgEv.data)) as {
             id?: number | string | null;
@@ -2757,6 +2765,14 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           };
           if (pendingPingId !== null && parsed.id === pendingPingId && !parsed.method) {
             clearProbe();
+            if (
+              shouldResyncAfterPong({
+                pongResult: parsed.result,
+                clientLastSeq: get().lastSeq,
+              })
+            ) {
+              void runResync();
+            }
             return;
           }
           if (parsed.id === SUBSCRIBE_RPC_ID && !parsed.method) {
@@ -3106,102 +3122,60 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       }, WS_PROBE_TIMEOUT_MS);
     };
 
-    const resumeConnection = (options: {
-      reason: "visibility" | "pageshow" | "online" | "manual";
-      awayMs: number;
-    }) => {
+    const resumeConnection = (options: { reason: ConnectionWakeupReason; awayMs: number }) => {
       if (closedByCleanup || isAuthBlocked()) return;
       if (options.reason !== "manual" && !get().bootstrapped) return;
-      const isHealthyOpen =
-        socket?.readyState === WebSocket.OPEN && get().connection === "connected";
-      if (
-        options.reason === "visibility" &&
-        isHealthyOpen &&
-        options.awayMs < FOREGROUND_RESYNC_MIN_AWAY_MS
-      ) {
-        return;
-      }
 
-      // Immediately start parallel HTTP + live transcript catch-up without waiting for WS timeout.
-      void runResync({ force: true });
+      const action = decideForegroundAction({
+        reason: options.reason,
+        socketState: toSocketLifecycleState(socket),
+        connection: get().connection,
+        awayMs: options.awayMs,
+        msSinceLastActivity:
+          lastWsActivityAt > 0
+            ? Math.max(0, Date.now() - lastWsActivityAt)
+            : Number.POSITIVE_INFINITY,
+      });
 
-      if (options.reason === "manual") {
-        if (retryTimer) {
-          clearTimeout(retryTimer);
-          retryTimer = null;
-        }
-        clearProbe();
-        if (socket && socket.readyState !== WebSocket.CLOSED) {
-          const oldSocket = socket;
-          socket = null;
-          awaitingHello = false;
-          oldSocket.close();
-        }
-        void connect();
-        return;
-      }
+      if (action.kind === "noop") return;
 
-      if (
-        !socket ||
-        socket.readyState === WebSocket.CLOSED ||
-        socket.readyState === WebSocket.CLOSING
-      ) {
-        if (retryTimer) {
-          clearTimeout(retryTimer);
-          retryTimer = null;
-        }
-        void connect();
-      } else if (socket.readyState === WebSocket.OPEN) {
+      if (action.kind === "probe") {
+        // Silent liveness probe: no HTTP resync and no syncing UI unless pong fails or reports a gap.
         probeSocket();
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (typeof document === "undefined") return;
-      if (document.visibilityState === "hidden") {
-        hiddenAt = Date.now();
         return;
       }
-      if (document.visibilityState === "visible") {
-        const awayMs = hiddenAt !== null ? Date.now() - hiddenAt : 0;
-        hiddenAt = null;
-        resumeConnection({ reason: "visibility", awayMs });
+
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
       }
-    };
-
-    const handlePageShow = (ev: PageTransitionEvent) => {
-      if (!ev.persisted) return;
-      hiddenAt = null;
-      resumeConnection({ reason: "pageshow", awayMs: Number.POSITIVE_INFINITY });
-    };
-
-    const handleOnline = () => {
-      hiddenAt = null;
-      resumeConnection({ reason: "online", awayMs: Number.POSITIVE_INFINITY });
-    };
-
-    const handleOffline = () => {
-      if (closedByCleanup || isAuthBlocked()) return;
       clearProbe();
-      set((s) => ({
-        connection: "offline",
-        syncing: false,
-        syncStartedAt: s.syncStartedAt ?? Date.now(),
-      }));
+      if (socket && socket.readyState !== WebSocket.CLOSED) {
+        const oldSocket = socket;
+        socket = null;
+        awaitingHello = false;
+        oldSocket.close();
+      }
+      if (action.resync) {
+        void runResync({ force: true });
+      }
+      void connect();
     };
 
-    const hasDocListener =
-      typeof document !== "undefined" && typeof document.addEventListener === "function";
-    const hasWinListener =
-      typeof window !== "undefined" && typeof window.addEventListener === "function";
-    if (hasDocListener) {
-      document.addEventListener("visibilitychange", handleVisibilityChange);
-    }
-    if (hasWinListener) {
-      window.addEventListener("pageshow", handlePageShow);
-      window.addEventListener("online", handleOnline);
-      window.addEventListener("offline", handleOffline);
-    }
+    const unsubscribeWakeup = subscribeConnectionWakeup({
+      onWakeup: ({ reason, awayMs }) => {
+        resumeConnection({ reason, awayMs });
+      },
+      onOffline: () => {
+        if (closedByCleanup || isAuthBlocked()) return;
+        clearProbe();
+        set((s) => ({
+          connection: "offline",
+          syncing: false,
+          syncStartedAt: s.syncStartedAt ?? Date.now(),
+        }));
+      },
+    });
 
     set({
       reconnectNow: () => {
@@ -3233,14 +3207,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       closedByCleanup = true;
       unsubscribeSelection();
       unsubscribeAuth();
-      if (hasDocListener) {
-        document.removeEventListener("visibilitychange", handleVisibilityChange);
-      }
-      if (hasWinListener) {
-        window.removeEventListener("pageshow", handlePageShow);
-        window.removeEventListener("online", handleOnline);
-        window.removeEventListener("offline", handleOffline);
-      }
+      unsubscribeWakeup();
       if (retryTimer) clearTimeout(retryTimer);
       if (refreshTimer) clearTimeout(refreshTimer);
       clearProbe();

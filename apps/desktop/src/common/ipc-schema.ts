@@ -1,4 +1,5 @@
 import type {
+  HostLifecycleEvent,
   HostNotificationInput,
   HostOpenInEditorInput,
   HostTitleBarThemeInput,
@@ -61,6 +62,11 @@ export interface DesktopIpcSchema {
       "host:openInTerminal": (absolutePath: string) => void;
       "host:reauthenticate": () => boolean;
       "host:setTitleBarTheme": (input: HostTitleBarThemeInput) => void;
+    };
+  };
+  renderer: {
+    events: {
+      lifecycleChanged: (event: HostLifecycleEvent) => void;
     };
   };
   renderers: {

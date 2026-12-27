@@ -217,14 +217,21 @@ describe("Desktop IPC + Mirel integration (Electron-free harness)", () => {
       hubMirelWin.createStore<DesktopPrefsStoreContract>(DESKTOP_PREFS_STORE_NAME);
     await expect(hubMirelPrefs.actions.updatePrefs({ closeToTray: true })).rejects.toThrow();
 
-    // --- Main-to-Hub window routing works for focusTask ---
+    // --- Main-to-Hub window routing works for focusTask and lifecycleChanged ---
     const focusedTasks: string[] = [];
     hubPreload.on("focusTask", (_ctx, taskId) => {
       focusedTasks.push(taskId);
     });
     ipc.to("workspace", "hub").send("focusTask", "tsk_99");
+
+    const lifecycleEvents: string[] = [];
+    hubPreload.on("lifecycleChanged", (_ctx, event) => {
+      lifecycleEvents.push(event.type);
+    });
+    ipc.broadcast("lifecycleChanged", { type: "resume" });
     await new Promise((r) => setTimeout(r, 0));
     expect(focusedTasks).toEqual(["tsk_99"]);
+    expect(lifecycleEvents).toEqual(["resume"]);
 
     // --- Untrusted origin: all IPC blocked ---
     await expect(evilPreload.invoke("host:getChromeState")).rejects.toThrow();
