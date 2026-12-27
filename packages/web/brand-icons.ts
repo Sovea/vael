@@ -215,12 +215,18 @@ function renderBootSplashMarkMarkup(
     return raw.replace(/<svg\b([^>]*)>/, (_match, attrs: string) => {
       const hasAriaHidden = /\baria-hidden\s*=/.test(attrs);
       const hasFocusable = /\bfocusable\s*=/.test(attrs);
-      const extra = `${hasAriaHidden ? "" : ' aria-hidden="true"'}${hasFocusable ? "" : ' focusable="false"'}`;
+      const hasWidth = /\bwidth\s*=/.test(attrs);
+      const hasHeight = /\bheight\s*=/.test(attrs);
+      const extra =
+        `${hasAriaHidden ? "" : ' aria-hidden="true"'}` +
+        `${hasFocusable ? "" : ' focusable="false"'}` +
+        `${hasWidth ? "" : ' width="44"'}` +
+        `${hasHeight ? "" : ' height="44"'}`;
       return `<svg${attrs}${extra}>`;
     });
   }
   if (overrides.brandMarkUrl) {
-    return `<img src="${escapeHtml(overrides.brandMarkUrl)}" alt="" aria-hidden="true" />`;
+    return `<img src="${escapeHtml(overrides.brandMarkUrl)}" width="44" height="44" alt="" aria-hidden="true" />`;
   }
   return null;
 }
