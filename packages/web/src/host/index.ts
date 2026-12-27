@@ -51,6 +51,16 @@ function applyChromeToDocument(bridge: HostBridge, chrome: HostWindowChromeState
 export function installHostDocumentSync(bridge: HostBridge = getHostBridge()): () => void {
   if (typeof document === "undefined") return () => {};
   applyChromeToDocument(bridge, bridge.getChromeState());
+  if (bridge.setTitleBarTheme) {
+    const currentTheme =
+      document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
+    void bridge.setTitleBarTheme({
+      theme: currentTheme,
+      backgroundColor: currentTheme === "light" ? "#fdfdff" : "#0e0f14",
+      symbolColor: currentTheme === "light" ? "#151422" : "#a2a0b8",
+      height: 44,
+    });
+  }
   return bridge.subscribeChromeState((next) => {
     applyChromeToDocument(bridge, next);
   });

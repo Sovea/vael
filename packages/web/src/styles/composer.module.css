@@ -2241,6 +2241,16 @@
   min-width: 0;
 }
 
+:global(html[data-host-titlebar="custom"]) .threadHeaderTop {
+  padding-left: calc(20px + var(--host-stage-inset-left, 0px));
+  padding-right: calc(20px + var(--host-stage-inset-right, 0px));
+  -webkit-app-region: drag;
+}
+
+:global(html[data-host-titlebar="custom"]) .threadHeaderTop :is(button, a, input, [role="button"]) {
+  -webkit-app-region: no-drag;
+}
+
 .headerIdentity {
   display: flex;
   align-items: center;

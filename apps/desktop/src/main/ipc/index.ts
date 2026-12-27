@@ -3,6 +3,7 @@ import type { MainService } from "@sovea/electron-ipc-service/main";
 import {
   type HostNotificationInput,
   type HostOpenInEditorInput,
+  type HostTitleBarThemeInput,
   type HostWindowChromeState,
   sanitizeCustomHttpHeaders,
 } from "@vael/shared";
@@ -84,6 +85,7 @@ export interface RegisterDesktopIpcDeps {
   readonly connectWindowToHub: (webContentsId: number, hub: DesktopHubEntry) => Promise<void>;
   readonly openLauncherInWindow: (webContentsId: number) => Promise<void>;
   readonly getWindowChromeState: (webContentsId: number) => HostWindowChromeState;
+  readonly setWindowTitleBarTheme?: (webContentsId: number, input: HostTitleBarThemeInput) => void;
   readonly openExternalUrl: (url: string) => Promise<void>;
   readonly showNotification: (webContentsId: number, input: HostNotificationInput) => Promise<void>;
   readonly setBadgeCount: (count: number) => Promise<void>;
@@ -730,5 +732,18 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
     if (!hub) return false;
     const result = await deps.authenticateHub(hub, ctx.source.webContentsId);
     return result.authenticated;
+  });
+
+  ipc.handle("host:setTitleBarTheme", (ctx, input: HostTitleBarThemeInput) => {
+    if (!input || typeof input !== "object") return;
+    const theme = input.theme === "light" ? "light" : "dark";
+    deps.setWindowTitleBarTheme?.(ctx.source.webContentsId, {
+      theme,
+      ...(typeof input.backgroundColor === "string"
+        ? { backgroundColor: input.backgroundColor }
+        : {}),
+      ...(typeof input.symbolColor === "string" ? { symbolColor: input.symbolColor } : {}),
+      ...(typeof input.height === "number" ? { height: input.height } : {}),
+    });
   });
 }

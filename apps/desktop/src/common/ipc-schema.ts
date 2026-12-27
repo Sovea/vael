@@ -1,6 +1,7 @@
 import type {
   HostNotificationInput,
   HostOpenInEditorInput,
+  HostTitleBarThemeInput,
   HostWindowChromeState,
 } from "@vael/shared";
 import type {
@@ -59,6 +60,7 @@ export interface DesktopIpcSchema {
       "host:openInEditor": (input: HostOpenInEditorInput) => void;
       "host:openInTerminal": (absolutePath: string) => void;
       "host:reauthenticate": () => boolean;
+      "host:setTitleBarTheme": (input: HostTitleBarThemeInput) => void;
     };
   };
   renderers: {
@@ -86,6 +88,7 @@ export const HUB_ALLOWED_IPC_CHANNELS: ReadonlySet<string> = new Set([
   "host:openInEditor",
   "host:openInTerminal",
   "host:reauthenticate",
+  "host:setTitleBarTheme",
 ]);
 
 export const ADMIN_ONLY_IPC_CHANNELS: ReadonlySet<string> = new Set([

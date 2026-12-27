@@ -1,5 +1,5 @@
 import type { MirelBridge } from "@sovea/mirel";
-import type { HostPlatform } from "@vael/shared";
+import type { HostPlatform, HostTitleBarThemeInput } from "@vael/shared";
 
 export type HubKind = "local" | "remote";
 
@@ -225,4 +225,5 @@ export interface DesktopAdminApi {
   exportLocalHubBundle(): Promise<ExportHubBundleUiResult>;
   migrateLocalHubToRemote(input: MigrateHubToRemoteInput): Promise<MigrateHubToRemoteResult>;
   openExternalUrl(url: string): Promise<void>;
+  setTitleBarTheme(input: HostTitleBarThemeInput): Promise<void>;
 }

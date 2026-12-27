@@ -3,6 +3,7 @@ import {
   type HostBridge,
   type HostNavigationEvent,
   type HostNotificationInput,
+  type HostTitleBarThemeInput,
   type HostWindowChromeState,
 } from "@vael/shared";
 
@@ -151,6 +152,18 @@ export function createElectronHostAdapter(injected: HostBridge): HostBridge {
       ? {
           reauthenticate: () =>
             injected.reauthenticate ? injected.reauthenticate() : Promise.resolve(false),
+        }
+      : {}),
+
+    ...(typeof injected.setTitleBarTheme === "function"
+      ? {
+          setTitleBarTheme: async (input: HostTitleBarThemeInput) => {
+            try {
+              await injected.setTitleBarTheme?.(input);
+            } catch {
+              // Non-fatal window chrome theme sync failure
+            }
+          },
         }
       : {}),
   };

@@ -158,7 +158,6 @@ function SidebarTaskRow({
   menuOpen = false,
   onSelect,
   onPrefetch,
-  onStop,
   onArchive,
   onReopen,
   onOpenMenu,
@@ -179,7 +178,6 @@ function SidebarTaskRow({
   menuOpen?: boolean;
   onSelect: () => void;
   onPrefetch?: () => void;
-  onStop?: () => void;
   onArchive?: () => void;
   onReopen?: () => void;
   onOpenMenu?: (coords: { x: number; y: number }) => void;
@@ -361,13 +359,8 @@ function SidebarTaskRow({
                 <span className={layout.taskDot} data-tone={display.tone} />
               </span>
               <span className={layout.taskRowTitle}>{task.title}</span>
-              {timeText && (
-                <span className={layout.taskRowTime} data-live={isLiveClock ? "true" : undefined}>
-                  {timeText}
-                </span>
-              )}
             </div>
-            {hasMetaLeft && (
+            {(hasMetaLeft || timeText) && (
               <div className={layout.taskRowMeta}>
                 <span className={layout.taskRowMetaLeft}>
                   {metaParts.map((part, idx) => (
@@ -381,6 +374,11 @@ function SidebarTaskRow({
                     </Fragment>
                   ))}
                 </span>
+                {timeText && (
+                  <span className={layout.taskRowTime} data-live={isLiveClock ? "true" : undefined}>
+                    {timeText}
+                  </span>
+                )}
               </div>
             )}
           </button>
@@ -402,22 +400,7 @@ function SidebarTaskRow({
                 >
                   <RotateCcw size={12} />
                 </button>
-              ) : display.activeRunIds.length > 0 ? (
-                <button
-                  type="button"
-                  className={layout.taskRowIconBtn}
-                  data-intent="stop"
-                  title="Stop active run"
-                  aria-label={`Stop ${task.title}`}
-                  disabled={busy}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onStop?.();
-                  }}
-                >
-                  <Square size={10} fill="currentColor" />
-                </button>
-              ) : (
+              ) : display.activeRunIds.length === 0 ? (
                 <button
                   type="button"
                   className={layout.taskRowIconBtn}
@@ -432,7 +415,7 @@ function SidebarTaskRow({
                 >
                   <Archive size={12} />
                 </button>
-              )}
+              ) : null}
 
               {onOpenMenu && (
                 <button
@@ -1514,7 +1497,6 @@ export function App() {
       selected={!isSettingsView && selectedTask?.id === t.id}
       onSelect={() => selectTaskAndCloseDrawer(t.id)}
       onPrefetch={() => prefetchTask(t.id)}
-      onStop={() => void handleSidebarStopTask(t)}
       onArchive={() => void handleSidebarArchiveTask(t, false)}
       onReopen={() => void handleSidebarReopenTask(t)}
       onOpenMenu={({ x, y }) =>

@@ -70,6 +70,13 @@ export interface HostOpenInEditorInput {
   readonly line?: number;
 }
 
+export interface HostTitleBarThemeInput {
+  readonly theme: "dark" | "light";
+  readonly backgroundColor?: string;
+  readonly symbolColor?: string;
+  readonly height?: number;
+}
+
 export interface HostBridge {
   readonly protocolVersion: number;
   readonly capabilities: HostCapabilities;
@@ -87,6 +94,8 @@ export interface HostBridge {
   openHubSwitcher?(): Promise<void>;
   /** Triggers an isolated sign-in flow when an auth reverse proxy expires mid-session. */
   reauthenticate?(): Promise<boolean>;
+  /** Synchronizes native desktop window chrome (e.g. Windows titleBarOverlay) with the active Web theme. */
+  setTitleBarTheme?(input: HostTitleBarThemeInput): Promise<void>;
 }
 
 const VALID_HOST_KINDS = new Set<string>(["web", "electron"]);

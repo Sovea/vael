@@ -1,3 +1,4 @@
+import { getHostBridge } from "../host/index.js";
 import { syncThemeColorMeta } from "./pwa.js";
 
 export type ThemePreference = "system" | "dark" | "light";
@@ -62,6 +63,16 @@ export function applyResolvedTheme(theme: ResolvedTheme, customThemeColor?: stri
   root.setAttribute("data-theme", theme);
   root.style.colorScheme = theme;
   syncThemeColorMeta(theme, customThemeColor);
+
+  const host = getHostBridge();
+  if (host.setTitleBarTheme) {
+    void host.setTitleBarTheme({
+      theme,
+      backgroundColor: theme === "light" ? "#fdfdff" : "#0e0f14",
+      symbolColor: theme === "light" ? "#151422" : "#a2a0b8",
+      height: 44,
+    });
+  }
 }
 
 export function subscribeSystemTheme(

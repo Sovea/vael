@@ -18,6 +18,16 @@
   flex-shrink: 0;
 }
 
+:global(html[data-host-titlebar="custom"]) .topBar {
+  padding-left: calc(28px + var(--safe-left) + var(--host-inset-left, 0px));
+  padding-right: calc(28px + var(--safe-right) + var(--host-inset-right, 0px));
+  -webkit-app-region: drag;
+}
+
+:global(html[data-host-titlebar="custom"]) .topBar :is(button, a, input, [role="button"]) {
+  -webkit-app-region: no-drag;
+}
+
 .brand {
   display: inline-flex;
   align-items: center;

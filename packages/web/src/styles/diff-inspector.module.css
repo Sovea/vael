@@ -126,6 +126,16 @@
   flex-shrink: 0;
 }
 
+:global(html[data-host-titlebar="custom"]) .tabBar {
+  min-height: 44px;
+  padding-right: calc(10px + var(--host-inset-right, 0px));
+  -webkit-app-region: drag;
+}
+
+:global(html[data-host-titlebar="custom"]) .tabBar :is(button, a, input, [role="button"]) {
+  -webkit-app-region: no-drag;
+}
+
 .tabStrip {
   display: flex;
   align-items: center;

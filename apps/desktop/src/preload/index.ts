@@ -72,6 +72,7 @@ if (isLauncherPage()) {
     exportLocalHubBundle: () => ipc.invoke("admin:exportLocalHubBundle"),
     migrateLocalHubToRemote: (input) => ipc.invoke("admin:migrateLocalHubToRemote", input),
     openExternalUrl: (url) => ipc.invoke("host:openExternalUrl", url),
+    setTitleBarTheme: (input) => ipc.invoke("host:setTitleBarTheme", input),
   };
 
   contextBridge.exposeInMainWorld(DESKTOP_ADMIN_GLOBAL_KEY, Object.freeze(adminApi));
@@ -168,6 +169,7 @@ if (isLauncherPage()) {
     openInEditor: (input) => ipc.invoke("host:openInEditor", input),
     openInTerminal: (absolutePath) => ipc.invoke("host:openInTerminal", absolutePath),
     reauthenticate: () => ipc.invoke("host:reauthenticate"),
+    setTitleBarTheme: (input) => ipc.invoke("host:setTitleBarTheme", input),
   };
 
   contextBridge.exposeInMainWorld(HOST_BRIDGE_GLOBAL_KEY, Object.freeze(hostBridge));

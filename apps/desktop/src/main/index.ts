@@ -620,6 +620,8 @@ app.whenReady().then(async () => {
       windowManager.connectWindowToHub(webContentsId, hub),
     openLauncherInWindow: (webContentsId) => windowManager.openLauncherInWindow(webContentsId),
     getWindowChromeState: (webContentsId) => windowManager.getChromeState(webContentsId),
+    setWindowTitleBarTheme: (webContentsId, input) =>
+      windowManager.setTitleBarTheme(webContentsId, input),
     openExternalUrl: (url) => shell.openExternal(url),
     showNotification: async (webContentsId, input) => {
       if (!Notification.isSupported()) return;

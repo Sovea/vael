@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { MainService } from "@sovea/electron-ipc-service/main";
 import type { MirelRuntime } from "@sovea/mirel/main";
-import { BRAND, type HostWindowChromeState } from "@vael/shared";
+import { BRAND, type HostTitleBarThemeInput, type HostWindowChromeState } from "@vael/shared";
 import { BrowserWindow, shell } from "electron";
 import type { DesktopIpcSchema } from "../../common/ipc-schema.js";
 import type { DesktopHubEntry } from "../../common/types.js";
@@ -130,6 +130,35 @@ export class DesktopWindowManager {
     return this.keyByWebContentsId.get(webContentsId);
   }
 
+  setTitleBarTheme(webContentsId: number, input: HostTitleBarThemeInput): void {
+    const win = this.getWindowByWebContentsId(webContentsId);
+    if (!win || win.isDestroyed()) return;
+    const isLight = input.theme === "light";
+    const bgColor = input.backgroundColor ?? (isLight ? "#fdfdff" : "#0e0f14");
+    const symbolColor = input.symbolColor ?? (isLight ? "#151422" : "#a2a0b8");
+    const height =
+      typeof input.height === "number" && Number.isFinite(input.height) && input.height >= 28
+        ? Math.min(64, Math.round(input.height))
+        : 44;
+
+    try {
+      win.setBackgroundColor(bgColor);
+    } catch {
+      // Ignore invalid color strings
+    }
+    if (process.platform === "win32" && typeof win.setTitleBarOverlay === "function") {
+      try {
+        win.setTitleBarOverlay({
+          color: "#00000000",
+          symbolColor,
+          height,
+        });
+      } catch {
+        // Non-fatal on unsupported Windows builds
+      }
+    }
+  }
+
   getChromeState(webContentsId: number): HostWindowChromeState {
     const key = this.keyByWebContentsId.get(webContentsId);
     const rec = key ? this.windowsByKey.get(key) : undefined;
@@ -186,9 +215,10 @@ export class DesktopWindowManager {
           ? {
               titleBarStyle: "hidden" as const,
               titleBarOverlay: {
-                color: "#0e0f14",
+                // Transparent backdrop blends natively over Light, Dark, and custom OKLCH surfaces.
+                color: "#00000000",
                 symbolColor: "#a2a0b8",
-                height: 38,
+                height: initialTarget ? 44 : 38,
               },
             }
           : {}),

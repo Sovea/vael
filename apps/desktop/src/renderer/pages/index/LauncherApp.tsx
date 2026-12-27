@@ -5,19 +5,23 @@ import {
   Cpu,
   Download,
   ExternalLink,
+  Globe,
   KeyRound,
   Laptop,
   LogIn,
+  Moon,
   Play,
-  Plus,
   RefreshCw,
+  Server,
+  Settings,
   Shield,
   ShieldAlert,
   ShieldCheck,
   Square,
+  Sun,
   Trash2,
 } from "lucide-react";
-import { type FormEvent, useMemo, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import type {
   DesktopRoleSummary,
   HubProbeResult,
@@ -32,9 +36,25 @@ import {
   useDesktopRuntime,
 } from "../../stores/desktop-stores.js";
 
-function AstralVeilMark() {
+const LAUNCHER_THEME_KEY = "vael.launcher.theme.v1";
+type LauncherTheme = "dark" | "light";
+
+function resolveInitialLauncherTheme(): LauncherTheme {
+  try {
+    const stored = window.localStorage.getItem(LAUNCHER_THEME_KEY);
+    if (stored === "dark" || stored === "light") return stored;
+  } catch {
+    // Ignore storage failures
+  }
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  }
+  return "dark";
+}
+
+function AstralVeilMark({ size = 34 }: { readonly size?: number }) {
   return (
-    <svg width="18" height="18" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+    <svg width={size} height={size} viewBox="0 0 32 32" fill="none" aria-hidden="true">
       <defs>
         <linearGradient id="vael-d-bg" x1="4" y1="0" x2="28" y2="32" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#191B30" />
@@ -122,11 +142,15 @@ export function LauncherApp() {
   const runtimeState = useDesktopRuntime();
   const prefsState = useDesktopPrefs();
 
+  const [theme, setTheme] = useState<LauncherTheme>(() => resolveInitialLauncherTheme());
+  const [prefsOpen, setPrefsOpen] = useState(false);
+
   const [hubUrlInput, setHubUrlInput] = useState("");
   const [hubLabelInput, setHubLabelInput] = useState("");
   const [probePreview, setProbePreview] = useState<HubProbeResult | null>(null);
   const [hubOnlyStart, setHubOnlyStart] = useState(false);
   const [formBusy, setFormBusy] = useState(false);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
 
   // Scoped errors so local machine failures never bleed into the Remote Hubs form.
   const [localError, setLocalError] = useState<string | null>(null);
@@ -150,6 +174,38 @@ export function LauncherApp() {
   const [migrationTargetHubId, setMigrationTargetHubId] = useState("");
   const [migrationNotice, setMigrationNotice] = useState<string | null>(null);
   const [migrationResult, setMigrationResult] = useState<MigrateHubToRemoteResult | null>(null);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    document.documentElement.style.colorScheme = theme;
+    void adminApi?.setTitleBarTheme({
+      theme,
+      backgroundColor: theme === "light" ? "#fdfdff" : "#0e0f14",
+      symbolColor: theme === "light" ? "#151422" : "#a2a0b8",
+      height: 38,
+    });
+  }, [theme, adminApi]);
+
+  useEffect(() => {
+    if (!prefsOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPrefsOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [prefsOpen]);
+
+  const toggleTheme = () => {
+    const next: LauncherTheme = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    try {
+      window.localStorage.setItem(LAUNCHER_THEME_KEY, next);
+    } catch {
+      // Ignore storage failures
+    }
+  };
 
   const localHub = hubsState.hubs.find((h) => h.kind === "local");
   const remoteHubs = hubsState.hubs.filter((h) => h.kind !== "local");
@@ -268,7 +324,6 @@ export function LauncherApp() {
     try {
       const result = await adminApi.probeHub(hubUrlInput.trim());
       setProbePreview(result);
-      // Auth-required / HTML-gateway states render a dedicated amber callout instead of a red error.
       if (!result.reachable && !result.authRequired && result.error) {
         setRemoteError(result.error);
       }
@@ -295,8 +350,7 @@ export function LauncherApp() {
     }
   };
 
-  const handleAddAndConnect = async (event: FormEvent) => {
-    event.preventDefault();
+  const addAndConnectCurrentInput = async () => {
     if (!adminApi || !hubUrlInput.trim()) return;
     setFormBusy(true);
     setRemoteError(null);
@@ -315,6 +369,11 @@ export function LauncherApp() {
     } finally {
       setFormBusy(false);
     }
+  };
+
+  const handleAddAndConnect = async (event: FormEvent) => {
+    event.preventDefault();
+    await addAndConnectCurrentInput();
   };
 
   const handleRemoveHub = async (hubId: string) => {
@@ -374,160 +433,109 @@ export function LauncherApp() {
   const effectiveRemoteError = remoteError ?? hubsState.lastError;
 
   return (
-    <div className="launcher-shell">
-      <header className="launcher-titlebar" data-platform={adminApi?.platform ?? "unknown"}>
-        <div className="launcher-brand">
-          <AstralVeilMark />
-          <span>{adminApi?.brandName ?? "Vael"}</span>
-          <span className="role-pill">{ROLE_LABELS[runtimeState.roleSummary]}</span>
+    <div className="launcher-shell" data-platform={adminApi?.platform ?? "unknown"}>
+      {/* Left Instrument Rail */}
+      <aside className="launcher-rail">
+        <div className="rail-brand">
+          <AstralVeilMark size={34} />
+          <div className="brand-copy">
+            <div className="brand-name-row">
+              <span className="brand-name">{adminApi?.brandName ?? "Vael"}</span>
+              <span className="role-pill">{ROLE_LABELS[runtimeState.roleSummary]}</span>
+            </div>
+            <span className="brand-sub">Desktop Workspace</span>
+          </div>
         </div>
-      </header>
 
-      <div className="launcher-scroll">
-        <main className="launcher-main">
-          <header className="launcher-header">
-            <h1>Connect to a Hub</h1>
-            <p>
-              Run a local Hub on this machine, or connect to a remote Hub across your LAN,
-              Tailscale, or VPS.
-            </p>
-          </header>
+        {/* This Machine Instrument Module */}
+        <section className="machine-module">
+          <div className="module-head">
+            <span className="module-title">
+              <span className="status-dot" data-status={runtimeState.localHubStatus} />
+              <span>This machine</span>
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={!adminApi || localHubBusy}
+              onClick={() => void handleProbeLocal()}
+            >
+              <RefreshCw size={12} />
+              Re-check
+            </button>
+          </div>
 
-          {runtimeState.pendingCert && (
-            <section className="machine-card" data-alert="cert">
-              <div className="card-header">
-                <div className="card-title">
-                  <ShieldAlert size={15} />
-                  <span>
-                    {runtimeState.pendingCert.mismatch
-                      ? "Certificate fingerprint changed"
-                      : "Untrusted self-signed HTTPS certificate"}
-                  </span>
-                </div>
-                <div className="row">
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void adminApi?.dismissPendingCertificate()}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => void adminApi?.trustPendingCertificate()}
-                  >
-                    <ShieldCheck size={13} />
-                    Trust &amp; connect
-                  </button>
-                </div>
-              </div>
-              <div
-                className="notice"
-                data-tone={runtimeState.pendingCert.mismatch ? "error" : "warn"}
-              >
-                <div>
-                  Origin: <span className="mono">{runtimeState.pendingCert.origin}</span>
-                </div>
-                <div>
-                  Subject: <span className="mono">{runtimeState.pendingCert.subjectName}</span> ·
-                  Issuer: <span className="mono">{runtimeState.pendingCert.issuerName}</span>
-                </div>
-                <div>
-                  SHA-256: <span className="mono">{runtimeState.pendingCert.fingerprint}</span>
-                </div>
-                {runtimeState.pendingCert.previousFingerprint && (
-                  <div>
-                    Previous:{" "}
-                    <span className="mono">{runtimeState.pendingCert.previousFingerprint}</span>
-                  </div>
-                )}
-              </div>
-            </section>
+          {localHubRunning ? (
+            <div className="muted">
+              {runtimeState.localHubSource === "managed" ? "Managed" : "Attached"} at{" "}
+              <span className="mono">{runtimeState.localHubUrl}</span>
+              {runtimeState.localHubVersion ? ` · v${runtimeState.localHubVersion}` : ""}
+              {runtimeState.localHubMode ? ` · ${runtimeState.localHubMode}` : ""}
+            </div>
+          ) : (
+            <div className="muted">
+              {runtimeState.localHubStatus === "probing"
+                ? `Checking ${runtimeState.localHubUrl}…`
+                : `No local Hub on ${runtimeState.localHubUrl}. Start one here or connect on the right.`}
+            </div>
           )}
 
-          {/* Focal elevated surface: This Machine (Local Hub + Local Execution Node unified) */}
-          <section className="machine-card">
-            <div className="machine-section">
-              <div className="card-header">
-                <div className="card-title">
-                  <Laptop size={15} />
-                  <span>This machine</span>
-                  <span className="status-dot" data-status={runtimeState.localHubStatus} />
-                </div>
+          <div className="machine-actions">
+            {localHubRunning ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-full"
+                  disabled={
+                    !adminApi ||
+                    !localHub ||
+                    runtimeState.localHubIncompatible ||
+                    connectingHubId === localHub.id
+                  }
+                  onClick={() => localHub && void handleConnectHub(localHub.id, "local")}
+                >
+                  {connectingHubId === localHub?.id ? "Connecting…" : "Open local Hub"}
+                  <ArrowRight size={13} />
+                </button>
                 <div className="row">
                   <button
                     type="button"
-                    className="btn"
-                    disabled={!adminApi || localHubBusy}
-                    onClick={() => void handleProbeLocal()}
+                    className="btn btn-sm"
+                    style={{ flex: 1 }}
+                    disabled={!adminApi || migrationBusy}
+                    onClick={() => void handleExportLocalHub()}
                   >
-                    <RefreshCw size={13} />
-                    Re-check
+                    <Download size={12} />
+                    {migrationBusy ? "Exporting…" : "Export backup"}
                   </button>
-                  {localHubRunning ? (
-                    <>
-                      {runtimeState.localHubSource === "managed" && (
-                        <button
-                          type="button"
-                          className="btn btn-danger"
-                          disabled={!adminApi}
-                          onClick={() => void handleStopLocalHub()}
-                        >
-                          <Square size={12} />
-                          Stop
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        disabled={
-                          !adminApi ||
-                          !localHub ||
-                          runtimeState.localHubIncompatible ||
-                          connectingHubId === localHub.id
-                        }
-                        onClick={() => localHub && void handleConnectHub(localHub.id, "local")}
-                      >
-                        {connectingHubId === localHub?.id ? "Connecting…" : "Open Hub"}
-                        <ArrowRight size={13} />
-                      </button>
-                    </>
-                  ) : (
+                  {runtimeState.localHubSource === "managed" && (
                     <button
                       type="button"
-                      className="btn btn-primary"
-                      disabled={!adminApi || localHubBusy || !runtimeState.sidecarAvailable}
-                      onClick={() => void handleStartLocalHub()}
+                      className="btn btn-sm btn-danger"
+                      disabled={!adminApi}
+                      onClick={() => void handleStopLocalHub()}
                     >
-                      <Play size={13} />
-                      {runtimeState.localHubStatus === "starting" ? "Starting…" : "Start local Hub"}
+                      <Square size={11} />
+                      Stop
                     </button>
                   )}
                 </div>
-              </div>
-
-              {localHubRunning ? (
-                <div className="muted">
-                  {runtimeState.localHubSource === "managed"
-                    ? "Managed by desktop"
-                    : "Attached to local service"}{" "}
-                  at <span className="mono">{runtimeState.localHubUrl}</span>
-                  {runtimeState.localHubVersion ? ` · v${runtimeState.localHubVersion}` : ""}
-                  {runtimeState.localHubMode ? ` · ${runtimeState.localHubMode}` : ""}
-                </div>
-              ) : (
-                <div className="machine-idle-row">
-                  <span className="muted">
-                    {runtimeState.localHubStatus === "probing"
-                      ? `Checking ${runtimeState.localHubUrl}…`
-                      : runtimeState.sidecarAvailable
-                        ? `No local service on ${runtimeState.localHubUrl}.`
-                        : `No local service found on ${runtimeState.localHubUrl}.`}
-                  </span>
-                  {runtimeState.sidecarAvailable && (
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-full"
+                  disabled={!adminApi || localHubBusy || !runtimeState.sidecarAvailable}
+                  onClick={() => void handleStartLocalHub()}
+                >
+                  <Play size={12} />
+                  {runtimeState.localHubStatus === "starting" ? "Starting…" : "Start local Hub"}
+                </button>
+                {runtimeState.sidecarAvailable && (
+                  <div className="machine-sub-row">
                     <label className="inline-switch" htmlFor="launcher-hub-only-switch">
-                      <span>Hub only</span>
+                      <span>Hub only (no local node)</span>
                       <DesktopSwitch
                         id="launcher-hub-only-switch"
                         checked={hubOnlyStart}
@@ -535,189 +543,260 @@ export function LauncherApp() {
                         ariaLabel="Start as Hub only without local execution node"
                       />
                     </label>
-                  )}
-                </div>
-              )}
-
-              {runtimeState.localHubIncompatible && runtimeState.localHubIncompatibilityReason && (
-                <div className="notice" data-tone="error">
-                  {runtimeState.localHubIncompatibilityReason}
-                </div>
-              )}
-
-              {runtimeState.localHubUpdateAvailable && !runtimeState.localHubIncompatible && (
-                <div className="notice row-between" data-tone="warn">
-                  <span>
-                    Local service <span className="mono">v{runtimeState.localHubVersion}</span> is
-                    older than this desktop release (
-                    <span className="mono">v{adminApi?.appVersion ?? "0.1.0"}</span>).
-                  </span>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void handleUpgradeLocalService()}
-                  >
-                    <ArrowUpCircle size={13} />
-                    Upgrade
-                  </button>
-                </div>
-              )}
-
-              {upgradeNotice && (
-                <div className="notice" data-tone="ok">
-                  {upgradeNotice}
-                </div>
-              )}
-
-              {effectiveLocalError && (
-                <div className="notice" data-tone="error">
-                  {effectiveLocalError}
-                </div>
-              )}
-            </div>
-
-            <div className="machine-divider" />
-
-            <div className="machine-node-row">
-              <div className="machine-node-copy">
-                <Cpu size={14} className="muted-icon" />
-                {runtimeState.localNodeStatus === "embedded_in_server" ? (
-                  <span className="muted">
-                    Execution node embedded in local Hub (
-                    <span className="mono">{runtimeState.localNodeId ?? "embedded"}</span>).
-                  </span>
-                ) : runtimeState.localNodeStatus === "managed" ? (
-                  <span className="node-online-text">
-                    Execution node <span className="mono">{runtimeState.localNodeId}</span>{" "}
-                    connected to <span className="mono">{runtimeState.localNodeTargetHubUrl}</span>
-                  </span>
-                ) : (
-                  <span className="muted">
-                    Execution node idle — mount onto a remote Hub below to run tasks locally.
-                  </span>
-                )}
-              </div>
-              {runtimeState.localNodeStatus === "managed" && (
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  onClick={() => void handleDisableLocalNode()}
-                >
-                  <Square size={12} />
-                  Disconnect
-                </button>
-              )}
-            </div>
-
-            {runtimeState.localNodeError && (
-              <div className="notice" data-tone="error">
-                {runtimeState.localNodeError}
-              </div>
-            )}
-
-            {localHubRunning && (
-              <>
-                <div className="machine-divider" />
-                <div className="machine-section">
-                  <div className="card-header">
-                    <div className="card-title">
-                      <ArrowRightLeft size={14} />
-                      <span>Hub handoff &amp; backup</span>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={!adminApi || migrationBusy}
-                      onClick={() => void handleExportLocalHub()}
-                    >
-                      <Download size={13} />
-                      {migrationBusy ? "Exporting…" : "Export .vael-hub"}
-                    </button>
                   </div>
-                  {remoteHubs.length > 0 && (
-                    <div className="row">
-                      <DesktopSelect
-                        ariaLabel="Target remote Hub"
-                        placement="bottom"
-                        value={migrationTargetHubId || remoteHubs[0]?.id || ""}
-                        options={migrationTargetOptions}
-                        onChange={setMigrationTargetHubId}
-                        disabled={migrationBusy}
-                        className="v-select-grow"
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        disabled={!adminApi || migrationBusy}
-                        onClick={() => void handleMigrateToRemote()}
-                      >
-                        <ArrowRightLeft size={13} />
-                        {migrationBusy ? "Migrating…" : "Migrate Hub"}
-                      </button>
-                    </div>
-                  )}
-                  {migrationError && (
-                    <div className="notice" data-tone="error">
-                      {migrationError}
-                    </div>
-                  )}
-                  {migrationNotice && (
-                    <div className="notice" data-tone="ok">
-                      {migrationNotice}
-                    </div>
-                  )}
-                  {migrationResult && (
-                    <div className="notice" data-tone={migrationResult.reloaded ? "ok" : "warn"}>
-                      {migrationResult.reloaded
-                        ? "Target Hub hot-reloaded in place."
-                        : "Restart the target Hub to activate the imported database."}{" "}
-                      {migrationResult.promotedExistingNode
-                        ? "Its existing paired node was promoted seamlessly. "
-                        : ""}
-                      {migrationResult.autoReattachedNode ? (
-                        "This machine re-attached automatically as a worker node."
-                      ) : (
-                        <>
-                          Re-attach command:{" "}
-                          <span className="mono">{migrationResult.reattachCommand}</span>
-                        </>
-                      )}
-                    </div>
-                  )}
-                </div>
+                )}
               </>
             )}
-          </section>
+          </div>
 
-          {/* Hairline Ledger Section: Remote Hubs */}
-          <section className="ledger-section">
-            <div className="section-heading">
-              <h2>Remote Hubs</h2>
+          {runtimeState.localHubIncompatible && runtimeState.localHubIncompatibilityReason && (
+            <div className="notice" data-tone="error">
+              {runtimeState.localHubIncompatibilityReason}
             </div>
+          )}
 
-            <form className="input-row" onSubmit={(e) => void handleAddAndConnect(e)}>
-              <input
-                className="input"
-                type="text"
-                placeholder="https://mac-mini.ts.net or http://192.168.1.20:7420"
-                value={hubUrlInput}
-                onChange={(e) => {
-                  setHubUrlInput(e.target.value);
-                  setProbePreview(null);
-                  setRemoteError(null);
-                }}
-              />
-              <input
-                className="input"
-                type="text"
-                placeholder="Label (optional)"
-                value={hubLabelInput}
-                onChange={(e) => setHubLabelInput(e.target.value)}
-              />
-              <div className="row">
+          {runtimeState.localHubUpdateAvailable && !runtimeState.localHubIncompatible && (
+            <div className="notice" data-tone="warn">
+              <div style={{ marginBottom: 6 }}>
+                Local service <span className="mono">v{runtimeState.localHubVersion}</span> is older
+                than <span className="mono">v{adminApi?.appVersion ?? "0.1.0"}</span>.
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void handleUpgradeLocalService()}
+              >
+                <ArrowUpCircle size={12} />
+                Upgrade
+              </button>
+            </div>
+          )}
+
+          {upgradeNotice && (
+            <div className="notice" data-tone="ok">
+              {upgradeNotice}
+            </div>
+          )}
+
+          {effectiveLocalError && (
+            <div className="notice" data-tone="error">
+              {effectiveLocalError}
+            </div>
+          )}
+
+          <div className="machine-sub-row">
+            <div className="machine-node-copy">
+              <Cpu size={13} className="muted-icon" />
+              {runtimeState.localNodeStatus === "embedded_in_server" ? (
+                <span>
+                  Execution node embedded (<span className="mono">{runtimeState.localNodeId}</span>
+                  ).
+                </span>
+              ) : runtimeState.localNodeStatus === "managed" ? (
+                <span className="node-online-text">
+                  Node <span className="mono">{runtimeState.localNodeId}</span> mounted on{" "}
+                  <span className="mono">{runtimeState.localNodeTargetHubUrl}</span>
+                </span>
+              ) : (
+                <span>Execution node idle. Mount onto any remote Hub to run tasks locally.</span>
+              )}
+            </div>
+            {runtimeState.localNodeStatus === "managed" && (
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                onClick={() => void handleDisableLocalNode()}
+              >
+                Stop
+              </button>
+            )}
+          </div>
+
+          {runtimeState.localNodeError && (
+            <div className="notice" data-tone="error">
+              {runtimeState.localNodeError}
+            </div>
+          )}
+        </section>
+
+        {/* Contextual Hub Handoff block (only when local Hub is live AND remote Hubs exist) */}
+        {localHubRunning && remoteHubs.length > 0 && (
+          <section className="rail-handoff">
+            <span className="rail-handoff-title">
+              <ArrowRightLeft size={13} />
+              Move local Hub to a server
+            </span>
+            <DesktopSelect
+              ariaLabel="Target remote Hub"
+              placement="top"
+              value={migrationTargetHubId || remoteHubs[0]?.id || ""}
+              options={migrationTargetOptions}
+              onChange={setMigrationTargetHubId}
+              disabled={migrationBusy}
+              className="v-select-grow"
+            />
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!adminApi || migrationBusy}
+              onClick={() => void handleMigrateToRemote()}
+            >
+              <ArrowRightLeft size={12} />
+              {migrationBusy ? "Migrating…" : "Migrate Hub"}
+            </button>
+            {migrationError && (
+              <div className="notice" data-tone="error">
+                {migrationError}
+              </div>
+            )}
+            {migrationNotice && (
+              <div className="notice" data-tone="ok">
+                {migrationNotice}
+              </div>
+            )}
+            {migrationResult && (
+              <div className="notice" data-tone={migrationResult.reloaded ? "ok" : "warn"}>
+                {migrationResult.reloaded
+                  ? "Target Hub hot-reloaded in place."
+                  : "Restart target Hub to activate."}{" "}
+                {migrationResult.autoReattachedNode ? (
+                  "Re-attached automatically."
+                ) : (
+                  <span className="mono">{migrationResult.reattachCommand}</span>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+
+        <div className="rail-spacer" />
+
+        {/* Quiet Rail Footer */}
+        <footer className="rail-footer">
+          <div className="rail-meta">
+            <span>
+              Toggle
+              <kbd className="kbd">
+                {formatShortcutDisplay(runtimeState.globalShortcut, adminApi?.platform)}
+              </kbd>
+            </span>
+            <span>Keychain {runtimeState.keychainAvailable ? "ready" : "off"}</span>
+          </div>
+          <div className="rail-footer-actions">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setPrefsOpen(true)}
+            >
+              <Settings size={13} />
+              Preferences
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={toggleTheme}
+              title={`Switch to ${theme === "dark" ? "Light" : "Dark"} theme`}
+            >
+              {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
+              {theme === "dark" ? "Light" : "Dark"}
+            </button>
+          </div>
+        </footer>
+      </aside>
+
+      {/* Right Welcome Stage */}
+      <main className="launcher-stage">
+        <div className="stage-drag-strip" aria-hidden="true" />
+        <div className="stage-scroll">
+          <div className="stage-inner">
+            <header className="stage-hero">
+              <h1>Connect to a Hub</h1>
+              <p>
+                Open a saved Hub or connect to one over LAN, Tailscale, or an authenticated reverse
+                proxy.
+              </p>
+            </header>
+
+            {runtimeState.pendingCert && (
+              <section className="cert-card">
+                <div className="row-between">
+                  <span className="module-title">
+                    <ShieldAlert size={15} />
+                    <span>
+                      {runtimeState.pendingCert.mismatch
+                        ? "Certificate fingerprint changed"
+                        : "Untrusted self-signed HTTPS certificate"}
+                    </span>
+                  </span>
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void adminApi?.dismissPendingCertificate()}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => void adminApi?.trustPendingCertificate()}
+                    >
+                      <ShieldCheck size={13} />
+                      Trust &amp; connect
+                    </button>
+                  </div>
+                </div>
+                <div
+                  className="notice"
+                  data-tone={runtimeState.pendingCert.mismatch ? "error" : "warn"}
+                >
+                  <div>
+                    Origin: <span className="mono">{runtimeState.pendingCert.origin}</span>
+                  </div>
+                  <div>
+                    Subject: <span className="mono">{runtimeState.pendingCert.subjectName}</span> ·
+                    Issuer: <span className="mono">{runtimeState.pendingCert.issuerName}</span>
+                  </div>
+                  <div>
+                    SHA-256: <span className="mono">{runtimeState.pendingCert.fingerprint}</span>
+                  </div>
+                  {runtimeState.pendingCert.previousFingerprint && (
+                    <div>
+                      Previous:{" "}
+                      <span className="mono">{runtimeState.pendingCert.previousFingerprint}</span>
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+
+            {/* Unified Command Connect Bar */}
+            <div className="connect-bar-wrap">
+              <form className="connect-bar" onSubmit={(e) => void handleAddAndConnect(e)}>
+                <Globe size={15} className="connect-icon" />
+                <input
+                  ref={urlInputRef}
+                  className="connect-input"
+                  type="text"
+                  placeholder="vael.example.com, mac-mini.ts.net, or 192.168.1.20:7420"
+                  value={hubUrlInput}
+                  onChange={(e) => {
+                    setHubUrlInput(e.target.value);
+                    setProbePreview(null);
+                    setRemoteError(null);
+                  }}
+                />
+                <span className="connect-divider" aria-hidden="true" />
+                <input
+                  className="connect-label-input"
+                  type="text"
+                  placeholder="Label (optional)"
+                  value={hubLabelInput}
+                  onChange={(e) => setHubLabelInput(e.target.value)}
+                />
                 <button
                   type="button"
-                  className="btn"
+                  className="btn btn-ghost btn-sm"
                   disabled={!adminApi || formBusy || !hubUrlInput.trim()}
                   onClick={() => void handleProbeRemote()}
                 >
@@ -725,247 +804,322 @@ export function LauncherApp() {
                 </button>
                 <button
                   type="submit"
-                  className="btn btn-primary"
+                  className="btn btn-primary btn-sm"
                   disabled={!adminApi || formBusy || !hubUrlInput.trim()}
                 >
-                  <Plus size={13} />
                   Connect
+                  <ArrowRight size={12} />
                 </button>
-              </div>
-            </form>
+              </form>
 
-            {probePreview?.reachable && (
-              <div className="notice" data-tone="ok">
-                Reachable ({probePreview.latencyMs ?? 0}ms)
-                {probePreview.resolvedUrl !== probePreview.url
-                  ? ` · ${probePreview.resolvedUrl}`
-                  : ""}
-                {probePreview.appVersion ? ` · v${probePreview.appVersion}` : ""}
-                {probePreview.mode ? ` · ${probePreview.mode}` : ""}
-              </div>
-            )}
+              {probePreview?.reachable && (
+                <div className="notice" data-tone="ok">
+                  Reachable ({probePreview.latencyMs ?? 0}ms)
+                  {probePreview.resolvedUrl !== probePreview.url
+                    ? ` · ${probePreview.resolvedUrl}`
+                    : ""}
+                  {probePreview.appVersion ? ` · v${probePreview.appVersion}` : ""}
+                  {probePreview.mode ? ` · ${probePreview.mode}` : ""}
+                </div>
+              )}
 
-            {probePreview && !probePreview.reachable && probePreview.authRequired && (
-              <div className="notice row-between" data-tone="warn">
-                <span>
-                  <strong>
-                    {probePreview.authHint === "http_basic"
-                      ? "HTTP Basic Auth required"
-                      : probePreview.status === "not_vael_or_auth"
-                        ? "HTML response detected"
-                        : "Sign-in required"}
-                  </strong>{" "}
-                  — {probePreview.error}
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={!adminApi || formBusy}
-                  onClick={() => {
-                    void (async () => {
-                      if (!adminApi || !hubUrlInput.trim()) return;
-                      setFormBusy(true);
-                      setRemoteError(null);
-                      try {
-                        const added = await adminApi.addHub({
-                          label: hubLabelInput.trim(),
-                          url: hubUrlInput.trim(),
-                          kind: "remote",
-                        });
-                        setHubUrlInput("");
-                        setHubLabelInput("");
-                        setProbePreview(null);
-                        await adminApi.connectHub(added.id);
-                      } catch (err) {
-                        setRemoteError(err instanceof Error ? err.message : String(err));
-                      } finally {
-                        setFormBusy(false);
-                      }
-                    })();
-                  }}
-                >
-                  <LogIn size={12} />
-                  Sign in &amp; Open
-                </button>
-              </div>
-            )}
+              {probePreview && !probePreview.reachable && probePreview.authRequired && (
+                <div className="notice row-between" data-tone="warn">
+                  <span>
+                    <strong>
+                      {probePreview.authHint === "http_basic"
+                        ? "HTTP Basic Auth required"
+                        : probePreview.status === "not_vael_or_auth"
+                          ? "HTML response detected"
+                          : "Sign-in required"}
+                    </strong>{" "}
+                    — {probePreview.error}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!adminApi || formBusy}
+                    onClick={() => void addAndConnectCurrentInput()}
+                  >
+                    <LogIn size={12} />
+                    Sign in &amp; Open
+                  </button>
+                </div>
+              )}
 
-            {effectiveRemoteError && (
-              <div className="notice" data-tone="error">
-                {effectiveRemoteError}
-              </div>
-            )}
-
-            {remoteHubs.length > 0 ? (
-              <div className="hub-list">
-                {remoteHubs.map((hub) => {
-                  const effectiveNodeUrl = hub.nodeUrl || hub.url;
-                  const isNodeTarget =
-                    runtimeState.localNodeStatus === "managed" &&
-                    (runtimeState.localNodeTargetHubUrl === hub.url ||
-                      runtimeState.localNodeTargetHubUrl === effectiveNodeUrl);
-                  const showJoinAuth = nodeJoinHubId === hub.id;
-                  const showTransport = transportHubId === hub.id;
-                  return (
-                    <div className="hub-item-wrap" key={hub.id}>
-                      <div className="hub-item">
-                        <div className="hub-item-info">
-                          <span className="hub-item-name">
-                            {hub.label}
-                            {hub.hasProxyHeaders && (
-                              <span
-                                className="token-badge"
-                                title={`Proxy headers saved in OS Keychain: ${(hub.proxyHeaderNames ?? []).join(", ")}`}
-                              >
-                                <Shield size={11} />
-                                Proxy Auth
-                              </span>
-                            )}
-                            {hub.hasStoredToken && (
-                              <span
-                                className="token-badge"
-                                title="Bearer token saved in OS Keychain"
-                              >
-                                <KeyRound size={11} />
-                                Keychain
-                              </span>
-                            )}
-                          </span>
-                          <span className="hub-item-url">
-                            {hub.url}
-                            {hub.lastVersion ? ` · v${hub.lastVersion}` : ""}
-                            {hub.nodeUrl ? ` · node: ${hub.nodeUrl}` : ""}
-                          </span>
-                        </div>
-                        <div className="row">
-                          {runtimeState.sidecarAvailable && !isNodeTarget && (
-                            <button
-                              type="button"
-                              className="btn"
-                              disabled={nodeJoinBusy}
-                              onClick={() => void handleEnableLocalNode(hub.id)}
-                            >
-                              <Cpu size={13} />
-                              Mount as Node
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="btn btn-icon"
-                            data-active={showTransport ? "true" : undefined}
-                            title="Proxy auth &amp; Node transport settings"
-                            aria-label="Proxy auth and Node transport settings"
-                            onClick={() => {
-                              setTransportHubId((cur) => (cur === hub.id ? null : hub.id));
-                              setNodeJoinHubId(null);
-                            }}
-                          >
-                            <Shield size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-icon"
-                            title="Open in new window"
-                            aria-label="Open in new window"
-                            onClick={() => void adminApi?.openNewWindow(hub.id)}
-                          >
-                            <ExternalLink size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-icon btn-danger"
-                            title="Remove Hub"
-                            aria-label="Remove Hub"
-                            onClick={() => void handleRemoveHub(hub.id)}
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-primary"
-                            disabled={connectingHubId === hub.id}
-                            onClick={() => void handleConnectHub(hub.id, "remote")}
-                          >
-                            {connectingHubId === hub.id ? "Connecting…" : "Open"}
-                            <ArrowRight size={13} />
-                          </button>
-                        </div>
-                      </div>
-
-                      {showTransport && adminApi && (
-                        <HubTransportDrawer
-                          hub={hub}
-                          keychainAvailable={runtimeState.keychainAvailable}
-                          onSave={async (patch) => {
-                            const updated = await adminApi.updateHubTransport({
-                              hubId: hub.id,
-                              nodeUrl: patch.nodeUrl,
-                              ...(patch.proxyHeaders !== undefined
-                                ? { proxyHeaders: patch.proxyHeaders }
-                                : {}),
-                            });
-                            return adminApi.probeHub(updated.url, updated.id);
-                          }}
-                          onAuthenticate={() => handleAuthenticateHub(hub.id)}
-                          onClearSession={() => adminApi.clearHubSession(hub.id)}
-                          onClose={() => setTransportHubId(null)}
-                        />
-                      )}
-
-                      {showJoinAuth && (
-                        <div className="join-auth-box">
-                          <div className="muted">
-                            Enter a one-time pairing code or Hub bearer token to mount this machine
-                            on <strong>{hub.label}</strong>:
-                          </div>
-                          <div className="join-auth-row">
-                            <input
-                              className="input"
-                              type="text"
-                              placeholder="Pairing code (e.g. ABCD-EFGH-IJKL)"
-                              value={nodePairingCode}
-                              onChange={(e) => setNodePairingCode(e.target.value)}
-                            />
-                            <input
-                              className="input"
-                              type="password"
-                              placeholder="Or Hub bearer token"
-                              value={nodeHubToken}
-                              onChange={(e) => setNodeHubToken(e.target.value)}
-                            />
-                            <button
-                              type="button"
-                              className="btn btn-primary"
-                              disabled={
-                                nodeJoinBusy || (!nodePairingCode.trim() && !nodeHubToken.trim())
-                              }
-                              onClick={() => void handleEnableLocalNode(hub.id)}
-                            >
-                              {nodeJoinBusy ? "Joining…" : "Join"}
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="empty-hint">No remote Hubs saved yet.</div>
-            )}
-          </section>
-
-          {/* Hairline Ledger Section: Preferences */}
-          <section className="ledger-section">
-            <div className="section-heading">
-              <h2>Preferences</h2>
+              {effectiveRemoteError && (
+                <div className="notice" data-tone="error">
+                  {effectiveRemoteError}
+                </div>
+              )}
             </div>
 
-            <div className="pref-ledger">
+            {/* Saved Remote Hubs or Composed 3-Path Quick Start */}
+            {remoteHubs.length > 0 ? (
+              <section className="section-block">
+                <div className="section-bar">
+                  <span className="section-label">Saved Hubs</span>
+                  <span className="mono" style={{ color: "var(--text-muted)" }}>
+                    {remoteHubs.length} {remoteHubs.length === 1 ? "Hub" : "Hubs"}
+                  </span>
+                </div>
+
+                <div className="hub-ledger">
+                  {remoteHubs.map((hub) => {
+                    const effectiveNodeUrl = hub.nodeUrl || hub.url;
+                    const isNodeTarget =
+                      runtimeState.localNodeStatus === "managed" &&
+                      (runtimeState.localNodeTargetHubUrl === hub.url ||
+                        runtimeState.localNodeTargetHubUrl === effectiveNodeUrl);
+                    const showJoinAuth = nodeJoinHubId === hub.id;
+                    const showTransport = transportHubId === hub.id;
+                    return (
+                      <div className="hub-card" key={hub.id}>
+                        <div className="hub-card-main">
+                          <div className="hub-card-left">
+                            <div
+                              className="hub-glyph"
+                              data-tone={hub.hasProxyHeaders ? "accent" : undefined}
+                            >
+                              <Globe size={15} />
+                            </div>
+                            <div className="hub-item-info">
+                              <span className="hub-item-name">
+                                <span className="hub-item-name-text">{hub.label}</span>
+                                {hub.hasProxyHeaders && (
+                                  <span
+                                    className="token-badge"
+                                    title={`Proxy headers saved in OS Keychain: ${(hub.proxyHeaderNames ?? []).join(", ")}`}
+                                  >
+                                    <Shield size={10} />
+                                    Proxy Auth
+                                  </span>
+                                )}
+                                {hub.hasStoredToken && (
+                                  <span
+                                    className="token-badge"
+                                    data-tone="ok"
+                                    title="Bearer token saved in OS Keychain"
+                                  >
+                                    <KeyRound size={10} />
+                                    Keychain
+                                  </span>
+                                )}
+                              </span>
+                              <span className="hub-item-url">
+                                {hub.url}
+                                {hub.lastVersion ? ` · v${hub.lastVersion}` : ""}
+                                {hub.nodeUrl ? ` · node: ${hub.nodeUrl}` : ""}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="row">
+                            {runtimeState.sidecarAvailable && !isNodeTarget && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                disabled={nodeJoinBusy}
+                                onClick={() => void handleEnableLocalNode(hub.id)}
+                              >
+                                <Cpu size={12} />
+                                Mount as Node
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-icon"
+                              data-active={showTransport ? "true" : undefined}
+                              title="Proxy auth &amp; Node transport settings"
+                              aria-label="Proxy auth and Node transport settings"
+                              onClick={() => {
+                                setTransportHubId((cur) => (cur === hub.id ? null : hub.id));
+                                setNodeJoinHubId(null);
+                              }}
+                            >
+                              <Shield size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-icon"
+                              title="Open in new window"
+                              aria-label="Open in new window"
+                              onClick={() => void adminApi?.openNewWindow(hub.id)}
+                            >
+                              <ExternalLink size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-icon btn-danger"
+                              title="Remove Hub"
+                              aria-label="Remove Hub"
+                              onClick={() => void handleRemoveHub(hub.id)}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={connectingHubId === hub.id}
+                              onClick={() => void handleConnectHub(hub.id, "remote")}
+                            >
+                              {connectingHubId === hub.id ? "Connecting…" : "Open"}
+                              <ArrowRight size={12} />
+                            </button>
+                          </div>
+                        </div>
+
+                        {showTransport && adminApi && (
+                          <HubTransportDrawer
+                            hub={hub}
+                            keychainAvailable={runtimeState.keychainAvailable}
+                            onSave={async (patch) => {
+                              const updated = await adminApi.updateHubTransport({
+                                hubId: hub.id,
+                                nodeUrl: patch.nodeUrl,
+                                ...(patch.proxyHeaders !== undefined
+                                  ? { proxyHeaders: patch.proxyHeaders }
+                                  : {}),
+                              });
+                              return adminApi.probeHub(updated.url, updated.id);
+                            }}
+                            onAuthenticate={() => handleAuthenticateHub(hub.id)}
+                            onClearSession={() => adminApi.clearHubSession(hub.id)}
+                            onClose={() => setTransportHubId(null)}
+                          />
+                        )}
+
+                        {showJoinAuth && (
+                          <div className="join-auth-box">
+                            <div className="muted">
+                              Enter a one-time pairing code or Hub bearer token to mount this
+                              machine on <strong>{hub.label}</strong>:
+                            </div>
+                            <div className="join-auth-row">
+                              <input
+                                className="input"
+                                type="text"
+                                placeholder="Pairing code (e.g. ABCD-EFGH-IJKL)"
+                                value={nodePairingCode}
+                                onChange={(e) => setNodePairingCode(e.target.value)}
+                              />
+                              <input
+                                className="input"
+                                type="password"
+                                placeholder="Or Hub bearer token"
+                                value={nodeHubToken}
+                                onChange={(e) => setNodeHubToken(e.target.value)}
+                              />
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                disabled={
+                                  nodeJoinBusy || (!nodePairingCode.trim() && !nodeHubToken.trim())
+                                }
+                                onClick={() => void handleEnableLocalNode(hub.id)}
+                              >
+                                {nodeJoinBusy ? "Joining…" : "Join"}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : (
+              <section className="section-block">
+                <div className="section-bar">
+                  <span className="section-label">Ways to connect</span>
+                </div>
+                <div className="empty-topologies">
+                  <button
+                    type="button"
+                    className="topo-card"
+                    onClick={() => {
+                      setHubUrlInput("https://");
+                      urlInputRef.current?.focus();
+                    }}
+                  >
+                    <span className="topo-icon">
+                      <Shield size={14} />
+                    </span>
+                    <span className="topo-title">Reverse Proxy / SSO</span>
+                    <span className="topo-desc">
+                      Cloudflare Access, Authelia, Authentik, or Basic Auth with isolated per-Hub
+                      sessions.
+                    </span>
+                    <span className="topo-example">vael.example.com</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="topo-card"
+                    onClick={() => {
+                      setHubUrlInput("http://192.168.");
+                      urlInputRef.current?.focus();
+                    }}
+                  >
+                    <span className="topo-icon">
+                      <Server size={14} />
+                    </span>
+                    <span className="topo-title">Tailscale or LAN</span>
+                    <span className="topo-desc">
+                      Connect directly to an always-on Mac mini, Linux server, or GPU workstation.
+                    </span>
+                    <span className="topo-example">mac-mini.ts.net · :7420</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="topo-card"
+                    disabled={!adminApi || localHubBusy || !runtimeState.sidecarAvailable}
+                    onClick={() => void handleStartLocalHub()}
+                  >
+                    <span className="topo-icon">
+                      <Laptop size={14} />
+                    </span>
+                    <span className="topo-title">Run Locally</span>
+                    <span className="topo-desc">
+                      Start an embedded Hub on this machine in one click — migrate to a server
+                      anytime.
+                    </span>
+                    <span className="topo-example">127.0.0.1:7420</span>
+                  </button>
+                </div>
+              </section>
+            )}
+          </div>
+        </div>
+      </main>
+
+      {/* Preferences Modal (keeps the main welcome screen uncluttered) */}
+      {prefsOpen && (
+        <div className="prefs-backdrop">
+          <button
+            type="button"
+            className="prefs-scrim"
+            aria-label="Close preferences"
+            onClick={() => setPrefsOpen(false)}
+          />
+          <div className="prefs-dialog" role="dialog" aria-modal="true" aria-label="Preferences">
+            <div className="prefs-head">
+              <span>Desktop Preferences</span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setPrefsOpen(false)}
+              >
+                Done
+              </button>
+            </div>
+            <div className="prefs-body">
               <div className="pref-row">
                 <span className="pref-label">Default external editor</span>
                 <DesktopSelect
                   ariaLabel="Default external editor"
+                  placement="bottom"
                   value={prefsState.preferredEditor}
                   options={EDITOR_OPTIONS}
                   onChange={(next) => {
@@ -995,40 +1149,38 @@ export function LauncherApp() {
                   }}
                 />
               </div>
-            </div>
 
-            <div className="launcher-footnote">
-              <span>
-                Quick toggle{" "}
+              <div className="pref-row">
+                <span className="pref-label">Quick toggle shortcut</span>
                 <kbd className="kbd">
                   {formatShortcutDisplay(runtimeState.globalShortcut, adminApi?.platform)}
                 </kbd>
-              </span>
-              <span>OS Keychain {runtimeState.keychainAvailable ? "active" : "unavailable"}</span>
-            </div>
-
-            {runtimeState.trustedCerts.length > 0 && (
-              <div className="hub-list">
-                {runtimeState.trustedCerts.map((cert) => (
-                  <div className="hub-item" key={cert.origin}>
-                    <div className="hub-item-info">
-                      <span className="hub-item-name">Trusted certificate · {cert.origin}</span>
-                      <span className="hub-item-url">{cert.fingerprint}</span>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      onClick={() => void adminApi?.revokeCertificate(cert.origin)}
-                    >
-                      Revoke
-                    </button>
-                  </div>
-                ))}
               </div>
-            )}
-          </section>
-        </main>
-      </div>
+
+              {runtimeState.trustedCerts.length > 0 && (
+                <div className="prefs-certs">
+                  <span className="section-label">Trusted self-signed certificates</span>
+                  {runtimeState.trustedCerts.map((cert) => (
+                    <div className="prefs-cert-item" key={cert.origin}>
+                      <div className="hub-item-info">
+                        <span className="pref-label">{cert.origin}</span>
+                        <span className="hub-item-url">{cert.fingerprint}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        onClick={() => void adminApi?.revokeCertificate(cert.origin)}
+                      >
+                        Revoke
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
