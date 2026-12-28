@@ -1260,12 +1260,34 @@ export const RewindRunInputSchema = z
   );
 export type RewindRunInput = z.infer<typeof RewindRunInputSchema>;
 
+export const NodeCheckpointPreviousSnapshotHintSchema = z.object({
+  headSha: z.string().nullable(),
+  treeSha: z.string(),
+  snapshotCommitSha: z.string(),
+  refName: z.string(),
+  submodules: z
+    .array(
+      z.object({
+        path: z.string(),
+        headSha: z.string(),
+        treeSha: z.string(),
+        snapshotCommitSha: z.string(),
+        refName: z.string(),
+      }),
+    )
+    .optional(),
+});
+export type NodeCheckpointPreviousSnapshotHint = z.infer<
+  typeof NodeCheckpointPreviousSnapshotHintSchema
+>;
+
 export const NodeCheckpointMountSpecSchema = z.object({
   mountId: z.string(),
   mountSlug: z.string(),
   nodeId: z.string(),
   worktreePath: z.string(),
   branchName: z.string(),
+  previousSnapshot: NodeCheckpointPreviousSnapshotHintSchema.optional(),
 });
 export type NodeCheckpointMountSpec = z.infer<typeof NodeCheckpointMountSpecSchema>;
 

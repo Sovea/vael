@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -12,7 +13,32 @@ import { z } from "zod";
 
 export interface VaelMcpBridgeOptions {
   hubUrl: string;
-  runToken: string;
+  runToken?: string;
+  /**
+   * Optional path to a `0600` per-session token file updated atomically per turn for warm-pooled
+   * ACP sessions. When set, the token is read fresh on each request and fails closed if empty.
+   */
+  runTokenFile?: string;
+}
+
+export function resolveMcpRunToken(options: VaelMcpBridgeOptions): string {
+  if (options.runTokenFile) {
+    let raw = "";
+    try {
+      raw = readFileSync(options.runTokenFile, "utf8").trim();
+    } catch {
+      raw = "";
+    }
+    if (!raw) {
+      throw new Error("[UNAUTHORIZED] No active run token for this MCP session");
+    }
+    return raw;
+  }
+  const staticToken = options.runToken?.trim() ?? "";
+  if (!staticToken) {
+    throw new Error("[UNAUTHORIZED] Missing run token for MCP request");
+  }
+  return staticToken;
 }
 
 const RETRYABLE_HTTP_STATUSES = new Set([502, 503, 504]);
@@ -59,9 +85,10 @@ async function callHubMcpEndpoint(
   body?: unknown,
 ): Promise<unknown> {
   const base = options.hubUrl.replace(/\/+$/, "");
+  const activeToken = resolveMcpRunToken(options);
   const headers: Record<string, string> = {
     Accept: "application/json",
-    Authorization: `Bearer ${options.runToken}`,
+    Authorization: `Bearer ${activeToken}`,
   };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";

@@ -329,6 +329,11 @@ rl.on("line", (line) => {
       expect(run1?.tokenUsage?.inputTokens).toBe(512);
       expect(run1?.tokenUsage?.outputTokens).toBe(128);
 
+      // Turn 1 parked the live session in the warm interactive pool; evict it here so Turn 2
+      // explicitly exercises the cold `session/resume -> session/load` fallback path.
+      expect(localNode.acpAdapter.getInteractivePoolSize()).toBe(1);
+      await localNode.acpAdapter.evictTaskSessions(task.id);
+
       // Turn 2: verify session/resume -> session/load fallback and prompt-result usage extraction
       const run2 = await cp.startRun(task.id, {
         agentId: "fake-mvp-acp",

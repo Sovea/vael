@@ -43,6 +43,9 @@ const NESTED_HARNESS_ENV_KEYS = new Set([
   "T3_ACP_MCP_AUTHORIZATION",
   "T3_ACP_MCP_NODE",
   "T3CODE_THREAD_ID",
+  "VAEL_RUN_ID",
+  "VAEL_DISPATCH_ID",
+  "VAEL_RUN_TOKEN",
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {

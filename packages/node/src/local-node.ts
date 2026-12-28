@@ -184,6 +184,7 @@ export class LocalInProcessNode implements NodeExecutor {
       : null;
     this.acpAdapter = new AcpAgentAdapter(this.acpRegistry, {
       utilityCwd: path.join(options.dataDir, "tmp", "utility-cwd"),
+      mcpTokenDir: path.join(options.dataDir, "tmp", "mcp-tokens"),
     });
     this.adapters = this.mockAdapter ? [this.mockAdapter, this.acpAdapter] : [this.acpAdapter];
   }
@@ -399,7 +400,7 @@ export class LocalInProcessNode implements NodeExecutor {
   }
 
   async dispose(): Promise<void> {
-    await this.acpAdapter.disposeUtilityPool();
+    await this.acpAdapter.disposeWarmPools();
   }
 
   ensureTaskWorkspace(input: {
@@ -418,11 +419,13 @@ export class LocalInProcessNode implements NodeExecutor {
     return this.worktreeManager.listRepoRefs(input, this.descriptor.id);
   }
 
-  retargetMount(input: NodeRetargetMountRequest): Promise<NodeRetargetMountResult> {
+  async retargetMount(input: NodeRetargetMountRequest): Promise<NodeRetargetMountResult> {
+    await this.acpAdapter.evictTaskSessions(input.taskId);
     return this.worktreeManager.retargetMount(input);
   }
 
-  unmountRepo(input: NodeUnmountRepoRequest): Promise<void> {
+  async unmountRepo(input: NodeUnmountRepoRequest): Promise<void> {
+    await this.acpAdapter.evictTaskSessions(input.taskId);
     return this.worktreeManager.unmountRepo(input);
   }
 
@@ -461,7 +464,10 @@ export class LocalInProcessNode implements NodeExecutor {
     return inspectCheckpointDiff(input, this.checkpointLock);
   }
 
-  restoreCheckpoint(input: NodeRestoreCheckpointRequest): Promise<NodeRestoreCheckpointResult> {
+  async restoreCheckpoint(
+    input: NodeRestoreCheckpointRequest,
+  ): Promise<NodeRestoreCheckpointResult> {
+    await this.acpAdapter.evictTaskSessions(input.taskId);
     return restoreWorkspaceCheckpoint(input, this.checkpointLock);
   }
 
@@ -594,8 +600,9 @@ export class LocalInProcessNode implements NodeExecutor {
     return this.terminalManager.subscribe(listener);
   }
 
-  cleanupTask(input: NodeCleanupTaskRequest): Promise<NodeCleanupTaskResult> {
+  async cleanupTask(input: NodeCleanupTaskRequest): Promise<NodeCleanupTaskResult> {
     this.terminalManager.closeTaskTerminals(input.taskId);
+    await this.acpAdapter.evictTaskSessions(input.taskId);
     return this.worktreeManager.cleanupTask(input);
   }
 

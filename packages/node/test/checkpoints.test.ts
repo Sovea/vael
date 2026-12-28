@@ -432,4 +432,87 @@ describe("Workspace Checkpoints (capture, inspect, restore, prune)", () => {
       (await execGit(["rev-parse", `${movedSubSnap?.treeSha}:${link}`], worktreePath)).stdout,
     ).toBe(newSubHead);
   });
+
+  it("idempotently reuses previous checkpoint ref when working tree is unchanged and creates a new ref on edit", async () => {
+    const repoDir = path.join(tmpRoot, "idem-repo");
+    await initTempGitRepo(repoDir, { "README.md": "v1\n" });
+
+    const mount = {
+      mountId: "mnt_idem",
+      mountSlug: "idem",
+      nodeId: "node_local",
+      worktreePath: repoDir,
+      branchName: "main",
+    };
+
+    const first = (
+      await captureWorkspaceCheckpoint(
+        { taskId: "task_idem", checkpointId: "c1", mounts: [mount] },
+        repoLock,
+      )
+    ).repos[0];
+    expect(first?.snapshotCommitSha).toBeTruthy();
+    expect(first?.refName).toBe("refs/vael/checkpoints/task_idem/c1");
+
+    // Second capture with previousSnapshot hint on identical tree reuses c1 without creating c2 ref
+    const second = (
+      await captureWorkspaceCheckpoint(
+        {
+          taskId: "task_idem",
+          checkpointId: "c2",
+          mounts: [
+            {
+              ...mount,
+              previousSnapshot: {
+                headSha: first?.headSha ?? null,
+                treeSha: first?.treeSha ?? "",
+                snapshotCommitSha: first?.snapshotCommitSha ?? "",
+                refName: first?.refName ?? "",
+              },
+            },
+          ],
+        },
+        repoLock,
+      )
+    ).repos[0];
+
+    expect(second?.snapshotCommitSha).toBe(first?.snapshotCommitSha);
+    expect(second?.refName).toBe(first?.refName);
+    expect(await hasGitRef(repoDir, "refs/vael/checkpoints/task_idem/c1")).toBe(true);
+    expect(await hasGitRef(repoDir, "refs/vael/checkpoints/task_idem/c2")).toBe(false);
+
+    // Modifying a file invalidates the hint and writes a brand new c3 snapshot & ref
+    await writeFile(path.join(repoDir, "README.md"), "v2\n", "utf8");
+    const third = (
+      await captureWorkspaceCheckpoint(
+        {
+          taskId: "task_idem",
+          checkpointId: "c3",
+          mounts: [
+            {
+              ...mount,
+              previousSnapshot: {
+                headSha: second?.headSha ?? null,
+                treeSha: second?.treeSha ?? "",
+                snapshotCommitSha: second?.snapshotCommitSha ?? "",
+                refName: second?.refName ?? "",
+              },
+            },
+          ],
+        },
+        repoLock,
+      )
+    ).repos[0];
+
+    expect(third?.snapshotCommitSha).not.toBe(first?.snapshotCommitSha);
+    expect(third?.refName).toBe("refs/vael/checkpoints/task_idem/c3");
+    expect(await hasGitRef(repoDir, "refs/vael/checkpoints/task_idem/c3")).toBe(true);
+
+    // Restoring back to the reused snapshot restores v1 cleanly
+    await restoreWorkspaceCheckpoint(
+      { taskId: "task_idem", snapshots: second ? [second] : [] },
+      repoLock,
+    );
+    expect(await readFile(path.join(repoDir, "README.md"), "utf8")).toBe("v1\n");
+  });
 });

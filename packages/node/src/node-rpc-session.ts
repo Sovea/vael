@@ -224,6 +224,8 @@ export class NodeRpcSession {
       this.restartOnExit = true;
     }
     const activeRuns = this.getActiveRunCount();
+    // Immediately release idle warm ACP processes so draining nodes drop memory and exit cleanly.
+    void this.localNode.acpAdapter.disposeWarmPools().catch(() => {});
     this.sendNotification("node.statusUpdate", {
       nodeId: this.descriptor.id,
       status: "draining",

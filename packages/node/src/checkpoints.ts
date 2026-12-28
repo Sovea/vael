@@ -203,9 +203,44 @@ async function initializedSubmodules(root: string): Promise<Map<string, string>>
   return paths;
 }
 
-async function captureGitState(dir: string, checkpointId: string, refName: string) {
-  const headSha = (await tryExecGit(["rev-parse", "--verify", "HEAD"], dir))?.stdout ?? null;
-  const treeSha = await writeWorkingTreeSha(dir);
+async function captureGitState(
+  dir: string,
+  checkpointId: string,
+  refName: string,
+  previous?: {
+    headSha: string | null;
+    treeSha: string;
+    snapshotCommitSha: string;
+    refName: string;
+  },
+) {
+  const [headRes, treeSha] = await Promise.all([
+    tryExecGit(["rev-parse", "--verify", "HEAD"], dir),
+    writeWorkingTreeSha(dir),
+  ]);
+  const headSha = headRes?.stdout ?? null;
+
+  // Idempotent reuse: when neither HEAD nor the working tree changed since the previous
+  // checkpoint and its checkpoint ref still points to the same snapshot commit, skip creating
+  // a duplicate `commit-tree` object and `refs/vael/checkpoints/*` ref.
+  if (
+    previous &&
+    previous.headSha === headSha &&
+    previous.treeSha === treeSha &&
+    previous.refName &&
+    previous.snapshotCommitSha
+  ) {
+    const existingRef = await tryExecGit(["rev-parse", "--verify", previous.refName], dir);
+    if (existingRef?.stdout.trim() === previous.snapshotCommitSha) {
+      return {
+        headSha,
+        treeSha,
+        snapshotCommitSha: previous.snapshotCommitSha,
+        refName: previous.refName,
+      };
+    }
+  }
+
   const commitArgs = ["commit-tree", treeSha];
   if (headSha) commitArgs.push("-p", headSha);
   commitArgs.push("-m", `${BRAND.cli} checkpoint ${checkpointId}`);
@@ -225,61 +260,75 @@ export async function captureWorkspaceCheckpoint(
 ): Promise<NodeCaptureCheckpointResult> {
   const safeTask = sanitizeRefSegment(input.taskId);
   const safeCkpt = sanitizeRefSegment(input.checkpointId);
-  const repos: RunCheckpointRepoSnapshot[] = [];
 
-  for (const mount of input.mounts) {
-    if (!(await pathExists(mount.worktreePath))) {
-      repos.push({
-        mountId: mount.mountId,
-        mountSlug: mount.mountSlug,
-        nodeId: mount.nodeId,
-        worktreePath: mount.worktreePath,
-        branchName: mount.branchName,
-        headSha: null,
-        treeSha: null,
-        snapshotCommitSha: null,
-        refName: null,
-        skippedReason: "missing_worktree",
-      });
-      continue;
-    }
-
-    const isGit = await isGitDirectory(mount.worktreePath);
-    if (!isGit) {
-      repos.push({
-        mountId: mount.mountId,
-        mountSlug: mount.mountSlug,
-        nodeId: mount.nodeId,
-        worktreePath: mount.worktreePath,
-        branchName: mount.branchName,
-        headSha: null,
-        treeSha: null,
-        snapshotCommitSha: null,
-        refName: null,
-        skippedReason: "non_git",
-      });
-      continue;
-    }
-
-    const snapshot = await repoLock.withLock(mount.worktreePath, async () => {
-      const refName = `refs/vael/checkpoints/${safeTask}/${safeCkpt}`;
-      const state = await captureGitState(mount.worktreePath, input.checkpointId, refName);
-      const submodules: NonNullable<RunCheckpointRepoSnapshot["submodules"]> = [];
-      for (const [relative, dir] of await initializedSubmodules(mount.worktreePath)) {
-        const child = await captureGitState(dir, input.checkpointId, refName);
-        if (!child.headSha) throw new VaelError("CONFLICT", `Submodule '${relative}' has no HEAD`);
-        submodules.push({ path: relative, ...child, headSha: child.headSha });
+  const repos = await Promise.all(
+    input.mounts.map(async (mount): Promise<RunCheckpointRepoSnapshot> => {
+      if (!(await pathExists(mount.worktreePath))) {
+        return {
+          mountId: mount.mountId,
+          mountSlug: mount.mountSlug,
+          nodeId: mount.nodeId,
+          worktreePath: mount.worktreePath,
+          branchName: mount.branchName,
+          headSha: null,
+          treeSha: null,
+          snapshotCommitSha: null,
+          refName: null,
+          skippedReason: "missing_worktree",
+        };
       }
-      return {
-        ...mount,
-        ...state,
-        submodules,
-        skippedReason: null,
-      } satisfies RunCheckpointRepoSnapshot;
-    });
 
-    repos.push(snapshot);
-  }
+      const isGit = await isGitDirectory(mount.worktreePath);
+      if (!isGit) {
+        return {
+          mountId: mount.mountId,
+          mountSlug: mount.mountSlug,
+          nodeId: mount.nodeId,
+          worktreePath: mount.worktreePath,
+          branchName: mount.branchName,
+          headSha: null,
+          treeSha: null,
+          snapshotCommitSha: null,
+          refName: null,
+          skippedReason: "non_git",
+        };
+      }
+
+      return repoLock.withLock(mount.worktreePath, async () => {
+        const refName = `refs/vael/checkpoints/${safeTask}/${safeCkpt}`;
+        const prevSubByPath = new Map(
+          (mount.previousSnapshot?.submodules ?? []).map((s) => [s.path, s]),
+        );
+        const [state, submoduleMap] = await Promise.all([
+          captureGitState(mount.worktreePath, input.checkpointId, refName, mount.previousSnapshot),
+          initializedSubmodules(mount.worktreePath),
+        ]);
+        const submodules = await Promise.all(
+          [...submoduleMap.entries()].map(async ([relative, dir]) => {
+            const child = await captureGitState(
+              dir,
+              input.checkpointId,
+              refName,
+              prevSubByPath.get(relative),
+            );
+            if (!child.headSha)
+              throw new VaelError("CONFLICT", `Submodule '${relative}' has no HEAD`);
+            return { path: relative, ...child, headSha: child.headSha };
+          }),
+        );
+        return {
+          mountId: mount.mountId,
+          mountSlug: mount.mountSlug,
+          nodeId: mount.nodeId,
+          worktreePath: mount.worktreePath,
+          branchName: mount.branchName,
+          ...state,
+          submodules,
+          skippedReason: null,
+        } satisfies RunCheckpointRepoSnapshot;
+      });
+    }),
+  );
 
   return { repos };
 }
