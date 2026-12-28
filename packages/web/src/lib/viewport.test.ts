@@ -4,28 +4,53 @@ import {
   classifyViewport,
   DESKTOP_COMPACT_SIDEBAR_MAX_PX,
   getViewportSnapshot,
+  HOVER_INPUT_MEDIA_QUERY,
   LAYOUT_COMPACT_MAX_PX,
   LAYOUT_NARROW_MAX_PX,
   LAYOUT_SHORT_MAX_PX,
   resetViewportCacheForTests,
+  subscribeViewport,
   syncDocumentViewportAttributes,
 } from "./viewport.js";
 
 const originalWindow = globalThis.window;
 const originalDocument = globalThis.document;
 
+type WindowEventHandler = (event: unknown) => void;
+
 function stubViewportEnv({
   width,
   height = 800,
   coarse = false,
+  hover,
   keyboardOpen = false,
 }: {
   width: number;
   height?: number;
   coarse?: boolean;
+  hover?: boolean;
   keyboardOpen?: boolean;
 }) {
+  let currentCoarse = coarse;
+  let currentHover = hover ?? !coarse;
   const dataset: Record<string, string> = keyboardOpen ? { keyboardOpen: "true" } : {};
+  const windowListeners = new Map<string, Set<WindowEventHandler>>();
+  const mediaListeners = new Map<string, Set<() => void>>();
+
+  const emitWindowEvent = (type: string, event: unknown) => {
+    for (const handler of windowListeners.get(type) ?? []) {
+      handler(event);
+    }
+  };
+
+  const setPointerCapabilities = (next: { coarse?: boolean; hover?: boolean }) => {
+    if (next.coarse !== undefined) currentCoarse = next.coarse;
+    if (next.hover !== undefined) currentHover = next.hover;
+    for (const handler of mediaListeners.get(HOVER_INPUT_MEDIA_QUERY) ?? []) {
+      handler();
+    }
+  };
+
   Object.defineProperty(globalThis, "window", {
     configurable: true,
     writable: true,
@@ -33,21 +58,41 @@ function stubViewportEnv({
       innerWidth: width,
       innerHeight: height,
       matchMedia: (query: string) => ({
-        matches:
-          query === `(max-width: ${LAYOUT_COMPACT_MAX_PX}px)`
-            ? width <= LAYOUT_COMPACT_MAX_PX
-            : query === `(max-width: ${LAYOUT_NARROW_MAX_PX}px)`
-              ? width <= LAYOUT_NARROW_MAX_PX
-              : query === `(max-height: ${LAYOUT_SHORT_MAX_PX}px)`
-                ? height <= LAYOUT_SHORT_MAX_PX
-                : query === "(pointer: coarse)"
-                  ? coarse
-                  : false,
-        addEventListener: () => {},
-        removeEventListener: () => {},
+        get matches() {
+          if (query === `(max-width: ${LAYOUT_COMPACT_MAX_PX}px)`) {
+            return width <= LAYOUT_COMPACT_MAX_PX;
+          }
+          if (query === `(max-width: ${LAYOUT_NARROW_MAX_PX}px)`) {
+            return width <= LAYOUT_NARROW_MAX_PX;
+          }
+          if (query === `(max-height: ${LAYOUT_SHORT_MAX_PX}px)`) {
+            return height <= LAYOUT_SHORT_MAX_PX;
+          }
+          if (query === "(pointer: coarse)") {
+            return currentCoarse;
+          }
+          if (query === HOVER_INPUT_MEDIA_QUERY) {
+            return currentHover;
+          }
+          return false;
+        },
+        addEventListener: (_type: string, handler: () => void) => {
+          const set = mediaListeners.get(query) ?? new Set<() => void>();
+          set.add(handler);
+          mediaListeners.set(query, set);
+        },
+        removeEventListener: (_type: string, handler: () => void) => {
+          mediaListeners.get(query)?.delete(handler);
+        },
       }),
-      addEventListener: () => {},
-      removeEventListener: () => {},
+      addEventListener: (type: string, handler: WindowEventHandler) => {
+        const set = windowListeners.get(type) ?? new Set<WindowEventHandler>();
+        set.add(handler);
+        windowListeners.set(type, set);
+      },
+      removeEventListener: (type: string, handler: WindowEventHandler) => {
+        windowListeners.get(type)?.delete(handler);
+      },
     },
   });
   Object.defineProperty(globalThis, "document", {
@@ -57,7 +102,7 @@ function stubViewportEnv({
       documentElement: { dataset },
     },
   });
-  return dataset;
+  return { dataset, emitWindowEvent, setPointerCapabilities };
 }
 
 afterEach(() => {
@@ -130,7 +175,7 @@ describe("viewport contract", () => {
   });
 
   it("syncs canonical 3D data attributes onto documentElement", () => {
-    const dataset = stubViewportEnv({
+    const { dataset } = stubViewportEnv({
       width: 780,
       height: 460,
       coarse: true,
@@ -140,11 +185,13 @@ describe("viewport contract", () => {
 
     expect(snap.widthTier).toBe("medium");
     expect(snap.isShort).toBe(true);
+    expect(snap.canHover).toBe(false);
     expect(dataset.layout).toBe("compact");
     expect(dataset.widthTier).toBe("medium");
     expect(dataset.narrow).toBeUndefined();
     expect(dataset.shortViewport).toBe("true");
     expect(dataset.input).toBe("coarse");
+    expect(dataset.hoverInput).toBe("false");
 
     const desktopSnap = classifyViewport({
       width: 1280,
@@ -157,6 +204,53 @@ describe("viewport contract", () => {
     expect(dataset.widthTier).toBe("expanded");
     expect(dataset.shortViewport).toBeUndefined();
     expect(dataset.input).toBe("fine");
+    expect(dataset.hoverInput).toBe("true");
+  });
+
+  it("tracks live pointer modality for hybrid touch + mouse devices and resets on media query change", () => {
+    const { dataset, emitWindowEvent, setPointerCapabilities } = stubViewportEnv({
+      width: 1024,
+      height: 768,
+      coarse: true,
+      hover: false,
+    });
+    const notifications: boolean[] = [];
+    const unsubscribe = subscribeViewport(() => {
+      notifications.push(getViewportSnapshot().canHover);
+    });
+
+    // Starts in touch-first mode (e.g. iPadOS before moving an attached trackpad/mouse).
+    expect(getViewportSnapshot().canHover).toBe(false);
+    expect(dataset.hoverInput).toBe("false");
+
+    // Moving a mouse/trackpad enables hover-capable input immediately.
+    emitWindowEvent("pointermove", { pointerType: "mouse" });
+    expect(dataset.hoverInput).toBe("true");
+    expect(getViewportSnapshot().canHover).toBe(true);
+    expect(notifications).toEqual([true]);
+
+    // Redundant mouse moves are a no-op.
+    emitWindowEvent("pointermove", { pointerType: "mouse" });
+    expect(notifications).toEqual([true]);
+
+    // Touching the screen disables hover synchronously on pointerdown before touchend/:hover.
+    emitWindowEvent("pointerdown", { pointerType: "touch" });
+    expect(dataset.hoverInput).toBe("false");
+    expect(getViewportSnapshot().canHover).toBe(false);
+    expect(notifications).toEqual([true, false]);
+
+    // Mouse down re-enables hover; pen down keeps hover disabled.
+    emitWindowEvent("pointerdown", { pointerType: "mouse" });
+    expect(dataset.hoverInput).toBe("true");
+    emitWindowEvent("pointerdown", { pointerType: "pen" });
+    expect(dataset.hoverInput).toBe("false");
+
+    // OS / DevTools media query change clears the runtime override and follows static capability.
+    setPointerCapabilities({ coarse: false, hover: true });
+    expect(dataset.hoverInput).toBe("true");
+    expect(getViewportSnapshot().canHover).toBe(true);
+
+    unsubscribe();
   });
 });
 

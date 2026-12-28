@@ -682,13 +682,17 @@
     color 100ms var(--ease-out);
 }
 
-.repoGroupNewBtn:hover {
+:where(:global(html[data-hover-input="false"])) .repoGroupNewBtn {
+  opacity: 0.72;
+}
+
+:where(:global(html[data-hover-input="true"])) .repoGroupNewBtn:hover {
   background: var(--bg-surface-hover);
   color: var(--text-primary);
 }
 
 .repoGroupNewBtn:focus-visible,
-.repoGroupHeaderRow:hover .repoGroupNewBtn {
+:where(:global(html[data-hover-input="true"])) .repoGroupHeaderRow:hover .repoGroupNewBtn {
   opacity: 1;
 }
 
@@ -928,16 +932,28 @@
     box-shadow 130ms var(--ease-out);
 }
 
-.taskRow:hover,
+:where(:global(html[data-hover-input="true"])) .taskRow:hover,
 .taskRow[data-menu-open="true"] {
   --row-bg: color-mix(in srgb, var(--text-primary) 4.2%, var(--bg-rail));
   background: color-mix(in srgb, var(--text-primary) 4.2%, transparent);
 }
 
-:global([data-theme="light"]) .taskRow:hover,
+:global([data-theme="light"]):where(:global([data-hover-input="true"])) .taskRow:hover,
 :global([data-theme="light"]) .taskRow[data-menu-open="true"] {
   --row-bg: color-mix(in srgb, var(--text-primary) 4.6%, var(--bg-rail));
   background: color-mix(in srgb, var(--text-primary) 4.6%, transparent);
+}
+
+:where(:global(html[data-hover-input="false"]))
+  .taskRow:has(.taskRowMain:active):not([data-selected="true"]) {
+  --row-bg: color-mix(in srgb, var(--text-primary) 6%, var(--bg-rail));
+  background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+}
+
+:global([data-theme="light"]):where(:global([data-hover-input="false"]))
+  .taskRow:has(.taskRowMain:active):not([data-selected="true"]) {
+  --row-bg: color-mix(in srgb, var(--text-primary) 6.5%, var(--bg-rail));
+  background: color-mix(in srgb, var(--text-primary) 6.5%, transparent);
 }
 
 /* Option 1: Precision Elevated Surface (Apple / Craft) — real physical elevation + calmer sibling ink */
@@ -1029,7 +1045,7 @@
   transition: color 120ms var(--ease-out);
 }
 
-.taskRow:hover .taskRowTitle {
+:where(:global(html[data-hover-input="true"])) .taskRow:hover .taskRowTitle {
   color: var(--text-primary);
 }
 
@@ -1170,10 +1186,14 @@
   z-index: 3;
 }
 
-/* Hover / keyboard focus-visible / open menu only — never sticks after mouse click, and never hides Line 2 clock */
-.taskRow:hover .taskRowQuickActions,
+/* Hover (mouse-capable pointer only) / keyboard focus-visible / open menu only —
+   never triggers iOS WebKit hover-reveal click suppression on touch, and never hides Line 2 clock */
 .taskRow:has(:focus-visible) .taskRowQuickActions,
-.taskRow[data-menu-open="true"] .taskRowQuickActions {
+.taskRow[data-menu-open="true"] .taskRowQuickActions,
+:where(:global(html[data-hover-input="true"])) .taskRow:hover .taskRowQuickActions,
+:where(:global(html[data-hover-input="false"]))
+  .taskRow[data-selected="true"]
+  .taskRowQuickActions {
   opacity: 1;
   pointer-events: auto;
 }
@@ -1205,17 +1225,19 @@
   outline-offset: 1px;
 }
 
-.taskRowIconBtn:hover:not(:disabled) {
+:where(:global(html[data-hover-input="true"])) .taskRowIconBtn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--text-primary) 10%, transparent);
   color: var(--text-primary);
 }
 
-.taskRowIconBtn[data-intent="stop"]:hover:not(:disabled) {
+:where(:global(html[data-hover-input="true"]))
+  .taskRowIconBtn[data-intent="stop"]:hover:not(:disabled) {
   background: var(--status-failed-bg);
   color: var(--status-failed);
 }
 
-.taskRowIconBtn[data-intent="archive"]:hover:not(:disabled) {
+:where(:global(html[data-hover-input="true"]))
+  .taskRowIconBtn[data-intent="archive"]:hover:not(:disabled) {
   background: var(--status-review-bg);
   color: var(--status-review);
 }
@@ -2018,18 +2040,12 @@
 }
 
 @media (hover: none), (pointer: coarse) {
-  .taskRow[data-selected="true"] .taskRowQuickActions {
-    opacity: 1;
-    pointer-events: auto;
-  }
-
   .taskRowIconBtn {
     width: 26px;
     height: 26px;
   }
 
   .repoGroupNewBtn {
-    opacity: 0.72;
     width: 28px;
     height: 28px;
   }

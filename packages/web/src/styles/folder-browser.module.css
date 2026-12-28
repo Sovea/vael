@@ -178,14 +178,18 @@
     background 100ms var(--ease-out);
 }
 
-.quickSelectBtn:hover {
+:where(:global(html[data-hover-input="false"])) .quickSelectBtn {
+  opacity: 1;
+}
+
+:where(:global(html[data-hover-input="true"])) .quickSelectBtn:hover {
   background: var(--accent);
   color: var(--accent-fg);
   border-color: transparent;
 }
 
 .quickSelectBtn:focus-visible,
-.entryRow:hover .quickSelectBtn {
+:where(:global(html[data-hover-input="true"])) .entryRow:hover .quickSelectBtn {
   opacity: 1;
 }
 

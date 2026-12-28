@@ -347,24 +347,33 @@ function SidebarTaskRow({
             className={layout.taskRowMain}
             onClick={onSelect}
             onContextMenu={handleContextMenu}
-            onPointerDown={() => {
+            onPointerDown={(e) => {
               clearHoverPrefetch();
-              onPrefetch?.();
+              if (e.pointerType !== "touch") {
+                onPrefetch?.();
+              }
             }}
-            onMouseEnter={() => {
-              if (!onPrefetch || selected) return;
+            onPointerEnter={(e) => {
+              if (e.pointerType !== "mouse" || !onPrefetch || selected) return;
               clearHoverPrefetch();
               hoverPrefetchTimerRef.current = window.setTimeout(() => {
                 hoverPrefetchTimerRef.current = null;
                 onPrefetch();
               }, SIDEBAR_HOVER_PREFETCH_DELAY_MS);
             }}
-            onMouseLeave={() => {
+            onPointerLeave={(e) => {
+              if (e.pointerType !== "mouse") return;
               clearHoverPrefetch();
               onCancelPrefetch?.();
             }}
-            onFocus={() => {
+            onFocus={(e) => {
               if (!onPrefetch || selected) return;
+              if (
+                typeof e.currentTarget.matches === "function" &&
+                !e.currentTarget.matches(":focus-visible")
+              ) {
+                return;
+              }
               clearHoverPrefetch();
               hoverPrefetchTimerRef.current = window.setTimeout(() => {
                 hoverPrefetchTimerRef.current = null;

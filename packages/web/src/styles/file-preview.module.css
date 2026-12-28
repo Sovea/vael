@@ -442,21 +442,19 @@
   opacity: 0.78;
 }
 
-.rowActionBtn:hover:not(:disabled) {
+:where(:global(html[data-hover-input="false"])) .rowActionBtn[data-hover-only="true"] {
+  display: none;
+}
+
+:where(:global(html[data-hover-input="true"])) .rowActionBtn:hover:not(:disabled) {
   background: var(--bg-surface-raised);
   color: var(--text-primary);
 }
 
-.treeRowWrap:hover .rowActionBtn,
-.treeRowWrap:focus-within .rowActionBtn,
-.treeRowWrap[data-context-open="true"] .rowActionBtn {
+.treeRowWrap:has(:focus-visible) .rowActionBtn,
+.treeRowWrap[data-context-open="true"] .rowActionBtn,
+:where(:global(html[data-hover-input="true"])) .treeRowWrap:hover .rowActionBtn {
   opacity: 1;
-}
-
-@media (hover: none) {
-  .rowActionBtn[data-hover-only="true"] {
-    display: none;
-  }
 }
 
 .treeRowLeft {
