@@ -18,11 +18,16 @@ export const NODE_CAPABILITIES = [
   "node.proxy.v1",
   "node.self_update.v1",
   "mounts.direct.v1",
+  "run.lazy_fallback_handoff.v1",
 ] as const;
 
 export type NodeCapability = (typeof NODE_CAPABILITIES)[number];
 
-export const HUB_CAPABILITIES = ["hub.mcp_proxy.v1", "hub.node_update.v1"] as const;
+export const HUB_CAPABILITIES = [
+  "hub.mcp_proxy.v1",
+  "hub.node_update.v1",
+  "hub.lazy_fallback_handoff.v1",
+] as const;
 export type HubCapability = (typeof HUB_CAPABILITIES)[number];
 
 export const UpdateStrategySchema = z.enum(["npm", "pnpm", "manual"]);

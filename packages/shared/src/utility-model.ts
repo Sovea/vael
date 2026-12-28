@@ -89,6 +89,22 @@ function candidateModelsForAgent(agent: OrchestratorReadyAgent): string[] {
   return out;
 }
 
+type CandidateRankTuple = readonly [
+  providerAffinity: number,
+  speedTier: number,
+  sameNode: number,
+  genericDefault: number,
+  defaultModel: number,
+];
+
+function compareRankTuples(a: CandidateRankTuple, b: CandidateRankTuple): number {
+  for (let i = 0; i < a.length; i += 1) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
 /**
  * Ranks ready `(nodeId, agentId, model)` candidates for lightweight background utility inference
  * across all online nodes.
@@ -100,6 +116,7 @@ export function rankUtilityModelCandidates(
   readyAgents: readonly OrchestratorReadyAgent[],
   config: UtilityModelConfig,
   preferredNodeId?: string | null,
+  preferredAgentId?: string | null,
 ): SelectedUtilityModel[] {
   if (config.mode === "off") return [];
 
@@ -129,29 +146,44 @@ export function rankUtilityModelCandidates(
     }));
   }
 
-  // mode === "auto": pick the single best (fastest) model per usable (nodeId, agentId), then rank
-  const perAgentBest: Array<{ candidate: SelectedUtilityModel; score: number; sortKey: string }> =
-    [];
+  // mode === "auto": pick the single best model per usable (nodeId, agentId), then rank using
+  // a strict lexicographical tuple so dimensions never cross-interfere:
+  //   [providerAffinity, speedTier, sameNode, genericDefault, defaultModel]
+  const perAgentBest: Array<{
+    candidate: SelectedUtilityModel;
+    rank: CandidateRankTuple;
+    sortKey: string;
+  }> = [];
 
   for (const agent of usable) {
     const models = candidateModelsForAgent(agent);
     const descriptions = modelDescriptionMap(agent);
-    const sameNodeBonus = preferredNodeId && agent.nodeId === preferredNodeId ? 0 : 1;
-    let bestForAgent: { candidate: SelectedUtilityModel; score: number; sortKey: string } | null =
-      null;
+    const sameNode = preferredNodeId && agent.nodeId === preferredNodeId ? 0 : 1;
+    let bestForAgent: {
+      candidate: SelectedUtilityModel;
+      rank: CandidateRankTuple;
+      sortKey: string;
+    } | null = null;
 
     for (const model of models) {
       // Avoid picking generic "default" when the same agent advertises a concrete fast model.
-      const tier = effectiveUtilitySpeedTier(model, descriptions.get(model));
-      const isDefaultModel = model === (agent.defaultModel ?? "default") ? 0 : 1;
-      const isGenericDefault = model === "default" ? 1 : 0;
-      const score = tier * 100 + sameNodeBonus * 10 + isGenericDefault * 4 + isDefaultModel;
+      const speedTier = effectiveUtilitySpeedTier(model, descriptions.get(model));
+      // When an active agent is preferred and advertises a non-heavy model (tier <= 2), keep
+      // background utility inference in that provider family instead of cold-spawning another CLI.
+      const providerAffinity =
+        preferredAgentId && agent.agentId === preferredAgentId && speedTier <= 2 ? 0 : 1;
+      const genericDefault = model === "default" ? 1 : 0;
+      const defaultModel = model === (agent.defaultModel ?? "default") ? 0 : 1;
+      const rank: CandidateRankTuple = [
+        providerAffinity,
+        speedTier,
+        sameNode,
+        genericDefault,
+        defaultModel,
+      ];
       const sortKey = `${agent.nodeId}\0${agent.agentId}\0${model}`;
-      if (
-        !bestForAgent ||
-        score < bestForAgent.score ||
-        (score === bestForAgent.score && sortKey < bestForAgent.sortKey)
-      ) {
+      const cmp = bestForAgent ? compareRankTuples(rank, bestForAgent.rank) : -1;
+      if (!bestForAgent || cmp < 0 || (cmp === 0 && sortKey < bestForAgent.sortKey)) {
         bestForAgent = {
           candidate: {
             nodeId: agent.nodeId,
@@ -159,7 +191,7 @@ export function rankUtilityModelCandidates(
             model,
             configOptions: agent.configOptions,
           },
-          score,
+          rank,
           sortKey,
         };
       }
@@ -171,7 +203,8 @@ export function rankUtilityModelCandidates(
   }
 
   perAgentBest.sort((a, b) => {
-    if (a.score !== b.score) return a.score - b.score;
+    const cmp = compareRankTuples(a.rank, b.rank);
+    if (cmp !== 0) return cmp;
     return a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0;
   });
 
@@ -186,8 +219,11 @@ export function selectUtilityModelCandidate(
   readyAgents: readonly OrchestratorReadyAgent[],
   config: UtilityModelConfig,
   preferredNodeId?: string | null,
+  preferredAgentId?: string | null,
 ): SelectedUtilityModel | null {
-  return rankUtilityModelCandidates(readyAgents, config, preferredNodeId)[0] ?? null;
+  return (
+    rankUtilityModelCandidates(readyAgents, config, preferredNodeId, preferredAgentId)[0] ?? null
+  );
 }
 
 /**

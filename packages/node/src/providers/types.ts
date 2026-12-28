@@ -26,6 +26,11 @@ export interface AgentRunExecutionContext {
   request: NodeExecuteRunRequest;
   resolvedCwd: string;
   materializedAttachments?: MaterializedRunAttachment[];
+  /**
+   * Optional on-demand loader invoked only when `session/load` or `session/fork` falls back to
+   * a fresh provider session and `request.forkFallbackContextMd` was not eagerly embedded.
+   */
+  resolveFallbackContext?: () => Promise<string | null>;
   onEvent: (event: NormalizedRunEvent) => void | Promise<void>;
   onPermissionRequest?: (request: PendingPermissionRequest) => void | Promise<void>;
 }

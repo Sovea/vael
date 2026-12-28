@@ -206,8 +206,10 @@ export class RewindService extends ControlPlaneService {
   }
 
   /**
-   * Returns true only when every superseded run never reached provider dispatch, guaranteeing
-   * that the existing warm ACP session on the node is completely untouched and safe to reuse.
+   * Returns true only when every superseded run never started executing a prompt turn on the
+   * provider, guaranteeing that the existing warm ACP session on the node is completely untouched
+   * and safe to reuse (e.g. cancelled before dispatch/start, or failed during ACP option validation
+   * before `session/prompt`).
    */
   private areSupersededRunsUndispatched(
     syncedUntilSeq: number,
@@ -216,7 +218,7 @@ export class RewindService extends ControlPlaneService {
     if (supersededRuns.length === 0) return false;
     const transcriptMap = this.ctx.getRunTranscriptJsonMap(supersededRuns);
     for (const r of supersededRuns) {
-      if (r.dispatchedAt !== null) return false;
+      if (r.startedAt !== null) return false;
       if (r.lastNodeEventSeq > 0) return false;
       if (r.status !== "cancelled" && r.status !== "failed") return false;
       if (r.providerCursorBefore) return false;
@@ -758,6 +760,11 @@ export class RewindService extends ControlPlaneService {
             .set({ replacementRunId })
             .where(eq(taskRewinds.id, rewindId))
             .run();
+          this.ctx.db
+            .update(tasks)
+            .set({ titleOriginLocked: 0 })
+            .where(eq(tasks.id, task.id))
+            .run();
 
           if (!target.parentRunId) {
             this.ctx.db
@@ -1040,6 +1047,11 @@ export class RewindService extends ControlPlaneService {
           .update(taskRewinds)
           .set({ undoneAt: now })
           .where(eq(taskRewinds.id, rewindId))
+          .run();
+        this.ctx.db
+          .update(tasks)
+          .set({ titleOriginLocked: 0 })
+          .where(eq(tasks.id, row.taskId))
           .run();
 
         this.ctx.insertEventInTx({

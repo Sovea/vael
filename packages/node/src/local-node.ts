@@ -128,6 +128,9 @@ export class LocalInProcessNode implements NodeExecutor {
   private readonly selfUpdateHandler?: (
     input: NodeSelfUpdateRequest,
   ) => Promise<NodeSelfUpdateResult>;
+  private fallbackHandoffResolver:
+    | ((runId: string, dispatchId: string) => Promise<string | null> | string | null)
+    | null = null;
 
   constructor(options: LocalNodeOptions) {
     this.enableMockAgent =
@@ -460,6 +463,14 @@ export class LocalInProcessNode implements NodeExecutor {
     return pruneTaskCheckpoints(input, this.checkpointLock);
   }
 
+  setFallbackHandoffResolver(
+    resolver:
+      | ((runId: string, dispatchId: string) => Promise<string | null> | string | null)
+      | null,
+  ): void {
+    this.fallbackHandoffResolver = resolver;
+  }
+
   async executeRun(
     input: NodeExecuteRunRequest,
     onEvent: (event: NormalizedRunEvent) => void | Promise<void>,
@@ -484,11 +495,18 @@ export class LocalInProcessNode implements NodeExecutor {
       resolvedCwd,
       input,
     );
+    const resolver = this.fallbackHandoffResolver;
     await adapter.execute({
       nodeId: this.descriptor.id,
       request: input,
       resolvedCwd,
       materializedAttachments,
+      ...(resolver
+        ? {
+            resolveFallbackContext: async () =>
+              (await resolver(input.runId, input.dispatchId)) ?? null,
+          }
+        : {}),
       onEvent,
       onPermissionRequest,
     });

@@ -968,6 +968,16 @@ CREATE TABLE IF NOT EXISTS run_transcripts (
 );
 `,
   },
+  {
+    id: "202612281530_runtime_hardening_metadata",
+    kind: "additive",
+    sql: `
+ALTER TABLE tasks ADD COLUMN title_origin_locked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE push_subscriptions ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE push_subscriptions ADD COLUMN last_error TEXT;
+ALTER TABLE push_subscriptions ADD COLUMN last_failed_at INTEGER;
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;

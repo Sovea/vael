@@ -102,6 +102,7 @@ export const tasks = sqliteTable("tasks", {
   titleSource: text("title_source").notNull().default("heuristic"),
   titleVersion: integer("title_version").notNull().default(0),
   titleContextHash: text("title_context_hash"),
+  titleOriginLocked: integer("title_origin_locked").notNull().default(0),
   specMd: text("spec_md").notNull(),
   status: text("status").notNull(),
   preferredNodeId: text("preferred_node_id").references(() => nodes.id),
@@ -422,6 +423,9 @@ export const pushSubscriptions = sqliteTable("push_subscriptions", {
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
   lastSentAt: integer("last_sent_at"),
+  consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+  lastError: text("last_error"),
+  lastFailedAt: integer("last_failed_at"),
 });
 
 export const agentProfiles = sqliteTable("agent_profiles", {

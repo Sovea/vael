@@ -809,9 +809,23 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     continuity: ProviderSessionContinuity,
     emit: (...events: NormalizedRunEvent[]) => Promise<void>,
   ): Promise<void> {
-    const fallbackContext = ctx.request.forkFallbackContextMd?.trim()
+    let fallbackContext = ctx.request.forkFallbackContextMd?.trim()
       ? ctx.request.forkFallbackContextMd
       : null;
+    if (
+      !fallbackContext &&
+      (continuity === "fresh_after_resume" || continuity === "fresh_after_fork") &&
+      ctx.resolveFallbackContext
+    ) {
+      try {
+        const resolved = await ctx.resolveFallbackContext();
+        if (resolved?.trim()) {
+          fallbackContext = resolved;
+        }
+      } catch {
+        // Best-effort lazy handoff: fall back to deltaContextMd if the hub RPC is unavailable.
+      }
+    }
     // A fresh session after a rejected fork gets the prior context plus this turn's delta; after
     // a rejected resume the full handoff already covers the delta.
     const effectiveDeltaContext =

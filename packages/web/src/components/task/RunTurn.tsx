@@ -524,6 +524,7 @@ export const RunTurn = memo(function RunTurn({
   promptCatalog,
   canRetry,
   canEditFromHere,
+  isStopAndEdit = false,
   editBlockedByActiveRun = false,
   isEditingThisTurn = false,
   canSeekCounsel,
@@ -569,6 +570,7 @@ export const RunTurn = memo(function RunTurn({
   promptCatalog: PromptReferenceCatalog;
   canRetry: boolean;
   canEditFromHere: boolean;
+  isStopAndEdit?: boolean;
   editBlockedByActiveRun?: boolean;
   isEditingThisTurn?: boolean;
   canSeekCounsel?: boolean;
@@ -1246,10 +1248,18 @@ export const RunTurn = memo(function RunTurn({
                         className={styles.userTurnIconBtn}
                         disabled={!canEditFromHere}
                         title={
-                          canEditFromHere ? "Edit from here" : "Stop the current run before editing"
+                          isStopAndEdit
+                            ? "Stop and edit this message"
+                            : canEditFromHere
+                              ? "Edit from here"
+                              : "Stop the current run before editing"
                         }
                         aria-label={
-                          canEditFromHere ? "Edit from here" : "Stop the current run before editing"
+                          isStopAndEdit
+                            ? "Stop and edit this message"
+                            : canEditFromHere
+                              ? "Edit from here"
+                              : "Stop the current run before editing"
                         }
                         onClick={() => {
                           if (canEditFromHere) onEditFromHere(run);

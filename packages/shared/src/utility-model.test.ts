@@ -193,6 +193,20 @@ describe("selectUtilityModelCandidate", () => {
       "codex-acp:gpt-6-luna",
       "antigravity-acp:gemini-4-neon",
     ]);
+
+    // When preferredAgentId is specified and has a non-heavy model, prefer reusing that provider
+    // family over cold-spawning an unrelated agent CLI, while preserving failover order.
+    const rankedWithAffinity = rankUtilityModelCandidates(
+      agents,
+      { mode: "auto", nodeId: null, agentId: null, model: null },
+      "node_local",
+      "antigravity-acp",
+    );
+    expect(rankedWithAffinity.map((c) => `${c.agentId}:${c.model}`)).toEqual([
+      "antigravity-acp:gemini-4-neon",
+      "claude-acp:claude-haiku-4-5",
+      "codex-acp:gpt-6-luna",
+    ]);
   });
 });
 

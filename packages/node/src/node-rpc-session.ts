@@ -79,13 +79,17 @@ interface ManagedRunEntry {
   finishedAt: number | null;
 }
 
+export interface NodeDrainCompleteInfo {
+  restartOnExit: boolean;
+}
+
 export interface NodeRpcSessionOptions extends LocalNodeOptions {
   heartbeatIntervalMs?: number;
   hubLivenessTimeoutMs?: number;
   hubRequestTimeoutMs?: number;
   keepProcessAlive?: boolean;
   mcpBinPath?: string;
-  onDrainComplete?: () => void;
+  onDrainComplete?: (info: NodeDrainCompleteInfo) => void;
 }
 
 /**
@@ -102,7 +106,7 @@ export class NodeRpcSession {
   private readonly keepProcessAlive: boolean;
   private readonly mcpBinPath: string;
   private readonly dataDir: string;
-  private readonly onDrainComplete?: () => void;
+  private readonly onDrainComplete?: (info: NodeDrainCompleteInfo) => void;
   private readonly customSelfUpdateHandler?: (input: {
     targetVersion: string;
     registryUrl?: string;
@@ -123,6 +127,7 @@ export class NodeRpcSession {
   private lastHubActivityAt = Date.now();
   private draining = false;
   private exitWhenIdle = false;
+  private restartOnExit = false;
   private drainExitScheduled = false;
   private rpcSeq = 1;
   private readonly managedRuns = new Map<string, ManagedRunEntry>();
@@ -152,6 +157,18 @@ export class NodeRpcSession {
     this.onDrainComplete = options.onDrainComplete;
     this.customSelfUpdateHandler = options.onSelfUpdate;
     this.mcpBridge = new NodeMcpTunnelBridge((req) => this.proxyMcpRequestToHub(req));
+    this.localNode.setFallbackHandoffResolver(async (runId, dispatchId) => {
+      try {
+        const res = (await this.sendHubRequest(
+          "hub.getRunFallbackHandoff",
+          { runId, dispatchId },
+          15_000,
+        )) as { markdown?: string | null } | null;
+        return typeof res?.markdown === "string" ? res.markdown : null;
+      } catch {
+        return null;
+      }
+    });
     primeToolchainEnvIfStripped();
     this.unsubscribeTerminalEvents = this.localNode.subscribeTerminalEvents({
       onOutput: (event) => {
@@ -196,10 +213,13 @@ export class NodeRpcSession {
     return out;
   }
 
-  requestDrain(exitWhenIdle = false): NodeDrainResult {
+  requestDrain(exitWhenIdle = false, restartOnExit = false): NodeDrainResult {
     this.draining = true;
     if (exitWhenIdle) {
       this.exitWhenIdle = true;
+    }
+    if (restartOnExit) {
+      this.restartOnExit = true;
     }
     const activeRuns = this.getActiveRunCount();
     this.sendNotification("node.statusUpdate", {
@@ -486,9 +506,10 @@ export class NodeRpcSession {
       });
       return true;
     }
+    const restartOnExit = this.restartOnExit;
     const timer = setTimeout(() => {
       void this.dispose().finally(() => {
-        this.onDrainComplete?.();
+        this.onDrainComplete?.({ restartOnExit });
       });
     }, 50);
     timer.unref();
@@ -911,7 +932,7 @@ export class NodeRpcSession {
         return this.ackManagedRunEvents(params as NodeAckRunEventsRequest);
       case "node.drain": {
         const p = (params ?? {}) as NodeDrainRequest;
-        return this.requestDrain(Boolean(p.exitWhenIdle));
+        return this.requestDrain(Boolean(p.exitWhenIdle), Boolean(p.restartOnExit));
       }
       case "node.selfUpdate": {
         const parsed = NodeSelfUpdateRequestSchema.parse(params ?? {});

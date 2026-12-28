@@ -121,13 +121,23 @@ export type PushSender = (
   vapid: VapidKeyPair,
 ) => Promise<void>;
 
+const MAX_CONSECUTIVE_AUTH_PUSH_FAILURES = 3;
+const MAX_CONSECUTIVE_PUSH_FAILURES = 5;
+
 const defaultPushSender: PushSender = async (subscription, payloadJson, vapid) => {
+  const proxyUrl =
+    process.env.HTTPS_PROXY?.trim() ||
+    process.env.https_proxy?.trim() ||
+    process.env.HTTP_PROXY?.trim() ||
+    process.env.http_proxy?.trim() ||
+    undefined;
   await webpush.sendNotification(subscription, payloadJson, {
     vapidDetails: {
       subject: vapid.subject,
       publicKey: vapid.publicKey,
       privateKey: vapid.privateKey,
     },
+    ...(proxyUrl ? { proxy: proxyUrl } : {}),
     TTL: 60 * 60 * 12,
     urgency: "high",
   });
@@ -247,6 +257,8 @@ export class VaelPushService {
       deviceLabel: r.deviceLabel || "Browser device",
       createdAt: r.createdAt,
       lastSentAt: r.lastSentAt ?? null,
+      ...(r.consecutiveFailures > 0 ? { consecutiveFailures: r.consecutiveFailures } : {}),
+      ...(r.lastError ? { lastError: r.lastError } : {}),
     }));
 
     const subscribed = Boolean(
@@ -288,6 +300,9 @@ export class VaelPushService {
             auth: input.keys.auth,
             deviceLabel: label,
             userAgent: userAgent.slice(0, 240),
+            consecutiveFailures: 0,
+            lastError: null,
+            lastFailedAt: null,
             updatedAt: now,
           })
           .where(eq(pushSubscriptions.id, existing.id))
@@ -363,6 +378,7 @@ export class VaelPushService {
     let removed = 0;
     const sentIds: string[] = [];
     const staleIds: string[] = [];
+    const failedUpdates: Array<{ id: string; consecutiveFailures: number; lastError: string }> = [];
     const errors = new Set<string>();
 
     await Promise.all(
@@ -387,25 +403,61 @@ export class VaelPushService {
             staleIds.push(row.id);
             removed += 1;
           } else {
-            failed += 1;
-            errors.add(summarizePushError(err, statusCode));
-            this.logger.warn(
-              { err, subscriptionId: row.id, statusCode },
-              "Failed to deliver Web Push notification",
-            );
+            const summary = summarizePushError(err, statusCode);
+            const failures = (row.consecutiveFailures ?? 0) + 1;
+            const threshold =
+              statusCode === 401 || statusCode === 403
+                ? MAX_CONSECUTIVE_AUTH_PUSH_FAILURES
+                : MAX_CONSECUTIVE_PUSH_FAILURES;
+            errors.add(summary);
+            if (failures >= threshold) {
+              staleIds.push(row.id);
+              removed += 1;
+              this.logger.warn(
+                { err, subscriptionId: row.id, statusCode, failures },
+                "Removing Web Push subscription after repeated delivery failures",
+              );
+            } else {
+              failed += 1;
+              failedUpdates.push({ id: row.id, consecutiveFailures: failures, lastError: summary });
+              this.logger.warn(
+                { err, subscriptionId: row.id, statusCode, failures },
+                "Failed to deliver Web Push notification",
+              );
+            }
           }
         }
       }),
     );
 
-    if (this.sqlite.open && (sentIds.length > 0 || staleIds.length > 0)) {
+    if (
+      this.sqlite.open &&
+      (sentIds.length > 0 || staleIds.length > 0 || failedUpdates.length > 0)
+    ) {
       const now = Date.now();
       this.sqlite.transaction(() => {
         for (const id of sentIds) {
           this.db
             .update(pushSubscriptions)
-            .set({ lastSentAt: now })
+            .set({
+              lastSentAt: now,
+              consecutiveFailures: 0,
+              lastError: null,
+              lastFailedAt: null,
+            })
             .where(eq(pushSubscriptions.id, id))
+            .run();
+        }
+        for (const item of failedUpdates) {
+          this.db
+            .update(pushSubscriptions)
+            .set({
+              consecutiveFailures: item.consecutiveFailures,
+              lastError: item.lastError,
+              lastFailedAt: now,
+              updatedAt: now,
+            })
+            .where(eq(pushSubscriptions.id, item.id))
             .run();
         }
         for (const id of staleIds) {

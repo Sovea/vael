@@ -168,8 +168,8 @@ export class VaelNodeServer {
     return this.session.getManagedRunSummaries();
   }
 
-  requestDrain(exitWhenIdle = false): NodeDrainResult {
-    return this.session.requestDrain(exitWhenIdle);
+  requestDrain(exitWhenIdle = false, restartOnExit = false): NodeDrainResult {
+    return this.session.requestDrain(exitWhenIdle, restartOnExit);
   }
 
   private resolveAddressesSync(overrides?: {

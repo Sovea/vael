@@ -580,6 +580,25 @@ export class RunService extends ControlPlaneService {
     }
   }
 
+  /**
+   * Builds a budgeted full task handoff on demand when a node's `session/load` or `session/fork`
+   * falls back to a fresh provider session. Enforces the active `dispatchId` fence.
+   */
+  getRunFallbackHandoff(runId: string, dispatchId: string): string | null {
+    const run = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!run || run.currentDispatchId !== dispatchId) {
+      return null;
+    }
+    const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, run.taskId)).get();
+    if (!task) {
+      return null;
+    }
+    return (
+      this.services.prompts.buildFullHandoffForTask(run.taskId, task.title, run.id)?.markdown ??
+      null
+    );
+  }
+
   listProviderSessions(taskId: string): ProviderSessionRecord[] {
     return this.ctx.db
       .select()
@@ -867,8 +886,6 @@ export class RunService extends ControlPlaneService {
     let resumeProviderSessionId: string | null = null;
     let deltaContextMd: string | null = null;
     let handoffMeta: ProviderHandoffMetadata | null = null;
-    // Sent along with a resume so the node can seed a fresh session if the agent rejects it.
-    let resumeFallbackContextMd: string | null = null;
     const boundAttachments: Array<{ record: AttachmentRecord; storageRelPath: string }> = [];
 
     // Single-active invariant: never allow concurrent in-flight runs to collide on the same
@@ -926,9 +943,6 @@ export class RunService extends ControlPlaneService {
           deltaContextMd = delta.markdown;
           handoffMeta = delta.metadata;
         }
-        resumeFallbackContextMd =
-          this.services.prompts.buildFullHandoffForTask(taskId, task.title, runId)?.markdown ??
-          null;
       } else if (
         !input.parentRunId &&
         !internalOptions?.initialDeltaContextMd &&
@@ -987,7 +1001,7 @@ export class RunService extends ControlPlaneService {
         lastNodeEventSeq: 0,
         tokenUsageJson: null,
         createdAt: now,
-        startedAt: now,
+        startedAt: null,
         dispatchedAt: null,
         endedAt: null,
       })
@@ -1121,8 +1135,7 @@ export class RunService extends ControlPlaneService {
       deltaContextMd,
       forkFromSessionId: internalOptions?.forkFromSessionId ?? null,
       forkCursorId: internalOptions?.forkCursorId ?? null,
-      forkFallbackContextMd:
-        internalOptions?.forkFallbackContextMd ?? resumeFallbackContextMd ?? null,
+      forkFallbackContextMd: internalOptions?.forkFallbackContextMd ?? null,
       ...(internalOptions?.initialRepos && internalOptions.initialRepos.length > 0
         ? { initialRepos: internalOptions.initialRepos }
         : {}),
@@ -1361,9 +1374,14 @@ export class RunService extends ControlPlaneService {
       return;
     }
 
-    // Capture a non-polluting pre-turn Git snapshot for every top-level run so the user
-    // can time-travel ("Edit from here") and restore multi-repo workspace state later.
-    if (!input.parentRunId && !this.services.rewind.hasPreRunCheckpoint(runId)) {
+    // Capture a non-polluting pre-turn Git snapshot for every writable top-level run so the user
+    // can time-travel ("Edit from here") and restore multi-repo workspace state later. Read-only
+    // runs cannot modify code, so skipping their pre-run snapshot removes synchronous dispatch lag.
+    if (
+      !input.parentRunId &&
+      !effectiveReadOnly &&
+      !this.services.rewind.hasPreRunCheckpoint(runId)
+    ) {
       try {
         await this.services.rewind.captureTaskCheckpoint(taskId, runId, "pre_run", {
           shouldPersist: () => this.isDispatchCurrent(runId, dispatchId),
@@ -1571,6 +1589,19 @@ export class RunService extends ControlPlaneService {
       }),
     );
 
+    // Modern nodes advertising `run.lazy_fallback_handoff.v1` fetch full fallback handoff
+    // on demand only if `session/load` fails. Legacy nodes without that capability receive an
+    // eager fallback at delivery time (still without persisting the 48 KB blob in outbox_commands).
+    let effectiveForkFallbackContextMd = internalOptions?.forkFallbackContextMd ?? null;
+    if (
+      !effectiveForkFallbackContextMd &&
+      resumeProviderSessionId !== null &&
+      !this.services.nodes.hasNodeCapability(nodeId, "run.lazy_fallback_handoff.v1")
+    ) {
+      effectiveForkFallbackContextMd =
+        this.services.prompts.buildFullHandoffForTask(taskId, task.title, runId)?.markdown ?? null;
+    }
+
     const runRequest = {
       taskId,
       runId,
@@ -1587,7 +1618,7 @@ export class RunService extends ControlPlaneService {
       resumeProviderSessionId,
       forkFromSessionId: internalOptions?.forkFromSessionId ?? null,
       forkCursorId: internalOptions?.forkCursorId ?? null,
-      forkFallbackContextMd: internalOptions?.forkFallbackContextMd ?? null,
+      forkFallbackContextMd: effectiveForkFallbackContextMd,
       deltaContextMd,
       env,
       hostEnv,
@@ -1840,6 +1871,7 @@ export class RunService extends ControlPlaneService {
         this.ctx.uow.run((tx) => {
           const startedPatch = {
             providerSessionId: ev.providerSessionId,
+            startedAt: current.startedAt ?? now,
             ...(nodeEventSeq !== undefined ? { lastNodeEventSeq: nodeEventSeq } : {}),
           };
           if (canTransitionRun(current.status, "running")) {

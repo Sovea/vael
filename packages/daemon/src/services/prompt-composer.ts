@@ -235,9 +235,15 @@ export class PromptComposer extends ControlPlaneService {
 
   // --- Runs & Dual-Layer Provider Context Handoff ---
 
-  private enrichRunsWithAttachmentsForHandoff(taskRunRows: Array<typeof runs.$inferSelect>) {
+  private enrichRunsWithAttachmentsForHandoff(
+    taskRunRows: Array<typeof runs.$inferSelect>,
+    transcriptSubset?: ReadonlySet<string>,
+  ) {
     const attMap = this.services.attachments.getAttachmentsByRunIds(taskRunRows.map((r) => r.id));
-    const transcriptMap = this.ctx.getRunTranscriptJsonMap(taskRunRows);
+    const runsNeedingTranscript = transcriptSubset
+      ? taskRunRows.filter((r) => transcriptSubset.has(r.id))
+      : taskRunRows;
+    const transcriptMap = this.ctx.getRunTranscriptJsonMap(runsNeedingTranscript);
     return taskRunRows.map((r) => ({
       ...r,
       transcriptJson: transcriptMap.get(r.id) ?? r.transcriptJson,
@@ -251,7 +257,32 @@ export class PromptComposer extends ControlPlaneService {
     excludeRunId: string,
   ): BuiltProviderHandoff | null {
     const taskRunRows = this.ctx.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
-    const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(taskRunRows);
+    // Pre-filter to active top-level runs and only hydrate full transcripts for turn 1 + the
+    // most recent tail turns that can actually fit within the handoff character budget.
+    const candidateRuns = taskRunRows
+      .filter(
+        (r) =>
+          !r.parentRunId &&
+          !r.supersededByRewindId &&
+          r.id !== excludeRunId &&
+          r.status !== "starting" &&
+          r.status !== "running",
+      )
+      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+    const retriedIds = new Set<string>();
+    for (const r of candidateRuns) {
+      if (r.retriedFromRunId) retriedIds.add(r.retriedFromRunId);
+    }
+    const latestTopLevel = candidateRuns.filter((r) => !retriedIds.has(r.id));
+    const transcriptSubset = new Set<string>();
+    if (latestTopLevel[0]) {
+      transcriptSubset.add(latestTopLevel[0].id);
+    }
+    const MAX_HANDOFF_TRANSCRIPT_TAIL = 24;
+    for (const r of latestTopLevel.slice(-MAX_HANDOFF_TRANSCRIPT_TAIL)) {
+      transcriptSubset.add(r.id);
+    }
+    const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(latestTopLevel, transcriptSubset);
     const activeMounts = this.ctx.db
       .select()
       .from(taskRepos)

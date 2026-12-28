@@ -1,7 +1,9 @@
 import path from "node:path";
 import {
+  compactVaelDatabase,
   daemonConfigFilePath,
   loadAndValidateTlsMaterial,
+  openVaelDatabase,
   readDaemonConfig,
   readDaemonPidFile,
   readPersistedDaemonAuthToken,
@@ -494,5 +496,39 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
           );
         },
       );
+    });
+
+  daemonCmd
+    .command("compact")
+    .description(
+      `Compact ${BRAND.cli}.db (reclaim freelist pages, truncate legacy oversized tool events, scrub expired outbox payloads, enable incremental vacuum, and checkpoint WAL)`,
+    )
+    .option(
+      "--data-dir <dir>",
+      "Data directory",
+      readBrandEnv("DATA_DIR") ?? DEFAULT_DAEMON_DATA_DIR,
+    )
+    .option("--force", "Run full VACUUM even when fragmentation is below 20%", false)
+    .action(async (opts: { dataDir: string; force: boolean }) => {
+      const dbPath = path.join(path.resolve(opts.dataDir), `${BRAND.cli}.db`);
+      const handle = openVaelDatabase(dbPath);
+      try {
+        const result = compactVaelDatabase(handle.sqlite, { forceVacuum: opts.force });
+        const fmtMb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+        printOutput({ dbPath, ...result }, () => {
+          console.log(`Compacted ${dbPath}`);
+          console.log(
+            `  Size:      ${fmtMb(result.logicalBytesBefore)} -> ${fmtMb(result.logicalBytesAfter)}`,
+          );
+          console.log(
+            `  Freelist:  ${result.freelistPagesBefore} -> ${result.freelistPagesAfter} pages (auto_vacuum=${result.autoVacuumAfter})`,
+          );
+          console.log(
+            `  Cleaned:   ${result.compactedEvents} oversized events, ${result.scrubbedOutbox} outbox payloads scrubbed, ${result.deletedOutbox} expired outbox rows deleted`,
+          );
+        });
+      } finally {
+        handle.close();
+      }
     });
 }

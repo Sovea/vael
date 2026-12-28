@@ -215,12 +215,18 @@ async function runServeMode(
         updatedAt: Date.now(),
       });
     },
-    onDrainComplete: () => {
-      logger.info({ nodeId: resolvedNodeId }, `${BRAND.nodeBin} drain complete; exiting cleanly`);
+    onDrainComplete: ({ restartOnExit }) => {
+      // Exit code 75 (EX_TEMPFAIL) signals OS supervisors configured with Restart=on-failure
+      // (systemd) or KeepAlive.SuccessfulExit=false (launchd) to immediately start the updated node.
+      const exitCode = restartOnExit ? 75 : 0;
+      logger.info(
+        { nodeId: resolvedNodeId, restartOnExit, exitCode },
+        `${BRAND.nodeBin} drain complete; exiting`,
+      );
       void Promise.all([
         controlIpc?.close().catch(() => {}),
         removeNodePidFile(cli.dataDir, process.pid),
-      ]).finally(() => process.exit(0));
+      ]).finally(() => process.exit(exitCode));
     },
   });
 
@@ -377,12 +383,18 @@ async function main(): Promise<void> {
     enableMockAgent: cli.enableMockAgent,
     autoReconnect: true,
     keepProcessAlive: true,
-    onDrainComplete: () => {
-      logger.info({ nodeId: resolvedNodeId }, `${BRAND.nodeBin} drain complete; exiting cleanly`);
+    onDrainComplete: ({ restartOnExit }) => {
+      // Exit code 75 (EX_TEMPFAIL) signals OS supervisors configured with Restart=on-failure
+      // (systemd) or KeepAlive.SuccessfulExit=false (launchd) to immediately start the updated node.
+      const exitCode = restartOnExit ? 75 : 0;
+      logger.info(
+        { nodeId: resolvedNodeId, restartOnExit, exitCode },
+        `${BRAND.nodeBin} drain complete; exiting`,
+      );
       void Promise.all([
         controlIpc?.close().catch(() => {}),
         removeNodePidFile(cli.dataDir, process.pid),
-      ]).finally(() => process.exit(0));
+      ]).finally(() => process.exit(exitCode));
     },
   });
 

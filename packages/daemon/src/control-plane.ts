@@ -172,6 +172,7 @@ export class VaelControlPlane {
   private readonly initOptions: ControlPlaneOptions;
 
   private outboxTimer: ReturnType<typeof setInterval> | null = null;
+  private dbMaintenanceTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: ControlPlaneOptions) {
     this.initOptions = { ...options };
@@ -232,6 +233,20 @@ export class VaelControlPlane {
         (localExecutor.descriptor.agents.includes("mock") ||
           readBrandEnv("ENABLE_MOCK_AGENT") === "1");
       this.ctx.localNodeId = localExecutor.descriptor.id;
+      if (
+        "setFallbackHandoffResolver" in localExecutor &&
+        typeof localExecutor.setFallbackHandoffResolver === "function"
+      ) {
+        (
+          localExecutor as {
+            setFallbackHandoffResolver: (
+              fn: (runId: string, dispatchId: string) => string | null,
+            ) => void;
+          }
+        ).setFallbackHandoffResolver((runId, dispatchId) =>
+          this.getRunFallbackHandoff(runId, dispatchId),
+        );
+      }
       this.services.nodes.registerNodeExecutor(localExecutor);
     }
   }
@@ -242,6 +257,10 @@ export class VaelControlPlane {
 
   private get services(): ServiceRegistry {
     return this.ctx.services;
+  }
+
+  getRunFallbackHandoff(runId: string, dispatchId: string): string | null {
+    return this.services.runs.getRunFallbackHandoff(runId, dispatchId);
   }
 
   remapNodeId(fromNodeId: string, toNodeId: string): RemapNodeIdResult {
@@ -315,12 +334,29 @@ export class VaelControlPlane {
       }, this.ctx.outboxPollIntervalMs);
       this.outboxTimer.unref();
     }
+
+    if (!this.dbMaintenanceTimer) {
+      this.dbMaintenanceTimer = setInterval(() => {
+        if (!this.sqlite.open) return;
+        try {
+          this.sqlite.pragma("wal_checkpoint(PASSIVE)");
+          this.sqlite.pragma("incremental_vacuum(256)");
+        } catch {
+          // Best-effort background maintenance.
+        }
+      }, 15 * 60_000);
+      this.dbMaintenanceTimer.unref();
+    }
   }
 
   stop(): void {
     if (this.outboxTimer) {
       clearInterval(this.outboxTimer);
       this.outboxTimer = null;
+    }
+    if (this.dbMaintenanceTimer) {
+      clearInterval(this.dbMaintenanceTimer);
+      this.dbMaintenanceTimer = null;
     }
     this.services.titles.dispose();
     this.services.nodes.dispose();

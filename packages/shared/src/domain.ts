@@ -1278,6 +1278,8 @@ export const PushSubscriptionSummarySchema = z.object({
   deviceLabel: z.string(),
   createdAt: z.number().int(),
   lastSentAt: z.number().int().nullable(),
+  consecutiveFailures: z.number().int().nonnegative().optional(),
+  lastError: z.string().nullable().optional(),
 });
 export type PushSubscriptionSummary = z.infer<typeof PushSubscriptionSummarySchema>;
 

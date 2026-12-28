@@ -7,6 +7,7 @@ import pino, { type Logger } from "pino";
 import {
   events,
   openVaelDatabase,
+  processGroups,
   runJournal,
   runs,
   runTranscripts,
@@ -229,6 +230,13 @@ export class ControlPlaneContext {
       }
     }
     if (!isLiveRunStatus(to)) {
+      // Mark run-scoped agent process groups dead so historical PGIDs never accumulate as alive
+      // and risk targeting recycled PIDs during later task cleanup.
+      this.db
+        .update(processGroups)
+        .set({ alive: 0, endedAt: Date.now() })
+        .where(and(eq(processGroups.runId, run.id), eq(processGroups.alive, 1)))
+        .run();
       // The run's transcript is persisted with its settle/suspend patch: the journal is obsolete,
       // and so are `run.delta` events (only runs from before the run stream still have them).
       this.db.delete(runJournal).where(eq(runJournal.runId, run.id)).run();

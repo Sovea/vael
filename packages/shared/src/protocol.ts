@@ -1053,6 +1053,12 @@ export type NodeAckRunEventsRequest = z.infer<typeof NodeAckRunEventsRequestSche
 
 export const NodeDrainRequestSchema = z.object({
   exitWhenIdle: z.boolean().default(false),
+  /**
+   * When true alongside `exitWhenIdle`, the drained node exits with a restartable non-zero status
+   * code (75 / EX_TEMPFAIL) so OS service managers configured with `Restart=on-failure` (systemd)
+   * or `KeepAlive.SuccessfulExit=false` (launchd) automatically launch the updated process.
+   */
+  restartOnExit: z.boolean().default(false),
 });
 export type NodeDrainRequest = z.infer<typeof NodeDrainRequestSchema>;
 

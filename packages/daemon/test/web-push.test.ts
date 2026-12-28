@@ -281,5 +281,16 @@ describe("PWA & Self-Hosted Web Push (VAPID, subscriptions, event fan-out, and S
       removed: 0,
       errors: ["HTTP 403 (BadJwtToken)"],
     });
+
+    // Repeated consecutive 403 failures automatically prune the permanently broken subscription
+    await upgradedCp.sendTestPush();
+    const thirdRes = await upgradedCp.sendTestPush();
+    expect(thirdRes).toEqual({
+      sent: 0,
+      failed: 0,
+      removed: 1,
+      errors: ["HTTP 403 (BadJwtToken)"],
+    });
+    expect(upgradedCp.getPushStatus().subscriptionCount).toBe(0);
   });
 });

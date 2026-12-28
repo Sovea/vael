@@ -1059,13 +1059,23 @@ export function TaskDetailView({
 
   const handleStartEditFromHere = useCallback(
     (run: RunRecord) => {
-      if (activeRun) return;
+      const stoppingCurrentRun = Boolean(
+        activeRun && activeRun.id === run.id && !isOptimisticRunId(run.id),
+      );
+      if (activeRun && !stoppingCurrentRun) return;
       setRewindError(null);
       setPendingRewindConfirm(null);
-      setEditingTurn({ run, preview: null, loadingPreview: true });
+      const editableRun: RunRecord = stoppingCurrentRun ? { ...run, status: "cancelled" } : run;
+      setEditingTurn({ run: editableRun, preview: null, loadingPreview: true });
       setPrefillPrompt(run.prompt);
       setPrefillAttachments(run.attachments ?? []);
-      void loadRunRewindPreview(run.id)
+      const startPreview = async () => {
+        if (stoppingCurrentRun) {
+          await vaelApi.cancelRun(run.id);
+        }
+        return loadRunRewindPreview(run.id);
+      };
+      void startPreview()
         .then((preview) => {
           setEditingTurn((curr) =>
             curr && curr.run.id === run.id ? { ...curr, preview, loadingPreview: false } : curr,
@@ -2395,8 +2405,14 @@ export function TaskDetailView({
             mountedSlugs={activeMountSlugs}
             promptCatalog={promptCatalog}
             canRetry={!isClosed && !activeRun}
-            canEditFromHere={!isClosed && !activeRun}
-            editBlockedByActiveRun={!isClosed && Boolean(activeRun)}
+            canEditFromHere={
+              !isClosed && (!activeRun || (activeRun.id === run.id && !isOptimisticRunId(run.id)))
+            }
+            isStopAndEdit={
+              !isClosed &&
+              Boolean(activeRun && activeRun.id === run.id && !isOptimisticRunId(run.id))
+            }
+            editBlockedByActiveRun={!isClosed && Boolean(activeRun && activeRun.id !== run.id)}
             isEditingThisTurn={isEditingThisTurn}
             canSeekCounsel={counselableRunId === run.id}
             seekingCounsel={seekingOnRunId === run.id}

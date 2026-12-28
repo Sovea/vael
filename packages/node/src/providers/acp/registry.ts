@@ -559,6 +559,29 @@ export class AcpRegistryManager {
     return path.join(this.npmDir, agentId, version);
   }
 
+  /**
+   * Best-effort cleanup of older version directories for an agent after a newer version
+   * has been installed and verified. Failures (e.g. a binary currently in use on Windows)
+   * are ignored so installation never fails due to cleanup.
+   */
+  private async pruneOldInstalledVersions(
+    rootDir: string,
+    agentId: string,
+    keepVersion: string,
+  ): Promise<void> {
+    const agentRoot = path.join(rootDir, agentId);
+    let entries: string[];
+    try {
+      entries = await readdir(agentRoot);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry === keepVersion) continue;
+      await rm(path.join(agentRoot, entry), { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   private async readVerifiedNpmMarker(installDir: string): Promise<ManagedNpmInstallMarker | null> {
     const markerPath = path.join(installDir, MANAGED_NPM_MARKER_FILE);
     try {
@@ -1019,6 +1042,7 @@ export class AcpRegistryManager {
             "utf8",
           );
           await purgeNpxCacheForPackage(pkgSpec).catch(() => {});
+          await this.pruneOldInstalledVersions(this.npmDir, agentId, record.version);
 
           onProgress?.({
             agentId,
@@ -1437,6 +1461,8 @@ export class AcpRegistryManager {
       }
       await makeExecutable(binaryPath);
     }
+
+    await this.pruneOldInstalledVersions(this.binDir, agentId, record.version);
 
     return {
       agentId,

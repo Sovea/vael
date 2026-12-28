@@ -122,6 +122,7 @@ export class TaskTitleService extends ControlPlaneService {
     prompt: string,
     options?: {
       preferredNodeId?: string | null;
+      preferredAgentId?: string | null;
       timeoutMs?: number;
       maxOutputChars?: number;
       signal?: AbortSignal;
@@ -138,6 +139,7 @@ export class TaskTitleService extends ControlPlaneService {
       caps.readyAgents,
       settings.utilityModel,
       options?.preferredNodeId,
+      options?.preferredAgentId,
     ).filter((candidate) => Boolean(this.ctx.executors.get(candidate.nodeId)?.completeText));
     if (ranked.length === 0) return null;
 
@@ -320,6 +322,7 @@ export class TaskTitleService extends ControlPlaneService {
 
       const completion = await this.completeUtilityText(prompt, {
         preferredNodeId: task.preferredNodeId,
+        preferredAgentId: origin.preferredAgentId ?? task.defaultAgentId,
         validate: (text) => parseTaskTitleResponse(text, "initial").action !== "invalid",
       });
       if (!completion) {
@@ -342,6 +345,7 @@ export class TaskTitleService extends ControlPlaneService {
         nextTitle: parsed.title,
         expectedVersion: task.titleVersion,
         contextHash: origin.hash,
+        originLocked: origin.windowClosed,
         allowOverwriteUser: true,
       });
 
@@ -349,13 +353,18 @@ export class TaskTitleService extends ControlPlaneService {
     });
   }
 
-  private collectTaskTitleSnapshots(task: typeof tasks.$inferSelect): {
+  private collectTaskTitleSnapshots(
+    task: typeof tasks.$inferSelect,
+    scope: "origin" | "full" = "full",
+  ): {
     origin: {
       turns: TaskTitlePromptTurn[];
       mountedRepos: string[];
       settledUserTurnCount: number;
       hasAssistantOutcome: boolean;
+      windowClosed: boolean;
       hash: string;
+      preferredAgentId: string | null;
     };
     full: {
       turns: TaskTitlePromptTurn[];
@@ -380,6 +389,33 @@ export class TaskTitleService extends ControlPlaneService {
       .all()
       .filter((r) => !isSideRunTrigger(r.triggerKind));
 
+    const latestRunAgentId = runRows[runRows.length - 1]?.agentId ?? task.defaultAgentId ?? null;
+
+    // When only evaluating the origin window, stop collecting runs as soon as we have moved past
+    // the first ORIGIN_WINDOW_TURNS settled user turns (plus any continuation directly following
+    // the closing origin turn), so long 50-100 turn tasks never load or parse all transcripts.
+    let runsForTranscript: Array<typeof runs.$inferSelect> = runRows;
+    let totalSettledUserTurns = 0;
+    if (scope === "origin") {
+      const originSlice: Array<typeof runs.$inferSelect> = [];
+      let settledUsersSeen = 0;
+      for (const run of runRows) {
+        if (run.triggerKind === "user" && isSettledRunStatus(run.status)) {
+          totalSettledUserTurns += 1;
+          if (settledUsersSeen < ORIGIN_WINDOW_TURNS) {
+            settledUsersSeen += 1;
+            originSlice.push(run);
+          } else {
+            // Past the origin window; stop adding runs to transcript hydration.
+            settledUsersSeen += 1;
+          }
+        } else if (settledUsersSeen <= ORIGIN_WINDOW_TURNS) {
+          originSlice.push(run);
+        }
+      }
+      runsForTranscript = originSlice;
+    }
+
     const attRows = this.ctx.db
       .select({ runId: attachments.runId, name: attachments.name })
       .from(attachments)
@@ -398,14 +434,14 @@ export class TaskTitleService extends ControlPlaneService {
       }
     }
 
-    const transcriptMap = this.ctx.getRunTranscriptJsonMap(runRows);
+    const transcriptMap = this.ctx.getRunTranscriptJsonMap(runsForTranscript);
     const settledUserEntries: Array<{
       run: typeof runs.$inferSelect;
       turn: TaskTitlePromptTurn;
     }> = [];
     let firstDraftUserTurn: TaskTitlePromptTurn | null = null;
 
-    for (const run of runRows) {
+    for (const run of runsForTranscript) {
       const transcript = parseTranscript(transcriptMap.get(run.id) ?? run.transcriptJson);
       const assistantText = transcript
         ? extractFinalAssistantText(transcript).trim()
@@ -480,9 +516,12 @@ export class TaskTitleService extends ControlPlaneService {
       origin: {
         turns: originTurns,
         mountedRepos: originRepos,
-        settledUserTurnCount: settledUserEntries.length,
+        settledUserTurnCount:
+          scope === "origin" ? totalSettledUserTurns : settledUserEntries.length,
         hasAssistantOutcome: originTurns.some((t) => Boolean(t.assistantSummary)),
+        windowClosed: windowClosedAt !== null,
         hash: hashTitleSnapshot(originRepos, originTurns),
+        preferredAgentId: latestRunAgentId,
       },
       full: {
         turns: fullTurns,
@@ -505,11 +544,20 @@ export class TaskTitleService extends ControlPlaneService {
       if (isClosedTaskStatus(task.status)) return;
       const source = (task.titleSource as TaskTitleSource) || "heuristic";
       if (source === "user") return;
+      // O(1) short-circuit: once the 2-turn origin window has closed and been hashed for an
+      // auto-titled task, subsequent turns never alter the origin snapshot unless a rewind
+      // explicitly clears `titleOriginLocked`.
+      if (source === "auto" && task.titleOriginLocked === 1 && trigger !== "rewind") {
+        return;
+      }
 
-      const { origin } = this.collectTaskTitleSnapshots(task);
+      const { origin } = this.collectTaskTitleSnapshots(task, "origin");
       if (origin.turns.length === 0) return;
 
       if (source === "auto" && task.titleContextHash === origin.hash) {
+        if (origin.windowClosed && task.titleOriginLocked !== 1) {
+          this.recordContextHashInTx(taskId, task.titleVersion, origin.hash, true);
+        }
         return;
       }
 
@@ -540,6 +588,7 @@ export class TaskTitleService extends ControlPlaneService {
       try {
         completion = await this.completeUtilityText(prompt, {
           preferredNodeId: task.preferredNodeId,
+          preferredAgentId: origin.preferredAgentId ?? task.defaultAgentId,
           validate: (text) => parseTaskTitleResponse(text, promptMode).action !== "invalid",
         });
       } catch (err) {
@@ -555,7 +604,7 @@ export class TaskTitleService extends ControlPlaneService {
       if (parsed.action === "invalid") return;
 
       if (parsed.action === "keep" || parsed.title === task.title) {
-        this.recordContextHashInTx(taskId, expectedVersion, origin.hash);
+        this.recordContextHashInTx(taskId, expectedVersion, origin.hash, origin.windowClosed);
         return;
       }
 
@@ -564,6 +613,7 @@ export class TaskTitleService extends ControlPlaneService {
         nextTitle: parsed.title,
         expectedVersion,
         contextHash: origin.hash,
+        originLocked: origin.windowClosed,
         allowOverwriteUser: false,
       });
     });
@@ -573,11 +623,15 @@ export class TaskTitleService extends ControlPlaneService {
     taskId: string,
     expectedVersion: number,
     contextHash: string,
+    originLocked: boolean,
   ): void {
     this.ctx.uow.run(() => {
       this.ctx.db
         .update(tasks)
-        .set({ titleContextHash: contextHash })
+        .set({
+          titleContextHash: contextHash,
+          titleOriginLocked: originLocked ? 1 : 0,
+        })
         .where(
           and(
             eq(tasks.id, taskId),
@@ -598,6 +652,7 @@ export class TaskTitleService extends ControlPlaneService {
     nextTitle: string;
     expectedVersion: number;
     contextHash: string;
+    originLocked: boolean;
     allowOverwriteUser: boolean;
   }): boolean {
     const now = Date.now();
@@ -623,6 +678,7 @@ export class TaskTitleService extends ControlPlaneService {
           titleSource: "auto",
           titleVersion: nextVersion,
           titleContextHash: input.contextHash,
+          titleOriginLocked: input.originLocked ? 1 : 0,
         })
         .where(whereClause)
         .run();

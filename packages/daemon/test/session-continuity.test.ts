@@ -58,7 +58,7 @@ describe("Provider session continuity", () => {
     expect(await start("third turn")).toBeNull();
   });
 
-  it("sends a full handoff with resumed runs and records a fresh-session fallback", async () => {
+  it("resolves fallback handoff lazily on demand for resumed runs and records a fresh-session fallback", async () => {
     const task = await cp.createTask({ title: "Continuity", defaultAgentId: "mock" });
     const runInput = {
       agentId: "mock",
@@ -76,18 +76,28 @@ describe("Provider session continuity", () => {
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
+    let observedLazyFallback: string | null = null;
     mockAdapter.setHandler(async (ctx) => {
+      // Modern nodes advertising `run.lazy_fallback_handoff.v1` do not receive eager 48 KB
+      // handoffs on normal resumes; instead they pull the handoff lazily only on session/load failure.
+      expect(ctx.request.forkFallbackContextMd).toBeNull();
+      observedLazyFallback = ctx.resolveFallbackContext ? await ctx.resolveFallbackContext() : null;
       await held;
       await ctx.onEvent({ kind: "finished", stopReason: "end_turn" });
     });
     const second = await cp.startRun(task.id, { ...runInput, prompt: "second turn" });
     expect(second.providerSessionId).not.toBeNull();
-    const fallback = startPayload(second.id).forkFallbackContextMd;
-    expect(typeof fallback).toBe("string");
-    expect(String(fallback)).toContain("first turn");
+    // Outbox stays lightweight (zero 48 KB fallback payload persisted on normal resume)
+    expect(startPayload(second.id).forkFallbackContextMd).toBeNull();
+
+    const running = cp.getRun(second.id);
+    // On-demand hub RPC returns full handoff for the active dispatch and rejects stale dispatches
+    const onDemand = cp.getRunFallbackHandoff(second.id, running.currentDispatchId ?? "");
+    expect(typeof onDemand).toBe("string");
+    expect(String(onDemand)).toContain("first turn");
+    expect(cp.getRunFallbackHandoff(second.id, "dsp_stale_fence")).toBeNull();
 
     // The node reports that the agent rejected the resume and a fresh session was started.
-    const running = cp.getRun(second.id);
     await cp.handleNodeRunEvent("node_local", second.id, running.currentDispatchId ?? "", {
       kind: "started",
       providerSessionId: "sess_fresh",
@@ -96,6 +106,7 @@ describe("Provider session continuity", () => {
     });
     release();
     await cp.waitForRun(second.id);
+    expect(String(observedLazyFallback)).toContain("first turn");
 
     const fallbackEvent = cp
       .listEvents({ runId: second.id, limit: 50 })

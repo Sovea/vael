@@ -99,6 +99,35 @@ function systemctl(action, unit) {
   execFileSync("systemctl", ["--user", action, unit], { stdio: "inherit" });
 }
 
+async function resolveLocalNodeId(hubUrl) {
+  try {
+    const res = await fetch(`${hubUrl}/api/nodes`, { headers: { Accept: "application/json" } });
+    if (!res.ok) return "node_local";
+    const data = await res.json();
+    const nodes = Array.isArray(data?.nodes) ? data.nodes : [];
+    const online = nodes.filter((n) => n && n.status === "online");
+    const taggedLocal = online.find((n) => Array.isArray(n.tags) && n.tags.includes("local"));
+    if (taggedLocal?.id) return taggedLocal.id;
+    const legacyLocal = online.find((n) => n.id === "node_local");
+    if (legacyLocal?.id) return legacyLocal.id;
+    if (online.length === 1 && online[0]?.id) return online[0].id;
+  } catch {
+    // Fall back to legacy default when discovery fails.
+  }
+  return "node_local";
+}
+
+function getSystemdRestartPolicy(unit) {
+  try {
+    return execFileSync("systemctl", ["--user", "show", "-p", "Restart", "--value", unit], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return "";
+  }
+}
+
 function isUnitEnabledOrActive(unit) {
   try {
     const out = execFileSync("systemctl", ["--user", "is-active", unit], {
@@ -185,29 +214,44 @@ async function main() {
       );
       systemctl("restart", nodeService);
     } else {
+      const localNodeId = await resolveLocalNodeId(hubUrl);
+      const restartPolicy = getSystemdRestartPolicy(nodeService);
+      const needsExplicitStartAfterDrain =
+        restartPolicy === "on-failure" || restartPolicy === "no" || restartPolicy === "";
       console.log(
-        `${tag} ${activeRuns} active run(s) in flight on node_local — initiating graceful drain (exitWhenIdle=true).`,
+        `${tag} ${activeRuns} active run(s) in flight on ${localNodeId} — initiating graceful drain (exitWhenIdle=true, restartOnExit=true).`,
       );
-      const res = await fetch(`${hubUrl}/api/nodes/node_local/drain`, {
+      const res = await fetch(`${hubUrl}/api/nodes/${encodeURIComponent(localNodeId)}/drain`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ exitWhenIdle: true }),
+        body: JSON.stringify({ exitWhenIdle: true, restartOnExit: true }),
       });
       if (!res.ok) {
-        throw new Error(`Failed to drain node_local: HTTP ${res.status}`);
+        throw new Error(`Failed to drain ${localNodeId}: HTTP ${res.status}`);
       }
       const payload = await res.json();
       console.log(
-        `${tag} node_local is draining (activeRuns=${payload.result?.activeRuns ?? activeRuns}). ` +
-          `systemd will automatically start the updated ${brand.nodeBin} as soon as active runs complete.`,
+        `${tag} ${localNodeId} is draining (activeRuns=${payload.result?.activeRuns ?? activeRuns}).`,
       );
-      if (waitForDrain) {
-        console.log(`${tag} Waiting for node_local to drain and reconnect...`);
+      if (waitForDrain || needsExplicitStartAfterDrain) {
+        if (needsExplicitStartAfterDrain && !waitForDrain) {
+          console.log(
+            `${tag} ${nodeService} uses Restart=${restartPolicy || "default"} — waiting for drain to complete so it can be restarted cleanly...`,
+          );
+        } else {
+          console.log(`${tag} Waiting for ${localNodeId} to drain and reconnect...`);
+        }
         const deadline = Date.now() + 10 * 60 * 1000;
         while (Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 1_500));
+          if (needsExplicitStartAfterDrain && !isUnitEnabledOrActive(nodeService)) {
+            console.log(
+              `${tag} ${localNodeId} drained and exited; starting updated ${nodeService}...`,
+            );
+            systemctl("start", nodeService);
+          }
           const h = await fetchHealth(hubUrl);
-          if (h && h.activeRuns === 0 && h.onlineNodes > 0) {
+          if (h && h.activeRuns === 0 && h.onlineNodes > 0 && isUnitEnabledOrActive(nodeService)) {
             console.log(`${tag} Updated ${brand.nodeBin} is online and ready.`);
             break;
           }

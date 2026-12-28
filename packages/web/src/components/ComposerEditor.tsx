@@ -676,6 +676,19 @@ function ComposerBridgePlugin({
     });
   }, [editor, catalogRef]);
 
+  // Guard against Safari/WebKit firing `compositionend` just before the confirming `keydown(Enter)`
+  const lastCompositionEndAtRef = useRef(0);
+
+  useEffect(() => {
+    const onCompositionEnd = () => {
+      lastCompositionEndAtRef.current = Date.now();
+    };
+    return editor.registerRootListener((rootElement, prevRootElement) => {
+      prevRootElement?.removeEventListener("compositionend", onCompositionEnd);
+      rootElement?.addEventListener("compositionend", onCompositionEnd);
+    });
+  }, [editor]);
+
   // Trigger detection on selection changes & blur
   useEffect(() => {
     const unregisterSelection = editor.registerCommand(
@@ -734,7 +747,14 @@ function ComposerBridgePlugin({
     const unregisterEnter = editor.registerCommand(
       KEY_ENTER_COMMAND,
       (event: KeyboardEvent | null) => {
-        if (event?.isComposing || editor.isComposing()) return false;
+        if (
+          event?.isComposing ||
+          editor.isComposing() ||
+          event?.keyCode === 229 ||
+          Date.now() - lastCompositionEndAtRef.current < 100
+        ) {
+          return false;
+        }
         if (triggerOpenRef.current) {
           event?.preventDefault();
           onTriggerNav("confirm");

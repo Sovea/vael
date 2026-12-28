@@ -1039,6 +1039,38 @@ export class VaelServer {
         return;
       }
 
+      if (req.method === "hub.getRunFallbackHandoff") {
+        try {
+          if (!remoteExecutor) {
+            throw new VaelError(
+              "UNAUTHORIZED",
+              "Node must register before requesting run fallback handoff",
+            );
+          }
+          const p = (req.params ?? {}) as { runId?: unknown; dispatchId?: unknown };
+          if (typeof p.runId !== "string" || typeof p.dispatchId !== "string") {
+            throw new VaelError(
+              "VALIDATION_ERROR",
+              "hub.getRunFallbackHandoff requires runId and dispatchId strings",
+            );
+          }
+          const markdown = this.controlPlane.getRunFallbackHandoff(p.runId, p.dispatchId);
+          ws.send(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { markdown } }));
+        } catch (err) {
+          ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: req.id,
+              error: {
+                code: isVaelError(err) ? err.rpcCode : -32603,
+                message: err instanceof Error ? err.message : String(err),
+              },
+            }),
+          );
+        }
+        return;
+      }
+
       if (req.method === "node.register") {
         try {
           const p = req.params as {
@@ -1519,26 +1551,42 @@ export class VaelServer {
     this.unsubscribeTransient?.();
     this.unsubscribeTransient = null;
 
-    // Close with 1012 (Service Restart) so Web clients & vael-node reconnect swiftly
-    for (const client of this.wsClients) {
-      client.close(1012, "Service Restart");
+    // Close with 1012 (Service Restart) so Web clients & vael-node reconnect swiftly.
+    const activeSockets = [...this.wsClients, ...this.wsNodes, ...this.wsTerminals];
+    for (const socket of activeSockets) {
+      try {
+        socket.close(1012, "Service Restart");
+      } catch {
+        // Ignore already-closed sockets during shutdown.
+      }
     }
     this.wsClients.clear();
-
-    for (const nodeWs of this.wsNodes) {
-      nodeWs.close(1012, "Service Restart");
-    }
     this.wsNodes.clear();
     this.wsNodeById.clear();
-
-    for (const termWs of this.wsTerminals) {
-      termWs.close(1012, "Service Restart");
-    }
     this.wsTerminals.clear();
 
+    const SHUTDOWN_FORCE_CLOSE_MS = 2_000;
+
     if (this.wss) {
-      await new Promise<void>((resolve) => this.wss?.close(() => resolve()));
+      const wss = this.wss;
       this.wss = null;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          for (const socket of activeSockets) {
+            try {
+              socket.terminate();
+            } catch {
+              // Ignore sockets that already terminated.
+            }
+          }
+          resolve();
+        }, SHUTDOWN_FORCE_CLOSE_MS);
+        timer.unref();
+        wss.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
     }
 
     if (this.httpServer) {
@@ -1555,9 +1603,23 @@ export class VaelServer {
       if ("closeIdleConnections" in srv && typeof srv.closeIdleConnections === "function") {
         srv.closeIdleConnections();
       }
-      await new Promise<void>((resolve, reject) =>
-        srv.close((err) => (err ? reject(err) : resolve())),
-      );
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if ("closeAllConnections" in srv && typeof srv.closeAllConnections === "function") {
+            srv.closeAllConnections();
+          }
+          resolve();
+        }, SHUTDOWN_FORCE_CLOSE_MS);
+        timer.unref();
+        srv.close((err) => {
+          clearTimeout(timer);
+          if (err) {
+            reject(err);
+          } else {
+            resolve();
+          }
+        });
+      });
     }
 
     this.controlPlane.stop();
