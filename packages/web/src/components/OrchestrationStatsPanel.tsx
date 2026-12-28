@@ -1,8 +1,8 @@
-import type { OrchestratorStats } from "@vael/shared";
+import { useT } from "@vael/i18n/react";
+import type { OrchestratorStats, RunRoutingSource } from "@vael/shared";
 import { BarChart3 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
-import { ROUTING_SOURCE_LABELS } from "../lib/routing.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/orchestrator.module.css";
 import { resolveModelDisplayName } from "./ThinkingEffortSlider.js";
@@ -21,6 +21,7 @@ function ratioPercent(part: number, whole: number): number {
 
 /** Routing activity panel showing model selection sources, reviews, counsel, and lead delegations. */
 export function OrchestrationStatsPanel({ refreshKey = "" }: { refreshKey?: string }) {
+  const { t } = useT();
   const [stats, setStats] = useState<OrchestratorStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -48,33 +49,53 @@ export function OrchestrationStatsPanel({ refreshKey = "" }: { refreshKey?: stri
     };
   }, [refreshKey]);
 
+  function routingSourceLabel(source: RunRoutingSource): string {
+    switch (source) {
+      case "user_selected":
+        return t("fleet.stats.source.user_selected");
+      case "user_preset":
+        return t("fleet.stats.source.user_preset");
+      case "lead_explicit":
+        return t("fleet.stats.source.lead_explicit");
+      case "lead_preset":
+        return t("fleet.stats.source.lead_preset");
+      case "inherited":
+        return t("fleet.stats.source.inherited");
+      case "resume":
+        return t("fleet.stats.source.resume");
+      case "policy_review":
+        return t("fleet.stats.source.policy_review");
+      case "legacy":
+        return t("fleet.stats.source.legacy");
+    }
+  }
+
   return (
     <div className={styles.panelBox}>
       <div className={styles.panelHead}>
         <span className={styles.panelTitle}>
           <BarChart3 size={14} color="var(--text-muted)" />
-          Routing activity
+          {t("fleet.stats.title")}
         </span>
-        <span className={styles.statHeadingMeta}>Last {WINDOW_DAYS} days</span>
+        <span className={styles.statHeadingMeta}>
+          {t("fleet.stats.windowDays", { days: WINDOW_DAYS })}
+        </span>
       </div>
 
       <div className={styles.statsBody}>
         {loading && !stats ? (
-          <span className={styles.statMuted}>Loading routing activity…</span>
+          <span className={styles.statMuted}>{t("fleet.stats.loading")}</span>
         ) : error ? (
           <span className={styles.statMuted}>{error}</span>
         ) : !stats || stats.totalRuns === 0 ? (
-          <span className={styles.statMuted}>
-            No runs recorded in the last {WINDOW_DAYS} days. Activity will appear here as Lead
-            sessions delegate, run automatic reviews, or seek counsel.
-          </span>
+          <span className={styles.statMuted}>{t("fleet.stats.empty", { days: WINDOW_DAYS })}</span>
         ) : (
           <>
             <div className={styles.statGroup}>
               <div className={styles.statHeading}>
-                <span>Who chose the model</span>
+                <span>{t("fleet.stats.whoChoseModel")}</span>
                 <span className={styles.statHeadingMeta}>
-                  {stats.totalRuns} run{stats.totalRuns === 1 ? "" : "s"}
+                  {t("common.units.runs", { count: stats.totalRuns })}
                 </span>
               </div>
               {stats.bySource.map((entry) => {
@@ -88,7 +109,7 @@ export function OrchestrationStatsPanel({ refreshKey = "" }: { refreshKey?: stri
                 return (
                   <div key={entry.source} className={styles.statBarRow}>
                     <div className={styles.statRow}>
-                      <span>{ROUTING_SOURCE_LABELS[entry.source]}</span>
+                      <span>{routingSourceLabel(entry.source)}</span>
                       <span className={styles.statRowVal}>
                         {entry.runs} ({formatPercent(entry.runs, stats.totalRuns)})
                       </span>
@@ -107,40 +128,56 @@ export function OrchestrationStatsPanel({ refreshKey = "" }: { refreshKey?: stri
 
             <div className={styles.statGroup}>
               <div className={styles.statHeading}>
-                <span>Automatic reviews</span>
+                <span>{t("fleet.stats.autoReviews")}</span>
                 {stats.reviews.total > 0 && (
                   <span className={styles.statHeadingMeta}>
-                    {stats.reviews.crossFamily}/{stats.reviews.total} cross-family
+                    {t("fleet.stats.crossFamilyRatio", {
+                      crossFamily: stats.reviews.crossFamily,
+                      total: stats.reviews.total,
+                    })}
                   </span>
                 )}
               </div>
               {stats.reviews.total === 0 ? (
-                <span className={styles.statMuted}>No automatic reviews yet.</span>
+                <span className={styles.statMuted}>{t("fleet.stats.noReviews")}</span>
               ) : (
                 <>
                   <div className={styles.statRow}>
-                    <span>Verdicts</span>
+                    <span>{t("fleet.stats.verdicts")}</span>
                     <span className={styles.statRowVal}>
-                      {stats.reviews.byVerdict.clean} clean, {stats.reviews.byVerdict.issues}{" "}
-                      issues, {stats.reviews.byVerdict.blocking} blocking
                       {stats.reviews.byVerdict.unknown > 0
-                        ? `, ${stats.reviews.byVerdict.unknown} unspecified`
-                        : ""}
+                        ? t("fleet.stats.verdictsSummaryWithUnknown", {
+                            clean: stats.reviews.byVerdict.clean,
+                            issues: stats.reviews.byVerdict.issues,
+                            blocking: stats.reviews.byVerdict.blocking,
+                            unknown: stats.reviews.byVerdict.unknown,
+                          })
+                        : t("fleet.stats.verdictsSummary", {
+                            clean: stats.reviews.byVerdict.clean,
+                            issues: stats.reviews.byVerdict.issues,
+                            blocking: stats.reviews.byVerdict.blocking,
+                          })}
                     </span>
                   </div>
                   <div className={styles.statRow}>
-                    <span>Findings handed to Lead</span>
+                    <span>{t("fleet.stats.findingsHanded")}</span>
                     <span className={styles.statRowVal}>
-                      {stats.reviews.handed}/{stats.reviews.withFindings} (
-                      {formatPercent(stats.reviews.handed, stats.reviews.withFindings)}),{" "}
-                      {stats.reviews.dismissed} dismissed
+                      {t("fleet.stats.findingsHandedValue", {
+                        handed: stats.reviews.handed,
+                        total: stats.reviews.withFindings,
+                        percent: formatPercent(stats.reviews.handed, stats.reviews.withFindings),
+                        dismissed: stats.reviews.dismissed,
+                      })}
                     </span>
                   </div>
                   {(stats.reviews.failed > 0 || stats.reviews.running > 0) && (
                     <div className={styles.statRow}>
-                      <span>In flight / failed</span>
+                      <span>{t("fleet.stats.inFlightFailed")}</span>
                       <span className={styles.statRowVal}>
-                        {stats.reviews.running} running, {stats.reviews.failed} failed
+                        {t("fleet.stats.inFlightFailedValue", {
+                          running: stats.reviews.running,
+                          failed: stats.reviews.failed,
+                        })}
                       </span>
                     </div>
                   )}
@@ -151,33 +188,42 @@ export function OrchestrationStatsPanel({ refreshKey = "" }: { refreshKey?: stri
             {stats.counsel && (
               <div className={styles.statGroup}>
                 <div className={styles.statHeading}>
-                  <span>Counsel</span>
+                  <span>{t("fleet.stats.counsel")}</span>
                   {stats.counsel.total > 0 && (
                     <span className={styles.statHeadingMeta}>
-                      {stats.counsel.weighed}/{stats.counsel.total} weighed
+                      {t("fleet.stats.counselWeighed", {
+                        weighed: stats.counsel.weighed,
+                        total: stats.counsel.total,
+                      })}
                     </span>
                   )}
                 </div>
                 {stats.counsel.total === 0 ? (
-                  <span className={styles.statMuted}>No counsel sought yet.</span>
+                  <span className={styles.statMuted}>{t("fleet.stats.noCounsel")}</span>
                 ) : (
                   <>
                     <div className={styles.statRow}>
-                      <span>Dismissed</span>
+                      <span>{t("fleet.stats.dismissed")}</span>
                       <span className={styles.statRowVal}>
                         {stats.counsel.dismissed} (
                         {formatPercent(stats.counsel.dismissed, stats.counsel.total)})
                       </span>
                     </div>
                     <div className={styles.statRow}>
-                      <span>Lead position</span>
+                      <span>{t("fleet.stats.leadPosition")}</span>
                       <span className={styles.statRowVal}>
-                        kept {stats.counsel.byPosition.kept}, revised{" "}
-                        {stats.counsel.byPosition.revised}, changed{" "}
-                        {stats.counsel.byPosition.changed}
                         {stats.counsel.byPosition.unknown > 0
-                          ? `, unspecified ${stats.counsel.byPosition.unknown}`
-                          : ""}
+                          ? t("fleet.stats.leadPositionSummaryWithUnknown", {
+                              kept: stats.counsel.byPosition.kept,
+                              revised: stats.counsel.byPosition.revised,
+                              changed: stats.counsel.byPosition.changed,
+                              unknown: stats.counsel.byPosition.unknown,
+                            })
+                          : t("fleet.stats.leadPositionSummary", {
+                              kept: stats.counsel.byPosition.kept,
+                              revised: stats.counsel.byPosition.revised,
+                              changed: stats.counsel.byPosition.changed,
+                            })}
                       </span>
                     </div>
                   </>
@@ -188,7 +234,7 @@ export function OrchestrationStatsPanel({ refreshKey = "" }: { refreshKey?: stri
             {stats.leads.length > 0 && (
               <div className={styles.statGroup}>
                 <div className={styles.statHeading}>
-                  <span>Delegation by Lead model</span>
+                  <span>{t("fleet.stats.delegationByLead")}</span>
                 </div>
                 {stats.leads.map((lead) => (
                   <div key={`${lead.agentId}:${lead.model}`} className={styles.statRow}>
@@ -199,8 +245,12 @@ export function OrchestrationStatsPanel({ refreshKey = "" }: { refreshKey?: stri
                         : ""}
                     </span>
                     <span className={styles.statRowVal}>
-                      {lead.delegatingRuns}/{lead.runs} runs (
-                      {formatPercent(lead.delegatingRuns, lead.runs)}), {lead.childRuns} child
+                      {t("fleet.stats.delegationRowValue", {
+                        delegating: lead.delegatingRuns,
+                        runs: lead.runs,
+                        percent: formatPercent(lead.delegatingRuns, lead.runs),
+                        childRuns: lead.childRuns,
+                      })}
                     </span>
                   </div>
                 ))}

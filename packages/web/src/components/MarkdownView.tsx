@@ -2,6 +2,7 @@ import "@pierre/words/styles.css";
 import { everforestDark, githubLight } from "@pierre/highlights/themes";
 import { createHighlightsPlugin } from "@pierre/words/highlights";
 import { type Components, Markdown } from "@pierre/words/react";
+import { useT } from "@vael/i18n/react";
 import { useEffect, useMemo, useRef } from "react";
 import {
   fetchTaskImage,
@@ -47,6 +48,7 @@ function createImageFallbackNode(
   alt: string,
   reason: string | null,
   clickable: boolean,
+  openInSidePanelTitle: string,
 ): HTMLSpanElement {
   const el = document.createElement("span");
   el.setAttribute("data-vael-image-fallback", "true");
@@ -54,7 +56,7 @@ function createImageFallbackNode(
   if (clickable) {
     el.setAttribute("role", "button");
     el.setAttribute("tabindex", "0");
-    el.setAttribute("title", `Open in side panel: ${filePath}`);
+    el.setAttribute("title", openInSidePanelTitle);
   } else if (reason) {
     el.setAttribute("title", reason);
   }
@@ -119,6 +121,7 @@ export function MarkdownView({
   knownFileRefs,
   mountedSlugs,
 }: MarkdownViewProps) {
+  const { t } = useT();
   const theme = useVaelStore((s) => s.theme);
   const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -195,8 +198,11 @@ export function MarkdownView({
         a.setAttribute(
           "title",
           taskLink.runId
-            ? `Open task ${taskLink.taskId} at turn ${taskLink.runId}`
-            : `Open task ${taskLink.taskId}`,
+            ? t("inspector.markdown.openTaskAtTurn", {
+                taskId: taskLink.taskId,
+                runId: taskLink.runId,
+              })
+            : t("inspector.markdown.openTask", { taskId: taskLink.taskId }),
         );
       } else if (isExternalHref(href)) {
         a.setAttribute("target", "_blank");
@@ -213,7 +219,10 @@ export function MarkdownView({
               ? `:${parsed.startLine}-${parsed.endLine}`
               : `:${parsed.startLine}`
             : "";
-          a.setAttribute("title", `Open in side panel: ${parsed.path}${lineSuffix}`);
+          a.setAttribute(
+            "title",
+            t("inspector.markdown.openInSidePanel", { path: `${parsed.path}${lineSuffix}` }),
+          );
         } else {
           a.removeAttribute("data-vael-file-link");
         }
@@ -233,7 +242,7 @@ export function MarkdownView({
         el.setAttribute("data-vael-task-ref", text);
         el.setAttribute("role", "button");
         el.setAttribute("tabindex", "0");
-        el.setAttribute("title", `Open task ${text}`);
+        el.setAttribute("title", t("inspector.markdown.openTask", { taskId: text }));
         continue;
       }
       el.removeAttribute("data-vael-task-ref");
@@ -245,7 +254,10 @@ export function MarkdownView({
         el.setAttribute("data-vael-file-ref", text);
         el.setAttribute("role", "button");
         el.setAttribute("tabindex", "0");
-        el.setAttribute("title", `Preview ${verified.path} in side panel`);
+        el.setAttribute(
+          "title",
+          t("inspector.markdown.previewInSidePanel", { path: verified.path }),
+        );
       } else {
         el.removeAttribute("data-vael-file-ref");
         el.removeAttribute("role");
@@ -281,7 +293,10 @@ export function MarkdownView({
         img.setAttribute("role", "button");
         img.setAttribute("tabindex", "0");
         if (!img.getAttribute("title")) {
-          img.setAttribute("title", `Inspect in side panel: ${resolvedPath}`);
+          img.setAttribute(
+            "title",
+            t("inspector.markdown.inspectInSidePanel", { path: resolvedPath }),
+          );
         }
       } else {
         img.removeAttribute("data-vael-image-clickable");
@@ -291,7 +306,13 @@ export function MarkdownView({
       img.onerror = () => {
         if (!img.isConnected) return;
         img.replaceWith(
-          createImageFallbackNode(resolvedPath, alt, "Preview unavailable", clickable),
+          createImageFallbackNode(
+            resolvedPath,
+            alt,
+            t("inspector.markdown.previewUnavailable"),
+            clickable,
+            t("inspector.markdown.openInSidePanel", { path: resolvedPath }),
+          ),
         );
       };
     };
@@ -348,7 +369,13 @@ export function MarkdownView({
               img.onerror = () => {
                 if (!img.isConnected) return;
                 img.replaceWith(
-                  createImageFallbackNode(entry.resolvedPath, alt, "Preview unavailable", false),
+                  createImageFallbackNode(
+                    entry.resolvedPath,
+                    alt,
+                    t("inspector.markdown.previewUnavailable"),
+                    false,
+                    t("inspector.markdown.openInSidePanel", { path: entry.resolvedPath }),
+                  ),
                 );
               };
             }
@@ -360,12 +387,20 @@ export function MarkdownView({
             const fallbackPath = candidates[0] ?? rawPath;
             const message = err instanceof Error ? err.message : "Image unavailable";
             const shortReason = /not found/i.test(message)
-              ? "File not found"
+              ? t("inspector.markdown.imageNotFound")
               : /limit/i.test(message)
-                ? "Too large for inline preview"
-                : "Unavailable";
+                ? t("inspector.markdown.imageTooLarge")
+                : t("inspector.markdown.imageUnavailable");
             const clickable = canOpenFile && !slot.closest("a");
-            slot.replaceWith(createImageFallbackNode(fallbackPath, alt, shortReason, clickable));
+            slot.replaceWith(
+              createImageFallbackNode(
+                fallbackPath,
+                alt,
+                shortReason,
+                clickable,
+                t("inspector.markdown.openInSidePanel", { path: fallbackPath }),
+              ),
+            );
           });
       }
     }
@@ -373,7 +408,7 @@ export function MarkdownView({
     return () => {
       cancelled = true;
     };
-  }, [content, knownFileRefs, mountedSlugs, mode, canOpenFile, effectiveTaskId, baseDir]);
+  }, [content, knownFileRefs, mountedSlugs, mode, canOpenFile, effectiveTaskId, baseDir, t]);
 
   // Delegated click & keyboard handler for file links, inline refs, and workspace images
   useEffect(() => {

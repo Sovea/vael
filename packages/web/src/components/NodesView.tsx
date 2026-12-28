@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import {
   isNewerVersion,
   type NodeProxyMode,
@@ -19,7 +20,7 @@ import {
   Trash2,
   Unplug,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { getNodeLocalRepoCount } from "../lib/machines.js";
 import { useVaelStore } from "../store/vael-store.js";
@@ -29,16 +30,6 @@ import ui from "../styles/ui.module.css";
 import { Switch } from "../ui/index.js";
 import { type ConnectDialogTab, ConnectMachineDialog } from "./ConnectMachineDialog.js";
 import { SegmentedControl } from "./Primitives.js";
-
-function topologyLabel(node: NodeRecord): string {
-  if (node.connectionMode === "in_process" || node.transport === "in_process") {
-    return "Local host";
-  }
-  if (node.connectionMode === "hub_outbound") {
-    return "Direct link";
-  }
-  return "NAT tunnel";
-}
 
 function statusState(node: NodeRecord): "online" | "draining" | "offline" | "error" {
   if (node.status === "online") return "online";
@@ -54,28 +45,8 @@ function statusTone(node: NodeRecord): "review" | "decision" | "failed" | "close
   return "closed";
 }
 
-function statusLabel(node: NodeRecord): string {
-  if (node.status === "online") return "Online";
-  if (node.status === "draining") return "Draining";
-  if (node.status === "incompatible") return "Incompatible";
-  if (node.lastError) return "Connection issue";
-  return "Offline";
-}
-
-function proxyDetailSummary(node: NodeRecord): string | null {
-  if (node.proxy.mode === "custom" && node.proxy.url) {
-    return `Proxy: ${node.proxy.url}`;
-  }
-  if (node.proxy.mode === "direct") {
-    return "Proxy: Direct";
-  }
-  if (node.detectedSystemProxy) {
-    return `System proxy: ${node.detectedSystemProxy}`;
-  }
-  return null;
-}
-
 export function NodesView() {
+  const { t, rich } = useT();
   const nodes = useVaelStore((s) => s.nodes);
   const repos = useVaelStore((s) => s.repos);
   const refreshNodes = useVaelStore((s) => s.refreshNodes);
@@ -174,6 +145,42 @@ export function NodesView() {
     };
   }
 
+  const richTags = {
+    strong: (children: ReactNode) => <strong>{children}</strong>,
+    mono: (children: ReactNode) => <span className="mono">{children}</span>,
+  };
+
+  function topologyLabel(node: NodeRecord): string {
+    if (node.connectionMode === "in_process" || node.transport === "in_process") {
+      return t("fleet.nodes.topologyLocal");
+    }
+    if (node.connectionMode === "hub_outbound") {
+      return t("fleet.nodes.topologyDirect");
+    }
+    return t("fleet.nodes.topologyNat");
+  }
+
+  function statusLabel(node: NodeRecord): string {
+    if (node.status === "online") return t("common.status.online");
+    if (node.status === "draining") return t("fleet.nodes.statusDraining");
+    if (node.status === "incompatible") return t("fleet.nodes.statusIncompatible");
+    if (node.lastError) return t("fleet.nodes.statusConnectionIssue");
+    return t("common.status.offline");
+  }
+
+  function proxyDetailSummary(node: NodeRecord): string | null {
+    if (node.proxy.mode === "custom" && node.proxy.url) {
+      return t("fleet.nodes.proxySummaryCustom", { url: node.proxy.url });
+    }
+    if (node.proxy.mode === "direct") {
+      return t("fleet.nodes.proxySummaryDirect");
+    }
+    if (node.detectedSystemProxy) {
+      return t("fleet.nodes.proxySummarySystem", { url: node.detectedSystemProxy });
+    }
+    return null;
+  }
+
   async function handleTestProxy(node: NodeRecord) {
     setTestingProxy(true);
     setProxyTestResult(null);
@@ -184,7 +191,7 @@ export function NodesView() {
       });
       setProxyTestResult(result);
     } catch (err) {
-      setProxyTestError(err instanceof Error ? err.message : "Failed to test proxy connection.");
+      setProxyTestError(err instanceof Error ? err.message : t("fleet.nodes.errorTestProxy"));
     } finally {
       setTestingProxy(false);
     }
@@ -212,7 +219,7 @@ export function NodesView() {
     } catch (err) {
       setActionError({
         nodeId: node.id,
-        message: err instanceof Error ? err.message : "Failed to save machine settings.",
+        message: err instanceof Error ? err.message : t("fleet.nodes.errorSave"),
       });
     } finally {
       setSavingEdit(false);
@@ -228,7 +235,7 @@ export function NodesView() {
     } catch (err) {
       setActionError({
         nodeId,
-        message: err instanceof Error ? err.message : "Failed to reconnect machine.",
+        message: err instanceof Error ? err.message : t("fleet.nodes.errorReconnect"),
       });
     } finally {
       setBusyAction(null);
@@ -244,7 +251,7 @@ export function NodesView() {
     } catch (err) {
       setActionError({
         nodeId,
-        message: err instanceof Error ? err.message : "Failed to drain machine.",
+        message: err instanceof Error ? err.message : t("fleet.nodes.errorDrain"),
       });
     } finally {
       setBusyAction(null);
@@ -263,7 +270,7 @@ export function NodesView() {
     } catch (err) {
       setActionError({
         nodeId,
-        message: err instanceof Error ? err.message : "Failed to remove machine.",
+        message: err instanceof Error ? err.message : t("fleet.nodes.errorRemove"),
       });
     } finally {
       setBusyAction(null);
@@ -289,7 +296,7 @@ export function NodesView() {
     } catch (err) {
       setActionError({
         nodeId: node.id,
-        message: err instanceof Error ? err.message : "Failed to update machine.",
+        message: err instanceof Error ? err.message : t("fleet.nodes.errorUpdate"),
       });
     } finally {
       setBusyAction(null);
@@ -298,15 +305,15 @@ export function NodesView() {
 
   const summaryText =
     nodes.length === 0
-      ? "No execution machines are registered yet."
-      : `${onlineCount} of ${nodes.length} ${nodes.length === 1 ? "machine" : "machines"} online. Tasks run locally or dispatch to any linked host.`;
+      ? t("fleet.nodes.emptySummary")
+      : t("fleet.nodes.summary", { online: onlineCount, total: nodes.length });
 
   return (
     <div className={styles.pageScroll}>
       <div className={layout.fullPage}>
         <div className={styles.header}>
           <div className={styles.headerCopy}>
-            <h2 className={styles.title}>Machines</h2>
+            <h2 className={styles.title}>{t("fleet.nodes.title")}</h2>
             <p className={styles.subtitle}>{summaryText}</p>
           </div>
           <button
@@ -315,7 +322,7 @@ export function NodesView() {
             onClick={() => openConnect("direct")}
           >
             <Plus size={14} />
-            Connect machine
+            {t("fleet.nodes.connectMachine")}
           </button>
         </div>
 
@@ -366,7 +373,9 @@ export function NodesView() {
                           <span className={`${styles.versionTag} mono`}>v{node.appVersion}</span>
                         )}
                         {nodeUpdateAvailable && desiredVersion && (
-                          <span className={styles.versionDelta}>v{desiredVersion} available</span>
+                          <span className={styles.versionDelta}>
+                            {t("fleet.nodes.versionAvailable", { version: desiredVersion })}
+                          </span>
                         )}
                       </div>
 
@@ -421,7 +430,9 @@ export function NodesView() {
                         onClick={() => void handleUpdateNode(node, desiredVersion)}
                       >
                         <ArrowUpCircle size={13} />
-                        {busyKind === "update" ? "Updating..." : "Update"}
+                        {busyKind === "update"
+                          ? t("common.status.updating")
+                          : t("common.actions.update")}
                       </button>
                     )}
 
@@ -433,7 +444,9 @@ export function NodesView() {
                         onClick={() => void handleReconnect(node.id)}
                       >
                         <RefreshCw size={12} />
-                        {busyKind === "reconnect" ? "Reconnecting..." : "Reconnect"}
+                        {busyKind === "reconnect"
+                          ? t("common.status.reconnecting")
+                          : t("fleet.nodes.reconnect")}
                       </button>
                     )}
 
@@ -445,7 +458,7 @@ export function NodesView() {
                         onClick={() => void handleDrain(node.id)}
                       >
                         <PauseCircle size={13} />
-                        {busyKind === "drain" ? "Draining..." : "Drain"}
+                        {busyKind === "drain" ? t("fleet.nodes.draining") : t("fleet.nodes.drain")}
                       </button>
                     )}
 
@@ -456,7 +469,7 @@ export function NodesView() {
                       onClick={() => (isEditing ? setEditingNodeId(null) : startEditing(node))}
                     >
                       <Pencil size={12} />
-                      Edit
+                      {t("common.actions.edit")}
                     </button>
 
                     {!isLocal && (
@@ -470,7 +483,7 @@ export function NodesView() {
                         }}
                       >
                         <Unplug size={12} />
-                        Unpair
+                        {t("fleet.nodes.unpair")}
                       </button>
                     )}
                   </div>
@@ -488,7 +501,7 @@ export function NodesView() {
                           onClick={() => openRepair(node)}
                         >
                           <KeyRound size={12} />
-                          Re-pair
+                          {t("fleet.nodes.repair")}
                         </button>
                       )}
                       {isDirect && (
@@ -499,7 +512,7 @@ export function NodesView() {
                           onClick={() => void handleReconnect(node.id)}
                         >
                           <RefreshCw size={12} />
-                          Retry now
+                          {t("fleet.nodes.retryNow")}
                         </button>
                       )}
                     </div>
@@ -519,7 +532,7 @@ export function NodesView() {
                     <div className={styles.editGrid}>
                       <div className={ui.field}>
                         <label className={ui.fieldLabel} htmlFor={`edit-name-${node.id}`}>
-                          Machine name
+                          {t("fleet.nodes.fieldName")}
                         </label>
                         <input
                           id={`edit-name-${node.id}`}
@@ -532,7 +545,7 @@ export function NodesView() {
 
                       <div className={ui.field}>
                         <label className={ui.fieldLabel} htmlFor={`edit-ssh-${node.id}`}>
-                          SSH host
+                          {t("fleet.nodes.fieldSshHost")}
                         </label>
                         <input
                           id={`edit-ssh-${node.id}`}
@@ -546,7 +559,7 @@ export function NodesView() {
 
                       <div className={ui.field}>
                         <label className={ui.fieldLabel} htmlFor={`edit-tags-${node.id}`}>
-                          Capability tags
+                          {t("fleet.nodes.fieldTags")}
                         </label>
                         <input
                           id={`edit-tags-${node.id}`}
@@ -561,7 +574,7 @@ export function NodesView() {
                       {isDirect && (
                         <div className={ui.field}>
                           <label className={ui.fieldLabel} htmlFor={`edit-endpoint-${node.id}`}>
-                            Endpoint URL
+                            {t("fleet.nodes.fieldEndpointUrl")}
                           </label>
                           <input
                             id={`edit-endpoint-${node.id}`}
@@ -578,7 +591,7 @@ export function NodesView() {
                       <div className={styles.proxyHeader}>
                         <div className={ui.row} style={{ gap: 6 }}>
                           <Network size={13} color="var(--accent-interactive)" />
-                          <strong style={{ fontSize: 13 }}>Outbound proxy</strong>
+                          <strong style={{ fontSize: 13 }}>{t("fleet.nodes.proxyTitle")}</strong>
                         </div>
                         <SegmentedControl
                           value={editProxyMode}
@@ -588,36 +601,32 @@ export function NodesView() {
                             setProxyTestError(null);
                           }}
                           options={[
-                            { value: "system", label: "Auto (env)" },
-                            { value: "direct", label: "Direct" },
-                            { value: "custom", label: "Custom" },
+                            { value: "system", label: t("fleet.nodes.proxyModeAuto") },
+                            { value: "direct", label: t("fleet.nodes.proxyModeDirect") },
+                            { value: "custom", label: t("fleet.nodes.proxyModeCustom") },
                           ]}
                         />
                       </div>
 
                       {editProxyMode === "system" && (
                         <span className={styles.fieldHint}>
-                          {node.detectedSystemProxy ? (
-                            <>
-                              Detected on <strong>{node.name}</strong>:{" "}
-                              <span className="mono">{node.detectedSystemProxy}</span> (from{" "}
-                              <span className="mono">HTTPS_PROXY</span> /{" "}
-                              <span className="mono">HTTP_PROXY</span> /{" "}
-                              <span className="mono">ALL_PROXY</span>).
-                            </>
-                          ) : (
-                            <>
-                              No proxy environment variables detected on{" "}
-                              <strong>{node.name}</strong> — downloads and agents connect directly.
-                            </>
-                          )}
+                          {node.detectedSystemProxy
+                            ? rich(
+                                "fleet.nodes.proxyDetectedHint",
+                                { name: node.name, url: node.detectedSystemProxy },
+                                richTags,
+                              )
+                            : rich(
+                                "fleet.nodes.proxyNoneDetectedHint",
+                                { name: node.name },
+                                richTags,
+                              )}
                         </span>
                       )}
 
                       {editProxyMode === "direct" && (
                         <span className={styles.fieldHint}>
-                          Always connect directly from <strong>{node.name}</strong>, ignoring any
-                          host proxy environment variables.
+                          {rich("fleet.nodes.proxyDirectHint", { name: node.name }, richTags)}
                         </span>
                       )}
 
@@ -625,13 +634,13 @@ export function NodesView() {
                         <div className={styles.editGrid}>
                           <div className={ui.field}>
                             <label className={ui.fieldLabel} htmlFor={`edit-proxy-url-${node.id}`}>
-                              Proxy URL (reachable from {node.name})
+                              {t("fleet.nodes.proxyUrlLabel", { name: node.name })}
                             </label>
                             <input
                               id={`edit-proxy-url-${node.id}`}
                               type="text"
                               className={`${ui.input} mono`}
-                              placeholder="http://127.0.0.1:7890 or socks5://127.0.0.1:1080"
+                              placeholder={t("fleet.nodes.proxyUrlPlaceholder")}
                               value={editProxyUrl}
                               onChange={(e) => {
                                 setEditProxyUrl(e.target.value);
@@ -640,19 +649,19 @@ export function NodesView() {
                               }}
                             />
                             <span className={styles.fieldHint}>
-                              Supports <span className="mono">http://</span>,{" "}
-                              <span className="mono">https://</span>,{" "}
-                              <span className="mono">socks5://</span>, and{" "}
-                              <span className="mono">socks5h://</span>.
-                              {node.proxy.hasCredentials
-                                ? " Stored credentials are preserved unless you replace this URL."
-                                : ""}
+                              {rich(
+                                node.proxy.hasCredentials
+                                  ? "fleet.nodes.proxyUrlHintWithCreds"
+                                  : "fleet.nodes.proxyUrlHint",
+                                undefined,
+                                richTags,
+                              )}
                             </span>
                           </div>
 
                           <div className={ui.field}>
                             <label className={ui.fieldLabel} htmlFor={`edit-no-proxy-${node.id}`}>
-                              Bypass list (NO_PROXY)
+                              {t("fleet.nodes.noProxyLabel")}
                             </label>
                             <input
                               id={`edit-no-proxy-${node.id}`}
@@ -667,8 +676,7 @@ export function NodesView() {
                               }}
                             />
                             <span className={styles.fieldHint}>
-                              <span className="mono">127.0.0.1, localhost, ::1</span> are always
-                              bypassed automatically.
+                              {rich("fleet.nodes.noProxyHint", undefined, richTags)}
                             </span>
                           </div>
                         </div>
@@ -678,16 +686,14 @@ export function NodesView() {
                         <div className={styles.proxyToggleRow}>
                           <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
                             <span style={{ fontSize: 12.5, fontWeight: 540 }}>
-                              Apply to ACP agent processes
+                              {t("fleet.nodes.proxyApplyAgentsLabel")}
                             </span>
                             <span className={styles.fieldHint}>
-                              Also apply this setting to <span className="mono">npx</span> /{" "}
-                              <span className="mono">uvx</span> packages, authentication, and agent
-                              runs on this machine. Per-provider environment keys override this.
+                              {rich("fleet.nodes.proxyApplyAgentsHint", undefined, richTags)}
                             </span>
                           </div>
                           <Switch
-                            ariaLabel="Apply proxy settings to ACP agent processes"
+                            ariaLabel={t("fleet.nodes.proxyApplyAgentsAria")}
                             checked={editApplyProxyToAgents}
                             onCheckedChange={setEditApplyProxyToAgents}
                           />
@@ -696,10 +702,11 @@ export function NodesView() {
 
                       {!supportsNodeProxy && (
                         <div className={styles.securityCallout}>
-                          <strong>{node.name}</strong> is running an older runtime without{" "}
-                          <span className="mono">node.proxy.v1</span>. Update this machine to enable
-                          per-machine download proxy routing and live connectivity testing (ACP
-                          agent processes still receive proxy environment overrides).
+                          {rich(
+                            "fleet.nodes.proxyUnsupportedCallout",
+                            { name: node.name },
+                            richTags,
+                          )}
                         </div>
                       )}
 
@@ -716,15 +723,17 @@ export function NodesView() {
                           onClick={() => void handleTestProxy(node)}
                         >
                           <RefreshCw size={12} />
-                          {testingProxy ? `Testing on ${node.name}...` : `Test on ${node.name}`}
+                          {testingProxy
+                            ? t("fleet.nodes.testingOn", { name: node.name })
+                            : t("fleet.nodes.testOn", { name: node.name })}
                         </button>
                         {node.status !== "online" ? (
                           <span className={styles.fieldHint}>
-                            Machine must be online to run a live connectivity test.
+                            {t("fleet.nodes.proxyTestMustBeOnline")}
                           </span>
                         ) : !supportsNodeProxy ? (
                           <span className={styles.fieldHint}>
-                            Requires machine update (<span className="mono">node.proxy.v1</span>).
+                            {rich("fleet.nodes.proxyTestRequiresUpdate", undefined, richTags)}
                           </span>
                         ) : null}
                       </div>
@@ -738,27 +747,54 @@ export function NodesView() {
                             <>
                               <Check size={13} style={{ flexShrink: 0 }} />
                               <span>
-                                Reachable from <strong>{node.name}</strong> · HTTP{" "}
-                                {proxyTestResult.statusCode} · {proxyTestResult.latencyMs}ms{" "}
-                                {proxyTestResult.effectiveProxy ? (
-                                  <>
-                                    via{" "}
-                                    <span className="mono">{proxyTestResult.effectiveProxy}</span>
-                                  </>
-                                ) : (
-                                  "(direct)"
-                                )}
+                                {proxyTestResult.effectiveProxy
+                                  ? rich(
+                                      "fleet.nodes.proxyTestOkVia",
+                                      {
+                                        name: node.name,
+                                        statusCode: proxyTestResult.statusCode ?? "",
+                                        latencyMs: proxyTestResult.latencyMs,
+                                        proxy: proxyTestResult.effectiveProxy,
+                                      },
+                                      richTags,
+                                    )
+                                  : rich(
+                                      "fleet.nodes.proxyTestOkDirect",
+                                      {
+                                        name: node.name,
+                                        statusCode: proxyTestResult.statusCode ?? "",
+                                        latencyMs: proxyTestResult.latencyMs,
+                                      },
+                                      richTags,
+                                    )}
                               </span>
                             </>
                           ) : (
                             <span>
-                              Test failed on <strong>{node.name}</strong> (
-                              {proxyTestResult.latencyMs}
-                              ms
                               {proxyTestResult.effectiveProxy
-                                ? ` via ${proxyTestResult.effectiveProxy}`
-                                : ", direct"}
-                              ): {proxyTestResult.error ?? "Connection error"}
+                                ? rich(
+                                    "fleet.nodes.proxyTestFailedVia",
+                                    {
+                                      name: node.name,
+                                      latencyMs: proxyTestResult.latencyMs,
+                                      proxy: proxyTestResult.effectiveProxy,
+                                      error:
+                                        proxyTestResult.error ??
+                                        t("fleet.nodes.connectionErrorFallback"),
+                                    },
+                                    richTags,
+                                  )
+                                : rich(
+                                    "fleet.nodes.proxyTestFailedDirect",
+                                    {
+                                      name: node.name,
+                                      latencyMs: proxyTestResult.latencyMs,
+                                      error:
+                                        proxyTestResult.error ??
+                                        t("fleet.nodes.connectionErrorFallback"),
+                                    },
+                                    richTags,
+                                  )}
                             </span>
                           )}
                         </div>
@@ -778,7 +814,7 @@ export function NodesView() {
                         disabled={savingEdit}
                         onClick={() => setEditingNodeId(null)}
                       >
-                        Cancel
+                        {t("common.actions.cancel")}
                       </button>
                       <button
                         type="button"
@@ -790,7 +826,7 @@ export function NodesView() {
                         }
                         onClick={() => void handleSaveEdit(node)}
                       >
-                        {savingEdit ? "Saving..." : "Save changes"}
+                        {savingEdit ? t("common.status.saving") : t("fleet.nodes.saveChanges")}
                       </button>
                     </div>
                   </div>
@@ -802,11 +838,13 @@ export function NodesView() {
                     return (
                       <div className={styles.inlineConfirm}>
                         <span className={styles.inlineConfirmCopy}>
-                          Unpairing <strong>{node.name}</strong> revokes its credentials
                           {localRepoCount > 0
-                            ? ` and clears ${localRepoCount} local repo ${localRepoCount === 1 ? "binding" : "bindings"} on this machine`
-                            : ""}
-                          . Task history stays intact.
+                            ? rich(
+                                "fleet.nodes.unpairConfirmWithRepos",
+                                { name: node.name, count: localRepoCount },
+                                richTags,
+                              )
+                            : rich("fleet.nodes.unpairConfirm", { name: node.name }, richTags)}
                         </span>
                         <div className={ui.row}>
                           <button
@@ -819,7 +857,7 @@ export function NodesView() {
                             }}
                           >
                             <KeyRound size={12} />
-                            Re-pair instead
+                            {t("fleet.nodes.repairInstead")}
                           </button>
                           <button
                             type="button"
@@ -828,7 +866,9 @@ export function NodesView() {
                             onClick={() => void handleRemove(node.id)}
                           >
                             <Trash2 size={12} />
-                            {busyKind === "remove" ? "Unpairing..." : "Confirm unpair"}
+                            {busyKind === "remove"
+                              ? t("fleet.nodes.unpairing")
+                              : t("fleet.nodes.confirmUnpair")}
                           </button>
                           <button
                             type="button"
@@ -836,7 +876,7 @@ export function NodesView() {
                             disabled={isBusy}
                             onClick={() => setConfirmRemoveId(null)}
                           >
-                            Cancel
+                            {t("common.actions.cancel")}
                           </button>
                         </div>
                       </div>
@@ -851,11 +891,9 @@ export function NodesView() {
           <div className={styles.inviteStrip}>
             <div className={`${styles.invitePath} ${styles.invitePathPrimary}`}>
               <div>
-                <h3 className={styles.inviteTitle}>Connect a reachable machine</h3>
+                <h3 className={styles.inviteTitle}>{t("fleet.nodes.inviteDirectTitle")}</h3>
                 <p className={styles.inviteDesc}>
-                  Start <span className="mono">vael node serve</span> on a VPS, GPU host, or
-                  Tailscale machine, then enter its URL and one-time pairing code here. No hub ports
-                  need to be exposed.
+                  {rich("fleet.nodes.inviteDirectDesc", undefined, richTags)}
                 </p>
               </div>
               <div>
@@ -864,22 +902,19 @@ export function NodesView() {
                   className={`${ui.btn} ${ui.btnPrimary}`}
                   onClick={() => openConnect("direct")}
                 >
-                  Connect with pairing code
+                  {t("fleet.nodes.inviteDirectAction")}
                 </button>
               </div>
             </div>
 
             <div className={styles.invitePath}>
               <div>
-                <h3 className={styles.inviteTitle}>Link a machine behind NAT</h3>
-                <p className={styles.inviteDesc}>
-                  Generate a single-use hub pairing code for laptops or office machines that cannot
-                  accept incoming connections. Never shares this hub&apos;s master token.
-                </p>
+                <h3 className={styles.inviteTitle}>{t("fleet.nodes.inviteNatTitle")}</h3>
+                <p className={styles.inviteDesc}>{t("fleet.nodes.inviteNatDesc")}</p>
               </div>
               <div>
                 <button type="button" className={ui.btn} onClick={() => openConnect("nat")}>
-                  Generate NAT join command
+                  {t("fleet.nodes.inviteNatAction")}
                 </button>
               </div>
             </div>

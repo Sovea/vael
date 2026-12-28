@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import type { SystemStorageReport } from "@vael/shared";
 import { GitBranch, RefreshCw, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -6,21 +7,12 @@ import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/storage-maintenance.module.css";
 import { Button, toast } from "../ui/index.js";
 
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  if (kb < 1024) return `${kb.toFixed(1)} KB`;
-  const mb = kb / 1024;
-  if (mb < 1024) return `${mb.toFixed(1)} MB`;
-  return `${(mb / 1024).toFixed(2)} GB`;
-}
-
 export function StorageMaintenanceSection({
   highlightedId = null,
 }: {
   highlightedId?: string | null;
 } = {}) {
+  const { t, format } = useT();
   const tasks = useVaelStore((s) => s.tasks);
   const selectTask = useVaelStore((s) => s.selectTask);
   const setNav = useVaelStore((s) => s.setNav);
@@ -31,6 +23,24 @@ export function StorageMaintenanceSection({
   const [pruningNodeId, setPruningNodeId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const formatNodeStatus = useCallback(
+    (status: string): string => {
+      switch (status) {
+        case "online":
+          return t("common.status.online");
+        case "offline":
+          return t("common.status.offline");
+        case "connecting":
+          return t("common.status.connecting");
+        case "incompatible":
+          return t("settings.storage.nodeStatus.incompatible");
+        default:
+          return status;
+      }
+    },
+    [t],
+  );
+
   const loadStorage = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -38,11 +48,11 @@ export function StorageMaintenanceSection({
       const { storage } = await vaelApi.getSystemStorage();
       setReport(storage);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not load storage metrics.");
+      setError(err instanceof Error ? err.message : t("settings.storage.loadError"));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     void loadStorage();
@@ -56,15 +66,17 @@ export function StorageMaintenanceSection({
       const saved = Math.max(0, result.logicalBytesBefore - result.logicalBytesAfter);
       toast.success(
         saved > 0
-          ? `Database compacted — reclaimed ${formatBytes(saved)}`
-          : `Database compacted (${formatBytes(result.logicalBytesAfter)})`,
+          ? t("settings.storage.compactReclaimed", { saved: format.bytes(saved) })
+          : t("settings.storage.compactComplete", {
+              size: format.bytes(result.logicalBytesAfter),
+            }),
       );
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Database compaction failed.");
+      toast.error(err instanceof Error ? err.message : t("settings.storage.compactError"));
     } finally {
       setCompacting(false);
     }
-  }, []);
+  }, [format, t]);
 
   const handlePruneBranches = useCallback(
     async (nodeId: string, nodeName: string) => {
@@ -73,17 +85,20 @@ export function StorageMaintenanceSection({
         const { result } = await vaelApi.pruneNodeMergedBranches(nodeId);
         toast.success(
           result.deletedBranches.length > 0
-            ? `Pruned ${result.deletedBranches.length} merged branch${result.deletedBranches.length === 1 ? "" : "es"} on ${nodeName}`
-            : `No merged branches to prune on ${nodeName}`,
+            ? t("settings.storage.prunedBranches", {
+                count: result.deletedBranches.length,
+                nodeName,
+              })
+            : t("settings.storage.noPrunedBranches", { nodeName }),
         );
         await loadStorage();
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Could not prune branches.");
+        toast.error(err instanceof Error ? err.message : t("settings.storage.pruneError"));
       } finally {
         setPruningNodeId(null);
       }
     },
-    [loadStorage],
+    [loadStorage, t],
   );
 
   const taskTitleById = useMemo(() => new Map(tasks.map((t) => [t.id, t.title])), [tasks]);
@@ -120,16 +135,14 @@ export function StorageMaintenanceSection({
       <div className={styles.headerRow}>
         <div className={styles.headerCopy}>
           <div className={styles.titleLine}>
-            <h4 className={styles.sectionHeading}>Hub storage</h4>
+            <h4 className={styles.sectionHeading}>{t("settings.storage.hubTitle")}</h4>
             {hubBreakdown && (
               <span className={`${styles.totalFigure} mono`}>
-                {formatBytes(hubBreakdown.totalHub)}
+                {format.bytes(hubBreakdown.totalHub)}
               </span>
             )}
           </div>
-          <span className={styles.subtitle}>
-            Conversation history, event log, uploaded attachments, and local snapshots.
-          </span>
+          <span className={styles.subtitle}>{t("settings.storage.hubSubtitle")}</span>
         </div>
         <div className={styles.actions}>
           <Button
@@ -139,7 +152,7 @@ export function StorageMaintenanceSection({
             disabled={loading || compacting}
           >
             <RefreshCw size={13} />
-            <span>Refresh</span>
+            <span>{t("common.actions.refresh")}</span>
           </Button>
           <Button
             size="sm"
@@ -148,7 +161,9 @@ export function StorageMaintenanceSection({
             disabled={loading || compacting}
           >
             <Sparkles size={13} />
-            <span>{compacting ? "Compacting…" : "Compact database"}</span>
+            <span>
+              {compacting ? t("settings.storage.compacting") : t("settings.storage.compactButton")}
+            </span>
           </Button>
         </div>
       </div>
@@ -157,14 +172,14 @@ export function StorageMaintenanceSection({
         <div className={styles.errorBox} role="alert">
           <span>{error}</span>
           <Button size="sm" variant="ghost" onClick={() => void loadStorage()}>
-            Retry
+            {t("common.actions.retry")}
           </Button>
         </div>
       )}
 
       {loading && !report && !error && (
         <div className={styles.loadingState} aria-busy="true">
-          Measuring storage across Hub and online machines…
+          {t("settings.storage.loading")}
         </div>
       )}
 
@@ -201,66 +216,76 @@ export function StorageMaintenanceSection({
             <div className={styles.metric}>
               <span className={styles.metricLabelRow}>
                 <span className={`${styles.swatch} ${styles.segTranscripts}`} aria-hidden="true" />
-                <span className={styles.metricLabel}>Conversation history</span>
+                <span className={styles.metricLabel}>
+                  {t("settings.storage.metric.transcripts")}
+                </span>
               </span>
               <span className={`${styles.metricValue} mono`}>
-                {formatBytes(hubBreakdown.transcripts)}
+                {format.bytes(hubBreakdown.transcripts)}
               </span>
               <span className={styles.metricDetail}>
-                {formatBytes(report.hub.hotTranscriptBytes)} hot,{" "}
-                {formatBytes(report.hub.coldToolBlobBytes)} archived tool blobs
+                {t("settings.storage.metric.transcriptsDetail", {
+                  hot: format.bytes(report.hub.hotTranscriptBytes),
+                  cold: format.bytes(report.hub.coldToolBlobBytes),
+                })}
               </span>
             </div>
 
             <div className={styles.metric}>
               <span className={styles.metricLabelRow}>
                 <span className={`${styles.swatch} ${styles.segEvents}`} aria-hidden="true" />
-                <span className={styles.metricLabel}>Events &amp; outbox</span>
+                <span className={styles.metricLabel}>{t("settings.storage.metric.events")}</span>
               </span>
               <span className={`${styles.metricValue} mono`}>
-                {formatBytes(hubBreakdown.eventsAndOutbox)}
+                {format.bytes(hubBreakdown.eventsAndOutbox)}
               </span>
               <span className={styles.metricDetail}>
-                Database file {formatBytes(report.hub.dbBytes + report.hub.walBytes)}
+                {t("settings.storage.metric.eventsDetail", {
+                  size: format.bytes(report.hub.dbBytes + report.hub.walBytes),
+                })}
               </span>
             </div>
 
             <div className={styles.metric}>
               <span className={styles.metricLabelRow}>
                 <span className={`${styles.swatch} ${styles.segReclaimable}`} aria-hidden="true" />
-                <span className={styles.metricLabel}>Reclaimable space</span>
+                <span className={styles.metricLabel}>
+                  {t("settings.storage.metric.reclaimable")}
+                </span>
               </span>
               <span className={`${styles.metricValue} mono`}>
-                {formatBytes(hubBreakdown.reclaimable)}
+                {format.bytes(hubBreakdown.reclaimable)}
               </span>
               <span
                 className={`${styles.metricDetail} ${report.hub.freelistRatio >= 0.15 ? styles.reclaimableNote : ""}`}
               >
-                {Math.round(report.hub.freelistRatio * 100)}% unused database pages
+                {t("settings.storage.metric.reclaimableDetail", {
+                  pct: Math.round(report.hub.freelistRatio * 100),
+                })}
               </span>
             </div>
 
             <div className={styles.metric}>
               <span className={styles.metricLabelRow}>
                 <span className={`${styles.swatch} ${styles.segFiles}`} aria-hidden="true" />
-                <span className={styles.metricLabel}>Attachments &amp; backups</span>
+                <span className={styles.metricLabel}>{t("settings.storage.metric.files")}</span>
               </span>
               <span className={`${styles.metricValue} mono`}>
-                {formatBytes(hubBreakdown.filesAndBackups)}
+                {format.bytes(hubBreakdown.filesAndBackups)}
               </span>
               <span className={styles.metricDetail}>
-                {formatBytes(report.hub.attachmentsBytes)} files, {report.hub.backupCount} backup
-                {report.hub.backupCount === 1 ? "" : "s"}
+                {t("settings.storage.metric.filesDetail", {
+                  size: format.bytes(report.hub.attachmentsBytes),
+                  count: report.hub.backupCount,
+                })}
               </span>
             </div>
           </div>
 
           <div className={styles.nodesBlock}>
             <div className={styles.headerCopy}>
-              <h4 className={styles.sectionHeading}>Machines &amp; worktrees</h4>
-              <span className={styles.subtitle}>
-                Per-machine task workspaces, agent runtimes, and merged task branches safe to prune.
-              </span>
+              <h4 className={styles.sectionHeading}>{t("settings.storage.machinesTitle")}</h4>
+              <span className={styles.subtitle}>{t("settings.storage.machinesSubtitle")}</span>
             </div>
 
             {report.nodes.map((node) => {
@@ -277,26 +302,26 @@ export function StorageMaintenanceSection({
                           aria-hidden="true"
                         />
                         <span className={styles.nodeName}>{node.nodeName}</span>
-                        <span className={styles.nodeStatus}>{node.status}</span>
+                        <span className={styles.nodeStatus}>{formatNodeStatus(node.status)}</span>
                       </div>
                       {node.usage && (
                         <div className={styles.nodeStats}>
                           <span>
-                            Workspaces{" "}
+                            {t("settings.storage.nodeStat.workspaces")}{" "}
                             <span className={`${styles.nodeStatVal} mono`}>
-                              {formatBytes(node.usage.tasksBytes)}
+                              {format.bytes(node.usage.tasksBytes)}
                             </span>
                           </span>
                           <span>
-                            Agent runtimes{" "}
+                            {t("settings.storage.nodeStat.agentRuntimes")}{" "}
                             <span className={`${styles.nodeStatVal} mono`}>
-                              {formatBytes(node.usage.agentBinariesBytes)}
+                              {format.bytes(node.usage.agentBinariesBytes)}
                             </span>
                           </span>
                           <span>
-                            Repo cache{" "}
+                            {t("settings.storage.nodeStat.repoCache")}{" "}
                             <span className={`${styles.nodeStatVal} mono`}>
-                              {formatBytes(node.usage.barePoolBytes)}
+                              {format.bytes(node.usage.barePoolBytes)}
                             </span>
                           </span>
                         </div>
@@ -313,10 +338,12 @@ export function StorageMaintenanceSection({
                         <GitBranch size={13} />
                         <span>
                           {pruningNodeId === node.nodeId
-                            ? "Pruning…"
+                            ? t("settings.storage.pruning")
                             : prunableCount > 0
-                              ? `Prune ${prunableCount} merged branch${prunableCount === 1 ? "" : "es"}`
-                              : "No merged branches"}
+                              ? t("settings.storage.pruneBranchesButton", {
+                                  count: prunableCount,
+                                })
+                              : t("settings.storage.noMergedBranches")}
                         </span>
                       </Button>
                     )}
@@ -335,14 +362,18 @@ export function StorageMaintenanceSection({
                               selectTask(wt.taskId);
                               setNav("tasks");
                             }}
-                            title={`Open task: ${title}`}
+                            title={t("settings.storage.openTaskTitle", { title })}
                           >
                             <span className={styles.worktreeTitleGroup}>
                               <span className={styles.worktreeTitle}>{title}</span>
-                              {!wt.active && <span className={styles.archivedTag}>Archived</span>}
+                              {!wt.active && (
+                                <span className={styles.archivedTag}>
+                                  {t("settings.storage.archivedTag")}
+                                </span>
+                              )}
                             </span>
                             <span className={`${styles.worktreeBytes} mono`}>
-                              {formatBytes(wt.bytes)}
+                              {format.bytes(wt.bytes)}
                             </span>
                           </button>
                         );

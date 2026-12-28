@@ -1,3 +1,5 @@
+import type { Translator, VaelMessageCatalog } from "@vael/i18n";
+import { useT } from "@vael/i18n/react";
 import { useEffect, useRef, useState } from "react";
 import { type ConnectionState, useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/frontier-sync.module.css";
@@ -28,29 +30,41 @@ export function formatFrontierSyncCopy(
   phase: Exclude<FrontierSyncPhase, "idle">,
   context: FrontierSyncContext,
   elapsedSec: number,
+  t?: Translator<VaelMessageCatalog>["t"],
 ): { label: string; actionLabel: string | null } {
   switch (phase) {
     case "syncing":
       return {
-        label: context === "conversation" ? "Updating conversation" : "Updating workspace",
+        label:
+          context === "conversation"
+            ? t
+              ? t("tasks.frontierSync.updatingConversation")
+              : "Updating conversation"
+            : t
+              ? t("tasks.frontierSync.updatingWorkspace")
+              : "Updating workspace",
         actionLabel: null,
       };
     case "reconnecting":
       return {
         label:
           elapsedSec >= FRONTIER_ELAPSED_THRESHOLD_SEC
-            ? `Reconnecting (${elapsedSec}s)`
-            : "Reconnecting",
-        actionLabel: "Retry",
+            ? t
+              ? t("tasks.frontierSync.reconnectingElapsed", { seconds: elapsedSec })
+              : `Reconnecting (${elapsedSec}s)`
+            : t
+              ? t("tasks.frontierSync.reconnecting")
+              : "Reconnecting",
+        actionLabel: t ? t("tasks.frontierSync.retry") : "Retry",
       };
     case "offline":
       return {
-        label: "Connection lost",
-        actionLabel: "Reconnect",
+        label: t ? t("tasks.frontierSync.offline") : "Connection lost",
+        actionLabel: t ? t("tasks.frontierSync.reconnect") : "Reconnect",
       };
     case "caught_up":
       return {
-        label: "Up to date",
+        label: t ? t("tasks.frontierSync.caughtUp") : "Up to date",
         actionLabel: null,
       };
   }
@@ -66,6 +80,7 @@ export function FrontierSyncIndicator({
 }: {
   context?: FrontierSyncContext;
 }) {
+  const { t } = useT();
   const bootstrapped = useVaelStore((s) => s.bootstrapped);
   const connection = useVaelStore((s) => s.connection);
   const syncing = useVaelStore((s) => s.syncing);
@@ -141,7 +156,7 @@ export function FrontierSyncIndicator({
 
   if (displayPhase === "idle") return null;
 
-  const { label, actionLabel } = formatFrontierSyncCopy(displayPhase, context, elapsedSec);
+  const { label, actionLabel } = formatFrontierSyncCopy(displayPhase, context, elapsedSec, t);
   const interactive = actionLabel !== null;
 
   return (

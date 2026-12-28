@@ -15,6 +15,7 @@ import {
   useReactFlow,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
+import { useT } from "@vael/i18n/react";
 import type { RepoEdgeRecord, RepoWithLocations, TaskDetail, TaskRepoRecord } from "@vael/shared";
 import {
   Check,
@@ -30,7 +31,6 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
-import { formatCoChangeLabel } from "../lib/repo-topology.js";
 import {
   computeNeighborHighlight,
   computeTopologyLayout,
@@ -66,6 +66,7 @@ type VaelFlowNode = Node<RepoNodeData, "repoNode">;
 type VaelFlowEdge = Edge<CoChangeEdgeData, "coChangeEdge">;
 
 function RepoTopologyNode({ data }: NodeProps<VaelFlowNode>) {
+  const { t } = useT();
   const targetPos = data.direction === "LR" ? Position.Left : Position.Top;
   const sourcePos = data.direction === "LR" ? Position.Right : Position.Bottom;
 
@@ -95,7 +96,7 @@ function RepoTopologyNode({ data }: NodeProps<VaelFlowNode>) {
             }}
           >
             <Plus size={10} />
-            {data.mounting ? "Mounting..." : "Mount"}
+            {data.mounting ? t("inspector.topology.mounting") : t("inspector.workspace.mount")}
           </button>
         )}
 
@@ -125,7 +126,7 @@ function RepoTopologyNode({ data }: NodeProps<VaelFlowNode>) {
         </span>
         {data.edgeCount > 0 && (
           <span className="mono" style={{ fontSize: 10 }}>
-            {data.edgeCount} link{data.edgeCount > 1 ? "s" : ""}
+            {t("inspector.topology.linkCount", { count: data.edgeCount })}
           </span>
         )}
       </div>
@@ -146,6 +147,7 @@ function CoChangeTopologyEdge({
   style,
   data,
 }: EdgeProps<VaelFlowEdge>) {
+  const { t } = useT();
   const [edgePath, labelX, labelY] = getBezierPath({
     sourceX,
     sourceY,
@@ -184,7 +186,7 @@ function CoChangeTopologyEdge({
             style={{
               transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
             }}
-            title={`Changed together in ${weight} completed task${weight === 1 ? "" : "s"}`}
+            title={t("inspector.topology.changedTogetherTooltip", { count: weight })}
             onClick={(e) => {
               e.stopPropagation();
               data.onSelectEdge(data.edgeRecord.id);
@@ -217,6 +219,7 @@ function TopologyCanvasInner({
   onStartTaskWithRepo?: (repoSlug: string) => void;
   onSwitchToDiff?: () => void;
 }) {
+  const { t } = useT();
   const repos = useVaelStore((s) => s.repos);
   const repoEdges = useVaelStore((s) => s.repoEdges);
   const tasks = useVaelStore((s) => s.tasks);
@@ -240,6 +243,14 @@ function TopologyCanvasInner({
   const mountByRepoId = useMemo(
     () => new Map(activeMounts.map((m) => [m.repoId, m])),
     [activeMounts],
+  );
+
+  const formatCoChange = useCallback(
+    (weight: number) =>
+      weight > 1
+        ? t("inspector.topology.coChangedCount", { count: weight })
+        : t("inspector.topology.coChanged"),
+    [t],
   );
 
   // Determine visible repositories & edges for global vs task-scoped local subgraph
@@ -275,7 +286,10 @@ function TopologyCanvasInner({
           if (!ghostReasons.has(edge.targetRepoId)) {
             ghostReasons.set(
               edge.targetRepoId,
-              `${formatCoChangeLabel(edge.weight)} with ${edge.sourceSlug}`,
+              t("inspector.topology.coChangedWith", {
+                relation: formatCoChange(edge.weight),
+                repo: edge.sourceSlug,
+              }),
             );
           }
         } else if (tgtMounted && !srcMounted) {
@@ -283,7 +297,10 @@ function TopologyCanvasInner({
           if (!ghostReasons.has(edge.sourceRepoId)) {
             ghostReasons.set(
               edge.sourceRepoId,
-              `${formatCoChangeLabel(edge.weight)} with ${edge.targetSlug}`,
+              t("inspector.topology.coChangedWith", {
+                relation: formatCoChange(edge.weight),
+                repo: edge.targetSlug,
+              }),
             );
           }
         }
@@ -295,7 +312,7 @@ function TopologyCanvasInner({
       visibleEdges: localEdges,
       ghostReasonByRepoId: ghostReasons,
     };
-  }, [mode, repos, repoEdges, activeMounts]);
+  }, [mode, repos, repoEdges, activeMounts, formatCoChange, t]);
 
   // Highlight the selected repository and its direct co-change neighbors
 
@@ -328,13 +345,13 @@ function TopologyCanvasInner({
       try {
         await vaelApi.mountRepo(task.id, { repoRef: slug });
         await refreshTasks();
-        setStatusFeedback(`Mounted ${slug}`);
+        setStatusFeedback(t("inspector.topology.mountedFeedback", { slug }));
         setTimeout(() => setStatusFeedback(null), 2400);
       } finally {
         setMountingSlug(null);
       }
     },
-    [task, isTaskClosed, mountingSlug, refreshTasks],
+    [task, isTaskClosed, mountingSlug, refreshTasks, t],
   );
 
   const handleSelectEdge = useCallback((edgeId: string) => {
@@ -403,7 +420,7 @@ function TopologyCanvasInner({
         type: "coChangeEdge",
         data: {
           edgeRecord: edge,
-          label: formatCoChangeLabel(edge.weight),
+          label: formatCoChange(edge.weight),
           highlighted: isHighlighted,
           dimmed: isDimmed,
           onSelectEdge: handleSelectEdge,
@@ -427,6 +444,7 @@ function TopologyCanvasInner({
     isTaskClosed,
     handleQuickMount,
     handleSelectEdge,
+    formatCoChange,
   ]);
 
   // Refit view cleanly whenever direction or visible node count changes
@@ -467,10 +485,10 @@ function TopologyCanvasInner({
         <div className={styles.emptyCanvas}>
           <FolderGit2 size={22} color="var(--text-muted)" />
           <div style={{ fontSize: 13.5, fontWeight: 560, color: "var(--text-primary)" }}>
-            No repositories in your pool yet
+            {t("inspector.topology.emptyPoolTitle")}
           </div>
           <span style={{ fontSize: 12.5, maxWidth: "42ch" }}>
-            Register repositories, then complete multi-repo tasks to see which ones change together.
+            {t("inspector.topology.emptyPoolBody")}
           </span>
         </div>
       </div>
@@ -483,11 +501,10 @@ function TopologyCanvasInner({
         <div className={styles.emptyCanvas}>
           <FolderGit2 size={22} color="var(--text-muted)" />
           <div style={{ fontSize: 13.5, fontWeight: 560, color: "var(--text-primary)" }}>
-            Auto-mount workspace
+            {t("inspector.topology.emptyTaskTitle")}
           </div>
           <span style={{ fontSize: 12.5, maxWidth: "36ch" }}>
-            No repositories mounted yet. Mount one below to reveal the repositories that usually
-            change with it.
+            {t("inspector.topology.emptyTaskBody")}
           </span>
           {!isTaskClosed && repos.length > 0 && (
             <div
@@ -509,7 +526,9 @@ function TopologyCanvasInner({
                   onClick={() => void handleQuickMount(r.slug)}
                 >
                   <Plus size={11} color="var(--accent-interactive)" />
-                  <span className="mono">{mountingSlug === r.slug ? "Mounting..." : r.slug}</span>
+                  <span className="mono">
+                    {mountingSlug === r.slug ? t("inspector.topology.mounting") : r.slug}
+                  </span>
                 </button>
               ))}
             </div>
@@ -555,18 +574,18 @@ function TopologyCanvasInner({
             <div className={styles.topLeftPanel}>
               {mode === "global" ? (
                 <span className={styles.summaryBadge}>
-                  <span>
-                    {repos.length} repo{repos.length === 1 ? "" : "s"}
-                  </span>
+                  <span>{t("common.units.repos", { count: repos.length })}</span>
                 </span>
               ) : (
                 <span className={styles.summaryBadge}>
                   <span className={styles.nodeDot} data-state="mounted" />
-                  <span>{activeMounts.length} mounted</span>
+                  <span>
+                    {t("inspector.topology.mountedCount", { count: activeMounts.length })}
+                  </span>
                   {ghostCount > 0 && (
                     <>
                       <span style={{ opacity: 0.4 }}>·</span>
-                      <span>{ghostCount} related</span>
+                      <span>{t("inspector.topology.relatedCount", { count: ghostCount })}</span>
                     </>
                   )}
                 </span>
@@ -590,21 +609,33 @@ function TopologyCanvasInner({
                 type="button"
                 className={styles.toolBtn}
                 title={
-                  direction === "LR" ? "Switch to vertical layout" : "Switch to horizontal layout"
+                  direction === "LR"
+                    ? t("inspector.topology.switchVertical")
+                    : t("inspector.topology.switchHorizontal")
+                }
+                aria-label={
+                  direction === "LR"
+                    ? t("inspector.topology.switchVertical")
+                    : t("inspector.topology.switchHorizontal")
                 }
                 onClick={() => setDirection((d) => (d === "LR" ? "TB" : "LR"))}
               >
                 {direction === "LR" ? <Rows2 size={12} /> : <Columns2 size={12} />}
-                <span>{direction}</span>
+                <span>
+                  {direction === "LR"
+                    ? t("inspector.topology.layoutLR")
+                    : t("inspector.topology.layoutTB")}
+                </span>
               </button>
               <button
                 type="button"
                 className={styles.toolBtn}
-                title="Fit topology to view"
+                title={t("inspector.topology.fitTitle")}
+                aria-label={t("inspector.topology.fitTitle")}
                 onClick={() => void fitView({ padding: 0.24, duration: 220, maxZoom: 1.15 })}
               >
                 <Maximize2 size={12} />
-                <span>Fit</span>
+                <span>{t("inspector.topology.fit")}</span>
               </button>
             </div>
           </Panel>
@@ -613,10 +644,7 @@ function TopologyCanvasInner({
 
       {/* Subtle onboarding hint when global graph has no edges yet */}
       {mode === "global" && visibleEdges.length === 0 && !selectedRepo && !selectedEdge && (
-        <div className={styles.hintBanner}>
-          Complete a multi-repo task to grow the map: repositories changed together are linked
-          automatically.
-        </div>
+        <div className={styles.hintBanner}>{t("inspector.topology.noEdgesHint")}</div>
       )}
 
       {/* Selected Node Inspector Card */}
@@ -647,7 +675,7 @@ function TopologyCanvasInner({
                   style={{ padding: "4px 9px", fontSize: 11.5 }}
                   onClick={() => onStartTaskWithRepo(selectedRepo.slug)}
                 >
-                  <Play size={11} /> Start task
+                  <Play size={11} /> {t("inspector.topology.startTask")}
                 </button>
               )}
               {mode === "task" && !isTaskClosed && !mountByRepoId.has(selectedRepo.id) && (
@@ -658,7 +686,7 @@ function TopologyCanvasInner({
                   disabled={Boolean(mountingSlug)}
                   onClick={() => void handleQuickMount(selectedRepo.slug)}
                 >
-                  <Plus size={11} /> Mount worktree
+                  <Plus size={11} /> {t("inspector.topology.mountWorktree")}
                 </button>
               )}
               {mode === "task" && mountByRepoId.has(selectedRepo.id) && onSwitchToDiff && (
@@ -668,7 +696,7 @@ function TopologyCanvasInner({
                   style={{ padding: "4px 9px", fontSize: 11.5 }}
                   onClick={onSwitchToDiff}
                 >
-                  Diff
+                  {t("inspector.tab.diff")}
                 </button>
               )}
               {mode === "task" && !isTaskClosed && mountByRepoId.has(selectedRepo.id) && (
@@ -682,13 +710,13 @@ function TopologyCanvasInner({
                     if (m) void handleUnmountSelected(m.mountSlug);
                   }}
                 >
-                  <Trash2 size={11} /> Unmount
+                  <Trash2 size={11} /> {t("inspector.workspace.unmount")}
                 </button>
               )}
               <button
                 type="button"
                 className={styles.inspectorCloseBtn}
-                aria-label="Close inspector"
+                aria-label={t("inspector.diff.closeInspector")}
                 onClick={() => setSelectedNodeId(null)}
               >
                 <X size={13} />
@@ -704,7 +732,9 @@ function TopologyCanvasInner({
 
           {mode === "global" && relatedTasksForSelectedRepo.length > 0 && (
             <div className={ui.row} style={{ gap: 6, flexWrap: "wrap" }}>
-              <span style={{ fontSize: 11, color: "var(--text-muted)" }}>Recent tasks:</span>
+              <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                {t("inspector.topology.recentTasks")}
+              </span>
               {relatedTasksForSelectedRepo.map((t) => (
                 <button
                   key={t.id}
@@ -728,7 +758,7 @@ function TopologyCanvasInner({
             <div className={ui.row} style={{ gap: 7, fontSize: 12.5 }}>
               <strong className="mono">{selectedEdge.sourceSlug}</strong>
               <span className={ui.monoChip} style={{ color: "var(--accent-interactive)" }}>
-                {formatCoChangeLabel(selectedEdge.weight)}
+                {formatCoChange(selectedEdge.weight)}
               </span>
               <strong className="mono">{selectedEdge.targetSlug}</strong>
             </div>
@@ -740,13 +770,13 @@ function TopologyCanvasInner({
                   style={{ padding: "3px 7px", fontSize: 11 }}
                   onClick={() => selectTask(selectedEdge.lastSeenTaskId ?? null)}
                 >
-                  Last task
+                  {t("inspector.topology.lastTask")}
                 </button>
               )}
               <button
                 type="button"
                 className={styles.inspectorCloseBtn}
-                aria-label="Close edge inspector"
+                aria-label={t("inspector.topology.closeEdgeInspector")}
                 onClick={() => setSelectedEdgeId(null)}
               >
                 <X size={13} />
@@ -754,8 +784,7 @@ function TopologyCanvasInner({
             </div>
           </div>
           <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-            Changed together in {selectedEdge.weight} completed task
-            {selectedEdge.weight === 1 ? "" : "s"}.
+            {t("inspector.topology.changedTogetherSentence", { count: selectedEdge.weight })}
           </div>
         </div>
       )}

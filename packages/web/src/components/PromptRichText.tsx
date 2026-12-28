@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import type { AttachmentRecord } from "@vael/shared";
 import { useMemo, useState } from "react";
 import {
@@ -28,6 +29,7 @@ function InlineImageAttachmentToken({
   tooltip: string;
   onOpenLightbox: (url: string) => void;
 }) {
+  const { t } = useT();
   const { url } = useAuthenticatedAttachmentUrl(attachment.id, isRasterImageAttachment(attachment));
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
 
@@ -67,7 +69,9 @@ function InlineImageAttachmentToken({
               {dims ? `${dims.w}×${dims.h} · ` : ""}
               {formatAttachmentSize(attachment.sizeBytes)}
             </span>
-            <span>{dims && dims.w <= 480 && dims.h <= 360 ? "1:1" : "Fit"}</span>
+            <span>
+              {dims && dims.w <= 480 && dims.h <= 360 ? "1:1" : t("composer.richText.fit")}
+            </span>
           </span>
         </span>
       )}
@@ -91,6 +95,7 @@ export function PromptRichText({
   onOpenRepoFiles?: (mountSlug: string) => void;
   onOpenTask?: (taskId: string) => void;
 }) {
+  const { t } = useT();
   const [lightbox, setLightbox] = useState<{ items: LightboxImageItem[]; index: number } | null>(
     null,
   );
@@ -219,13 +224,13 @@ export function PromptRichText({
             : undefined;
 
         const tooltip = isClickableFile
-          ? `${seg.tooltip} — Click to preview SKILL.md`
+          ? t("composer.richText.tooltipPreviewSkill", { tooltip: seg.tooltip })
           : isClickableRepo
-            ? `${seg.tooltip} — Click to browse files`
+            ? t("composer.richText.tooltipBrowseFiles", { tooltip: seg.tooltip })
             : isClickableTask
-              ? `${seg.tooltip} — Click to open task`
+              ? t("composer.richText.tooltipOpenTask", { tooltip: seg.tooltip })
               : isClickablePreset
-                ? `${seg.tooltip} — Click to inspect Orchestrator presets`
+                ? t("composer.richText.tooltipInspectPresets", { tooltip: seg.tooltip })
                 : seg.tooltip;
 
         return (

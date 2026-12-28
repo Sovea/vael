@@ -26,11 +26,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  DesktopRoleSummary,
-  HubProbeResult,
-  MigrateHubToRemoteResult,
-} from "../../../common/types.js";
+import type { HubProbeResult, MigrateHubToRemoteResult } from "../../../common/types.js";
 import { DesktopSelect, DesktopSwitch } from "../../components/DesktopControls.js";
 import { HubTransportDrawer } from "../../components/HubTransportDrawer.js";
 import {
@@ -140,13 +136,6 @@ function AstralVeilMark({ size = 34 }: { readonly size?: number }) {
   );
 }
 
-const ROLE_LABELS: Readonly<Record<DesktopRoleSummary, string>> = {
-  "all-in-one": "Hub + Local Node",
-  "panel-node": "Panel + Local Node",
-  "panel-server": "Panel + Hub",
-  "panel-only": "Panel only",
-};
-
 const EDITOR_OPTIONS = [
   { value: "vscode", label: "VS Code" },
   { value: "cursor", label: "Cursor" },
@@ -154,8 +143,12 @@ const EDITOR_OPTIONS = [
   { value: "windsurf", label: "Windsurf" },
 ] as const;
 
-function formatShortcutDisplay(raw: string | null, platform: string | undefined): string {
-  if (!raw) return "Unavailable";
+function formatShortcutDisplay(
+  raw: string | null,
+  platform: string | undefined,
+  unavailableLabel: string,
+): string {
+  if (!raw) return unavailableLabel;
   if (platform === "macos") {
     return raw.replace("CommandOrControl", "⌘").replaceAll("+", " ");
   }
@@ -163,7 +156,7 @@ function formatShortcutDisplay(raw: string | null, platform: string | undefined)
 }
 
 export function LauncherApp() {
-  const { t } = useT();
+  const { t, rich } = useT();
   const adminApi = getDesktopAdminApi();
   const hubsState = useDesktopHubs();
   const runtimeState = useDesktopRuntime();
@@ -460,8 +453,18 @@ export function LauncherApp() {
     try {
       const res = await adminApi.exportLocalHubBundle();
       if (!res.canceled && res.savedPath) {
+        const sizeKb = (res.bytes / 1024).toFixed(1);
         setMigrationNotice(
-          `Saved ${(res.bytes / 1024).toFixed(1)} KB bundle to ${res.savedPath}${res.sourceNodeId ? ` (${res.sourceNodeId})` : ""}.`,
+          res.sourceNodeId
+            ? t("desktop.launcher.migration.exportSavedWithNode", {
+                sizeKb,
+                path: res.savedPath,
+                nodeId: res.sourceNodeId,
+              })
+            : t("desktop.launcher.migration.exportSaved", {
+                sizeKb,
+                path: res.savedPath,
+              }),
         );
       }
     } catch (err) {
@@ -486,7 +489,12 @@ export function LauncherApp() {
       });
       setMigrationResult(res);
       setMigrationNotice(
-        `Migrated ${res.tasksImported} task(s), ${res.reposImported} repo(s), and ${res.attachmentsRestored} attachment(s) to ${res.targetHubUrl}.`,
+        t("desktop.launcher.migration.migratedNotice", {
+          tasks: res.tasksImported,
+          repos: res.reposImported,
+          attachments: res.attachmentsRestored,
+          targetUrl: res.targetHubUrl,
+        }),
       );
     } catch (err) {
       setMigrationError(err instanceof Error ? err.message : String(err));
@@ -498,6 +506,30 @@ export function LauncherApp() {
   const effectiveLocalError = localError ?? runtimeState.lastError;
   const effectiveRemoteError = remoteError ?? hubsState.lastError;
 
+  const roleLabel = (() => {
+    switch (runtimeState.roleSummary) {
+      case "all-in-one":
+        return t("desktop.role.allInOne");
+      case "panel-node":
+        return t("desktop.role.panelNode");
+      case "panel-server":
+        return t("desktop.role.panelServer");
+      case "panel-only":
+        return t("desktop.role.panelOnly");
+    }
+  })();
+
+  const formatHubMode = (mode: "embedded" | "hub-only"): string =>
+    mode === "embedded"
+      ? t("desktop.launcher.hubMode.embedded")
+      : t("desktop.launcher.hubMode.hubOnly");
+
+  const shortcutDisplay = formatShortcutDisplay(
+    runtimeState.globalShortcut,
+    adminApi?.platform,
+    t("desktop.launcher.shortcut.unavailable"),
+  );
+
   return (
     <div className="launcher-shell" data-platform={adminApi?.platform ?? "unknown"}>
       {/* Left Instrument Rail */}
@@ -507,9 +539,9 @@ export function LauncherApp() {
           <div className="brand-copy">
             <div className="brand-name-row">
               <span className="brand-name">{brandName}</span>
-              <span className="role-pill">{ROLE_LABELS[runtimeState.roleSummary]}</span>
+              <span className="role-pill">{roleLabel}</span>
             </div>
-            <span className="brand-sub">Desktop Workspace</span>
+            <span className="brand-sub">{t("desktop.launcher.brand.subtitle")}</span>
           </div>
         </div>
 
@@ -543,11 +575,13 @@ export function LauncherApp() {
                   >
                     <span className="module-title">
                       <span className="status-dot" data-status={runtimeState.localHubStatus} />
-                      <span>This machine</span>
+                      <span>{t("desktop.launcher.local.title")}</span>
                     </span>
                     <span className="module-head-meta">
                       <span className="module-status-hint">
-                        {localPanelExpanded ? "Hide" : "Local Hub off"}
+                        {localPanelExpanded
+                          ? t("desktop.launcher.local.hide")
+                          : t("desktop.launcher.local.statusOff")}
                       </span>
                       <ChevronRight
                         size={13}
@@ -560,7 +594,7 @@ export function LauncherApp() {
                   <>
                     <span className="module-title">
                       <span className="status-dot" data-status={runtimeState.localHubStatus} />
-                      <span>This machine</span>
+                      <span>{t("desktop.launcher.local.title")}</span>
                     </span>
                     <button
                       type="button"
@@ -569,7 +603,7 @@ export function LauncherApp() {
                       onClick={() => void handleProbeLocal()}
                     >
                       <RefreshCw size={12} />
-                      Re-check
+                      {t("desktop.launcher.local.recheck")}
                     </button>
                   </>
                 )}
@@ -580,8 +614,11 @@ export function LauncherApp() {
                   {canCollapseLocal && (
                     <div className="module-inline-tools">
                       <span className="muted">
-                        Optional local Hub on{" "}
-                        <span className="mono">{runtimeState.localHubUrl}</span>
+                        {rich(
+                          "desktop.launcher.local.optionalAt",
+                          { url: runtimeState.localHubUrl },
+                          { mono: (children) => <span className="mono">{children}</span> },
+                        )}
                       </span>
                       <button
                         type="button"
@@ -590,23 +627,30 @@ export function LauncherApp() {
                         onClick={() => void handleProbeLocal()}
                       >
                         <RefreshCw size={12} />
-                        Re-check
+                        {t("desktop.launcher.local.recheck")}
                       </button>
                     </div>
                   )}
 
                   {localHubRunning ? (
                     <div className="muted">
-                      {runtimeState.localHubSource === "managed" ? "Managed" : "Attached"} at{" "}
-                      <span className="mono">{runtimeState.localHubUrl}</span>
+                      {rich(
+                        runtimeState.localHubSource === "managed"
+                          ? "desktop.launcher.local.runningManaged"
+                          : "desktop.launcher.local.runningAttached",
+                        { url: runtimeState.localHubUrl },
+                        { mono: (children) => <span className="mono">{children}</span> },
+                      )}
                       {runtimeState.localHubVersion ? ` · v${runtimeState.localHubVersion}` : ""}
-                      {runtimeState.localHubMode ? ` · ${runtimeState.localHubMode}` : ""}
+                      {runtimeState.localHubMode
+                        ? ` · ${formatHubMode(runtimeState.localHubMode)}`
+                        : ""}
                     </div>
                   ) : !canCollapseLocal ? (
                     <div className="muted">
                       {runtimeState.localHubStatus === "probing"
-                        ? `Checking ${runtimeState.localHubUrl}…`
-                        : `No local Hub on ${runtimeState.localHubUrl}. Start one here or connect on the right.`}
+                        ? t("desktop.launcher.local.checking", { url: runtimeState.localHubUrl })
+                        : t("desktop.launcher.local.notFound", { url: runtimeState.localHubUrl })}
                     </div>
                   ) : null}
 
@@ -624,7 +668,9 @@ export function LauncherApp() {
                           }
                           onClick={() => localHub && void handleConnectHub(localHub.id, "local")}
                         >
-                          {connectingHubId === localHub?.id ? "Connecting…" : "Open local Hub"}
+                          {connectingHubId === localHub?.id
+                            ? t("common.status.connecting")
+                            : t("desktop.launcher.local.openHub")}
                           <ArrowRight size={13} />
                         </button>
                         <div className="row">
@@ -636,7 +682,9 @@ export function LauncherApp() {
                             onClick={() => void handleExportLocalHub()}
                           >
                             <Download size={12} />
-                            {migrationBusy ? "Exporting…" : "Export backup"}
+                            {migrationBusy
+                              ? t("desktop.launcher.local.exporting")
+                              : t("desktop.launcher.local.exportBackup")}
                           </button>
                           {runtimeState.localHubSource === "managed" && (
                             <button
@@ -646,7 +694,7 @@ export function LauncherApp() {
                               onClick={() => void handleStopLocalHub()}
                             >
                               <Square size={11} />
-                              Stop
+                              {t("common.actions.stop")}
                             </button>
                           )}
                         </div>
@@ -664,18 +712,18 @@ export function LauncherApp() {
                         >
                           <Play size={12} />
                           {runtimeState.localHubStatus === "starting"
-                            ? "Starting…"
-                            : "Start local Hub"}
+                            ? t("common.status.starting")
+                            : t("desktop.launcher.local.startHub")}
                         </button>
                         {runtimeState.sidecarAvailable && (
                           <div className="machine-sub-row">
                             <label className="inline-switch" htmlFor="launcher-hub-only-switch">
-                              <span>Hub only (no local node)</span>
+                              <span>{t("desktop.launcher.local.hubOnlyLabel")}</span>
                               <DesktopSwitch
                                 id="launcher-hub-only-switch"
                                 checked={hubOnlyStart}
                                 onChange={setHubOnlyStart}
-                                ariaLabel="Start as Hub only without local execution node"
+                                ariaLabel={t("desktop.launcher.local.hubOnlyAria")}
                               />
                             </label>
                           </div>
@@ -694,9 +742,14 @@ export function LauncherApp() {
                   {runtimeState.localHubUpdateAvailable && !runtimeState.localHubIncompatible && (
                     <div className="notice" data-tone="warn">
                       <div style={{ marginBottom: 6 }}>
-                        Local service <span className="mono">v{runtimeState.localHubVersion}</span>{" "}
-                        is older than{" "}
-                        <span className="mono">v{adminApi?.appVersion ?? "0.1.0"}</span>.
+                        {rich(
+                          "desktop.launcher.local.updateAvailable",
+                          {
+                            currentVersion: runtimeState.localHubVersion ?? "",
+                            appVersion: adminApi?.appVersion ?? "0.1.0",
+                          },
+                          { mono: (children) => <span className="mono">{children}</span> },
+                        )}
                       </div>
                       <button
                         type="button"
@@ -704,7 +757,7 @@ export function LauncherApp() {
                         onClick={() => void handleUpgradeLocalService()}
                       >
                         <ArrowUpCircle size={12} />
-                        Upgrade
+                        {t("common.actions.upgrade")}
                       </button>
                     </div>
                   )}
@@ -726,18 +779,25 @@ export function LauncherApp() {
                       <Cpu size={13} className="muted-icon" />
                       {runtimeState.localNodeStatus === "embedded_in_server" ? (
                         <span>
-                          Execution node embedded (
-                          <span className="mono">{runtimeState.localNodeId}</span>).
+                          {rich(
+                            "desktop.launcher.local.nodeEmbedded",
+                            { nodeId: runtimeState.localNodeId ?? "" },
+                            { mono: (children) => <span className="mono">{children}</span> },
+                          )}
                         </span>
                       ) : runtimeState.localNodeStatus === "managed" ? (
                         <span className="node-online-text">
-                          Node <span className="mono">{runtimeState.localNodeId}</span> mounted on{" "}
-                          <span className="mono">{runtimeState.localNodeTargetHubUrl}</span>
+                          {rich(
+                            "desktop.launcher.local.nodeMounted",
+                            {
+                              nodeId: runtimeState.localNodeId ?? "",
+                              targetUrl: runtimeState.localNodeTargetHubUrl ?? "",
+                            },
+                            { mono: (children) => <span className="mono">{children}</span> },
+                          )}
                         </span>
                       ) : (
-                        <span>
-                          Execution node idle. Mount onto any remote Hub to run tasks locally.
-                        </span>
+                        <span>{t("desktop.launcher.local.nodeIdle")}</span>
                       )}
                     </div>
                     {runtimeState.localNodeStatus === "managed" && (
@@ -746,7 +806,7 @@ export function LauncherApp() {
                         className="btn btn-sm btn-danger"
                         onClick={() => void handleDisableLocalNode()}
                       >
-                        Stop
+                        {t("common.actions.stop")}
                       </button>
                     )}
                   </div>
@@ -767,10 +827,10 @@ export function LauncherApp() {
           <section className="rail-handoff">
             <span className="rail-handoff-title">
               <ArrowRightLeft size={13} />
-              Move local Hub to a server
+              {t("desktop.launcher.migration.title")}
             </span>
             <DesktopSelect
-              ariaLabel="Target remote Hub"
+              ariaLabel={t("desktop.launcher.migration.targetHubAria")}
               placement="top"
               value={migrationTargetHubId || remoteHubs[0]?.id || ""}
               options={migrationTargetOptions}
@@ -785,7 +845,9 @@ export function LauncherApp() {
               onClick={() => void handleMigrateToRemote()}
             >
               <ArrowRightLeft size={12} />
-              {migrationBusy ? "Migrating…" : "Migrate Hub"}
+              {migrationBusy
+                ? t("desktop.launcher.migration.migrating")
+                : t("desktop.launcher.migration.migrateButton")}
             </button>
             {migrationError && (
               <div className="notice" data-tone="error">
@@ -800,10 +862,10 @@ export function LauncherApp() {
             {migrationResult && (
               <div className="notice" data-tone={migrationResult.reloaded ? "ok" : "warn"}>
                 {migrationResult.reloaded
-                  ? "Target Hub hot-reloaded in place."
-                  : "Restart target Hub to activate."}{" "}
+                  ? t("desktop.launcher.migration.reloaded")
+                  : t("desktop.launcher.migration.restartRequired")}{" "}
                 {migrationResult.autoReattachedNode ? (
-                  "Re-attached automatically."
+                  t("desktop.launcher.migration.autoReattached")
                 ) : (
                   <span className="mono">{migrationResult.reattachCommand}</span>
                 )}
@@ -818,12 +880,14 @@ export function LauncherApp() {
         <footer className="rail-footer">
           <div className="rail-meta">
             <span>
-              Toggle
-              <kbd className="kbd">
-                {formatShortcutDisplay(runtimeState.globalShortcut, adminApi?.platform)}
-              </kbd>
+              {t("desktop.launcher.footer.toggle")}
+              <kbd className="kbd">{shortcutDisplay}</kbd>
             </span>
-            <span>Keychain {runtimeState.keychainAvailable ? "ready" : "off"}</span>
+            <span>
+              {runtimeState.keychainAvailable
+                ? t("desktop.launcher.footer.keychainReady")
+                : t("desktop.launcher.footer.keychainOff")}
+            </span>
           </div>
           <div className="rail-footer-actions">
             <button
@@ -832,16 +896,22 @@ export function LauncherApp() {
               onClick={() => setPrefsOpen(true)}
             >
               <Settings size={13} />
-              Preferences
+              {t("desktop.launcher.footer.preferences")}
             </button>
             <button
               type="button"
               className="btn btn-ghost btn-sm"
               onClick={toggleTheme}
-              title={`Switch to ${theme === "dark" ? "Light" : "Dark"} theme`}
+              title={
+                theme === "dark"
+                  ? t("desktop.launcher.footer.switchToLightTitle")
+                  : t("desktop.launcher.footer.switchToDarkTitle")
+              }
             >
               {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
-              {theme === "dark" ? "Light" : "Dark"}
+              {theme === "dark"
+                ? t("settings.appearance.theme.light")
+                : t("settings.appearance.theme.dark")}
             </button>
           </div>
         </footer>
@@ -853,11 +923,8 @@ export function LauncherApp() {
         <div className="stage-scroll">
           <div className="stage-inner">
             <header className="stage-hero">
-              <h1>Connect to a Hub</h1>
-              <p>
-                Open a saved Hub or connect to one over LAN, Tailscale, or an authenticated reverse
-                proxy.
-              </p>
+              <h1>{t("desktop.launcher.hero.title")}</h1>
+              <p>{t("desktop.launcher.hero.subtitle")}</p>
             </header>
 
             {runtimeState.pendingCert && (
@@ -867,8 +934,8 @@ export function LauncherApp() {
                     <ShieldAlert size={15} />
                     <span>
                       {runtimeState.pendingCert.mismatch
-                        ? "Certificate fingerprint changed"
-                        : "Untrusted self-signed HTTPS certificate"}
+                        ? t("desktop.launcher.cert.fingerprintChanged")
+                        : t("desktop.launcher.cert.untrustedSelfSigned")}
                     </span>
                   </span>
                   <div className="row">
@@ -877,7 +944,7 @@ export function LauncherApp() {
                       className="btn btn-sm"
                       onClick={() => void adminApi?.dismissPendingCertificate()}
                     >
-                      Cancel
+                      {t("common.actions.cancel")}
                     </button>
                     <button
                       type="button"
@@ -885,7 +952,7 @@ export function LauncherApp() {
                       onClick={() => void adminApi?.trustPendingCertificate()}
                     >
                       <ShieldCheck size={13} />
-                      Trust &amp; connect
+                      {t("desktop.launcher.cert.trustAndConnect")}
                     </button>
                   </div>
                 </div>
@@ -894,19 +961,36 @@ export function LauncherApp() {
                   data-tone={runtimeState.pendingCert.mismatch ? "error" : "warn"}
                 >
                   <div>
-                    Origin: <span className="mono">{runtimeState.pendingCert.origin}</span>
+                    {rich(
+                      "desktop.launcher.cert.origin",
+                      { origin: runtimeState.pendingCert.origin },
+                      { mono: (children) => <span className="mono">{children}</span> },
+                    )}
                   </div>
                   <div>
-                    Subject: <span className="mono">{runtimeState.pendingCert.subjectName}</span> ·
-                    Issuer: <span className="mono">{runtimeState.pendingCert.issuerName}</span>
+                    {rich(
+                      "desktop.launcher.cert.subjectIssuer",
+                      {
+                        subject: runtimeState.pendingCert.subjectName,
+                        issuer: runtimeState.pendingCert.issuerName,
+                      },
+                      { mono: (children) => <span className="mono">{children}</span> },
+                    )}
                   </div>
                   <div>
-                    SHA-256: <span className="mono">{runtimeState.pendingCert.fingerprint}</span>
+                    {rich(
+                      "desktop.launcher.cert.sha256",
+                      { fingerprint: runtimeState.pendingCert.fingerprint },
+                      { mono: (children) => <span className="mono">{children}</span> },
+                    )}
                   </div>
                   {runtimeState.pendingCert.previousFingerprint && (
                     <div>
-                      Previous:{" "}
-                      <span className="mono">{runtimeState.pendingCert.previousFingerprint}</span>
+                      {rich(
+                        "desktop.launcher.cert.previous",
+                        { fingerprint: runtimeState.pendingCert.previousFingerprint },
+                        { mono: (children) => <span className="mono">{children}</span> },
+                      )}
                     </div>
                   )}
                 </div>
@@ -921,7 +1005,11 @@ export function LauncherApp() {
                   ref={urlInputRef}
                   className="connect-input"
                   type="text"
-                  placeholder={`${brandCli}.example.com, mac-mini.ts.net, or 192.168.1.20:${defaultHubPort}`}
+                  aria-label={t("desktop.launcher.connect.urlAria")}
+                  placeholder={t("desktop.launcher.connect.urlPlaceholder", {
+                    cli: brandCli,
+                    port: defaultHubPort,
+                  })}
                   value={hubUrlInput}
                   onChange={(e) => {
                     setHubUrlInput(e.target.value);
@@ -933,7 +1021,8 @@ export function LauncherApp() {
                 <input
                   className="connect-label-input"
                   type="text"
-                  placeholder="Label (optional)"
+                  aria-label={t("desktop.launcher.connect.labelAria")}
+                  placeholder={t("desktop.launcher.connect.labelPlaceholder")}
                   value={hubLabelInput}
                   onChange={(e) => setHubLabelInput(e.target.value)}
                 />
@@ -943,26 +1032,28 @@ export function LauncherApp() {
                   disabled={!adminApi || formBusy || !hubUrlInput.trim()}
                   onClick={() => void handleProbeRemote()}
                 >
-                  Probe
+                  {t("desktop.launcher.connect.probeButton")}
                 </button>
                 <button
                   type="submit"
                   className="btn btn-primary btn-sm"
                   disabled={!adminApi || formBusy || !hubUrlInput.trim()}
                 >
-                  Connect
+                  {t("desktop.launcher.connect.connectButton")}
                   <ArrowRight size={12} />
                 </button>
               </form>
 
               {probePreview?.reachable && (
                 <div className="notice" data-tone="ok">
-                  Reachable ({probePreview.latencyMs ?? 0}ms)
+                  {t("desktop.launcher.connect.probeReachable", {
+                    latencyMs: probePreview.latencyMs ?? 0,
+                  })}
                   {probePreview.resolvedUrl !== probePreview.url
                     ? ` · ${probePreview.resolvedUrl}`
                     : ""}
                   {probePreview.appVersion ? ` · v${probePreview.appVersion}` : ""}
-                  {probePreview.mode ? ` · ${probePreview.mode}` : ""}
+                  {probePreview.mode ? ` · ${formatHubMode(probePreview.mode)}` : ""}
                 </div>
               )}
 
@@ -971,10 +1062,10 @@ export function LauncherApp() {
                   <span>
                     <strong>
                       {probePreview.authHint === "http_basic"
-                        ? "HTTP Basic Auth required"
+                        ? t("desktop.launcher.connect.authBasicRequired")
                         : probePreview.status === "not_vael_or_auth"
-                          ? "HTML response detected"
-                          : "Sign-in required"}
+                          ? t("desktop.launcher.connect.authHtmlDetected")
+                          : t("desktop.launcher.connect.authSignInRequired")}
                     </strong>{" "}
                     — {probePreview.error}
                   </span>
@@ -985,7 +1076,7 @@ export function LauncherApp() {
                     onClick={() => void addAndConnectCurrentInput()}
                   >
                     <LogIn size={12} />
-                    Sign in &amp; Open
+                    {t("desktop.launcher.connect.signInAndOpen")}
                   </button>
                 </div>
               )}
@@ -1001,9 +1092,9 @@ export function LauncherApp() {
             {remoteHubs.length > 0 ? (
               <section className="section-block">
                 <div className="section-bar">
-                  <span className="section-label">Saved Hubs</span>
+                  <span className="section-label">{t("desktop.launcher.hubs.title")}</span>
                   <span className="mono" style={{ color: "var(--text-muted)" }}>
-                    {remoteHubs.length} {remoteHubs.length === 1 ? "Hub" : "Hubs"}
+                    {t("desktop.launcher.hubs.count", { count: remoteHubs.length })}
                   </span>
                 </div>
 
@@ -1032,27 +1123,31 @@ export function LauncherApp() {
                                 {hub.hasProxyHeaders && (
                                   <span
                                     className="token-badge"
-                                    title={`Proxy headers saved in OS Keychain: ${(hub.proxyHeaderNames ?? []).join(", ")}`}
+                                    title={t("desktop.launcher.hubs.proxyHeadersTitle", {
+                                      headers: (hub.proxyHeaderNames ?? []).join(", "),
+                                    })}
                                   >
                                     <Shield size={10} />
-                                    Proxy Auth
+                                    {t("desktop.launcher.hubs.proxyAuthBadge")}
                                   </span>
                                 )}
                                 {hub.hasStoredToken && (
                                   <span
                                     className="token-badge"
                                     data-tone="ok"
-                                    title="Bearer token saved in OS Keychain"
+                                    title={t("desktop.launcher.hubs.keychainTokenTitle")}
                                   >
                                     <KeyRound size={10} />
-                                    Keychain
+                                    {t("desktop.launcher.hubs.keychainBadge")}
                                   </span>
                                 )}
                               </span>
                               <span className="hub-item-url">
                                 {hub.url}
                                 {hub.lastVersion ? ` · v${hub.lastVersion}` : ""}
-                                {hub.nodeUrl ? ` · node: ${hub.nodeUrl}` : ""}
+                                {hub.nodeUrl
+                                  ? ` · ${t("desktop.launcher.hubs.nodeUrlMeta", { url: hub.nodeUrl })}`
+                                  : ""}
                               </span>
                             </div>
                           </div>
@@ -1066,15 +1161,15 @@ export function LauncherApp() {
                                 onClick={() => void handleEnableLocalNode(hub.id)}
                               >
                                 <Cpu size={12} />
-                                Mount as Node
+                                {t("desktop.launcher.hubs.mountAsNode")}
                               </button>
                             )}
                             <button
                               type="button"
                               className="btn btn-icon"
                               data-active={showTransport ? "true" : undefined}
-                              title="Proxy auth &amp; Node transport settings"
-                              aria-label="Proxy auth and Node transport settings"
+                              title={t("desktop.launcher.hubs.transportSettings")}
+                              aria-label={t("desktop.launcher.hubs.transportSettings")}
                               onClick={() => {
                                 setTransportHubId((cur) => (cur === hub.id ? null : hub.id));
                                 setNodeJoinHubId(null);
@@ -1085,8 +1180,8 @@ export function LauncherApp() {
                             <button
                               type="button"
                               className="btn btn-icon"
-                              title="Open in new window"
-                              aria-label="Open in new window"
+                              title={t("desktop.launcher.hubs.openNewWindow")}
+                              aria-label={t("desktop.launcher.hubs.openNewWindow")}
                               onClick={() => void adminApi?.openNewWindow(hub.id)}
                             >
                               <ExternalLink size={13} />
@@ -1094,8 +1189,8 @@ export function LauncherApp() {
                             <button
                               type="button"
                               className="btn btn-icon btn-danger"
-                              title="Remove Hub"
-                              aria-label="Remove Hub"
+                              title={t("desktop.launcher.hubs.removeHub")}
+                              aria-label={t("desktop.launcher.hubs.removeHub")}
                               onClick={() => void handleRemoveHub(hub.id)}
                             >
                               <Trash2 size={13} />
@@ -1106,7 +1201,9 @@ export function LauncherApp() {
                               disabled={connectingHubId === hub.id}
                               onClick={() => void handleConnectHub(hub.id, "remote")}
                             >
-                              {connectingHubId === hub.id ? "Connecting…" : "Open"}
+                              {connectingHubId === hub.id
+                                ? t("common.status.connecting")
+                                : t("common.actions.open")}
                               <ArrowRight size={12} />
                             </button>
                           </div>
@@ -1135,21 +1232,24 @@ export function LauncherApp() {
                         {showJoinAuth && (
                           <div className="join-auth-box">
                             <div className="muted">
-                              Enter a one-time pairing code or Hub bearer token to mount this
-                              machine on <strong>{hub.label}</strong>:
+                              {rich(
+                                "desktop.launcher.hubs.joinPrompt",
+                                { label: hub.label },
+                                { strong: (children) => <strong>{children}</strong> },
+                              )}
                             </div>
                             <div className="join-auth-row">
                               <input
                                 className="input"
                                 type="text"
-                                placeholder="Pairing code (e.g. ABCD-EFGH-IJKL)"
+                                placeholder={t("desktop.launcher.hubs.pairingCodePlaceholder")}
                                 value={nodePairingCode}
                                 onChange={(e) => setNodePairingCode(e.target.value)}
                               />
                               <input
                                 className="input"
                                 type="password"
-                                placeholder="Or Hub bearer token"
+                                placeholder={t("desktop.launcher.hubs.bearerTokenPlaceholder")}
                                 value={nodeHubToken}
                                 onChange={(e) => setNodeHubToken(e.target.value)}
                               />
@@ -1161,7 +1261,9 @@ export function LauncherApp() {
                                 }
                                 onClick={() => void handleEnableLocalNode(hub.id)}
                               >
-                                {nodeJoinBusy ? "Joining…" : "Join"}
+                                {nodeJoinBusy
+                                  ? t("desktop.launcher.hubs.joining")
+                                  : t("desktop.launcher.hubs.joinButton")}
                               </button>
                             </div>
                           </div>
@@ -1174,7 +1276,7 @@ export function LauncherApp() {
             ) : (
               <section className="section-block">
                 <div className="section-bar">
-                  <span className="section-label">Ways to connect</span>
+                  <span className="section-label">{t("desktop.launcher.quickStart.title")}</span>
                 </div>
                 <div className="empty-topologies">
                   <button
@@ -1188,10 +1290,11 @@ export function LauncherApp() {
                     <span className="topo-icon">
                       <Shield size={14} />
                     </span>
-                    <span className="topo-title">Reverse Proxy / SSO</span>
+                    <span className="topo-title">
+                      {t("desktop.launcher.quickStart.proxy.title")}
+                    </span>
                     <span className="topo-desc">
-                      Cloudflare Access, Authelia, Authentik, or Basic Auth with isolated per-Hub
-                      sessions.
+                      {t("desktop.launcher.quickStart.proxy.description")}
                     </span>
                     <span className="topo-example">{`${brandCli}.example.com`}</span>
                   </button>
@@ -1207,9 +1310,9 @@ export function LauncherApp() {
                     <span className="topo-icon">
                       <Server size={14} />
                     </span>
-                    <span className="topo-title">Tailscale or LAN</span>
+                    <span className="topo-title">{t("desktop.launcher.quickStart.lan.title")}</span>
                     <span className="topo-desc">
-                      Connect directly to an always-on Mac mini, Linux server, or GPU workstation.
+                      {t("desktop.launcher.quickStart.lan.description")}
                     </span>
                     <span className="topo-example">{`mac-mini.ts.net · :${defaultHubPort}`}</span>
                   </button>
@@ -1223,10 +1326,11 @@ export function LauncherApp() {
                     <span className="topo-icon">
                       <Laptop size={14} />
                     </span>
-                    <span className="topo-title">Run Locally</span>
+                    <span className="topo-title">
+                      {t("desktop.launcher.quickStart.local.title")}
+                    </span>
                     <span className="topo-desc">
-                      Run an embedded Hub on this machine — review options on the left and start
-                      anytime.
+                      {t("desktop.launcher.quickStart.local.description")}
                     </span>
                     <span className="topo-example">{`127.0.0.1:${defaultHubPort}`}</span>
                   </button>
@@ -1243,12 +1347,17 @@ export function LauncherApp() {
           <button
             type="button"
             className="prefs-scrim"
-            aria-label="Close preferences"
+            aria-label={t("desktop.launcher.prefs.closeAria")}
             onClick={() => setPrefsOpen(false)}
           />
-          <div className="prefs-dialog" role="dialog" aria-modal="true" aria-label="Preferences">
+          <div
+            className="prefs-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t("desktop.launcher.prefs.dialogAria")}
+          >
             <div className="prefs-head">
-              <span>Desktop Preferences</span>
+              <span>{t("desktop.launcher.prefs.title")}</span>
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
@@ -1299,9 +1408,9 @@ export function LauncherApp() {
               </div>
 
               <div className="pref-row">
-                <span className="pref-label">Default external editor</span>
+                <span className="pref-label">{t("desktop.launcher.prefs.defaultEditor")}</span>
                 <DesktopSelect
-                  ariaLabel="Default external editor"
+                  ariaLabel={t("desktop.launcher.prefs.defaultEditor")}
                   placement="bottom"
                   value={prefsState.preferredEditor}
                   options={EDITOR_OPTIONS}
@@ -1312,10 +1421,10 @@ export function LauncherApp() {
               </div>
 
               <div className="pref-row">
-                <span className="pref-label">Reopen last Hub on startup</span>
+                <span className="pref-label">{t("desktop.launcher.prefs.reopenLastHub")}</span>
                 <DesktopSwitch
                   checked={prefsState.reopenLastHubOnStartup}
-                  ariaLabel="Reopen last Hub on startup"
+                  ariaLabel={t("desktop.launcher.prefs.reopenLastHub")}
                   onChange={(checked) => {
                     void useDesktopPrefs.actions.updatePrefs({ reopenLastHubOnStartup: checked });
                   }}
@@ -1323,10 +1432,10 @@ export function LauncherApp() {
               </div>
 
               <div className="pref-row">
-                <span className="pref-label">Hide to system tray when closing window</span>
+                <span className="pref-label">{t("desktop.launcher.prefs.closeToTray")}</span>
                 <DesktopSwitch
                   checked={prefsState.closeToTray}
-                  ariaLabel="Hide to system tray when closing window"
+                  ariaLabel={t("desktop.launcher.prefs.closeToTray")}
                   onChange={(checked) => {
                     void useDesktopPrefs.actions.updatePrefs({ closeToTray: checked });
                   }}
@@ -1334,10 +1443,10 @@ export function LauncherApp() {
               </div>
 
               <div className="pref-row">
-                <span className="pref-label">Keep local services running on quit</span>
+                <span className="pref-label">{t("desktop.launcher.prefs.keepLocalService")}</span>
                 <DesktopSwitch
                   checked={prefsState.keepLocalServiceOnQuit}
-                  ariaLabel="Keep local services running on quit"
+                  ariaLabel={t("desktop.launcher.prefs.keepLocalService")}
                   onChange={(checked) => {
                     void useDesktopPrefs.actions.updatePrefs({ keepLocalServiceOnQuit: checked });
                   }}
@@ -1345,15 +1454,17 @@ export function LauncherApp() {
               </div>
 
               <div className="pref-row">
-                <span className="pref-label">Quick toggle shortcut</span>
-                <kbd className="kbd">
-                  {formatShortcutDisplay(runtimeState.globalShortcut, adminApi?.platform)}
-                </kbd>
+                <span className="pref-label">
+                  {t("desktop.launcher.prefs.quickToggleShortcut")}
+                </span>
+                <kbd className="kbd">{shortcutDisplay}</kbd>
               </div>
 
               {runtimeState.trustedCerts.length > 0 && (
                 <div className="prefs-certs">
-                  <span className="section-label">Trusted self-signed certificates</span>
+                  <span className="section-label">
+                    {t("desktop.launcher.prefs.trustedCertsTitle")}
+                  </span>
                   {runtimeState.trustedCerts.map((cert) => (
                     <div className="prefs-cert-item" key={cert.origin}>
                       <div className="hub-item-info">
@@ -1365,7 +1476,7 @@ export function LauncherApp() {
                         className="btn btn-sm btn-danger"
                         onClick={() => void adminApi?.revokeCertificate(cert.origin)}
                       >
-                        Revoke
+                        {t("desktop.launcher.prefs.revokeCert")}
                       </button>
                     </div>
                   ))}

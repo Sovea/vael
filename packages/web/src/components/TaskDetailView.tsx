@@ -1,4 +1,5 @@
 import { Dialog } from "@base-ui/react/dialog";
+import { useT } from "@vael/i18n/react";
 import {
   type AgentCatalogEntry,
   type AttachmentRecord,
@@ -178,6 +179,7 @@ export function TaskDetailView({
   mountOpen: boolean;
   setMountOpen: (open: boolean) => void;
 }) {
+  const { t, rich } = useT();
   const { isCompact, isNarrow } = useViewport();
   const repos = useVaelStore((s) => s.repos);
   const tasks = useVaelStore((s) => s.tasks);
@@ -895,11 +897,12 @@ export function TaskDetailView({
       return {
         id: run.id,
         index: earlierCount + idx + 1,
-        headline: formatScrubberHeadline(run),
+        headline: formatScrubberHeadline(run, t),
         preview: extractRunPreviewText(
           run,
           eventsByRun.get(run.id) ?? EMPTY_EVENTS,
           liveTranscripts[run.id],
+          t,
         ),
         metaLabel,
         tone: isEditingThis
@@ -912,21 +915,21 @@ export function TaskDetailView({
                 ? "active"
                 : "default",
         badgeLabel: isEditingThis
-          ? "Editing"
+          ? t("tasks.detail.scrubber.badge.editing")
           : isFailed
-            ? "Failed"
+            ? t("tasks.detail.scrubber.badge.failed")
             : isInterrupted
-              ? "Interrupted"
+              ? t("tasks.detail.scrubber.badge.interrupted")
               : isUserStopped
-                ? "Stopped"
+                ? t("tasks.detail.scrubber.badge.stopped")
                 : hasDecision
-                  ? "Decision"
+                  ? t("tasks.detail.scrubber.badge.decision")
                   : hasPendingReview
-                    ? "Review"
+                    ? t("tasks.detail.scrubber.badge.review")
                     : hasPendingCounsel
-                      ? "Counsel"
+                      ? t("tasks.detail.scrubber.badge.counsel")
                       : isActive
-                        ? "Working"
+                        ? t("tasks.detail.scrubber.badge.working")
                         : undefined,
       };
     });
@@ -946,6 +949,7 @@ export function TaskDetailView({
     eventsByRun,
     liveTranscripts,
     editingTurn,
+    t,
   ]);
 
   const handleRetryRun = useCallback(
@@ -991,7 +995,7 @@ export function TaskDetailView({
       setEditingTitle(false);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      toast.error("Failed to regenerate task title", message);
+      toast.error(t("tasks.detail.header.regenerateTitleFailed"), message);
     } finally {
       regeneratingTitleRef.current = false;
       setRegeneratingTitle(false);
@@ -1158,7 +1162,7 @@ export function TaskDetailView({
       try {
         const { preview } = await vaelApi.getUndoRewindPreview(rewindId);
         if (!preview.canUndo) {
-          setRewindError(preview.reason ?? "This rewind can no longer be undone.");
+          setRewindError(preview.reason ?? t("tasks.detail.rewind.cannotUndo"));
           await refreshTasks();
           return;
         }
@@ -1174,7 +1178,7 @@ export function TaskDetailView({
         setUndoingRewindId(null);
       }
     },
-    [refreshTasks],
+    [refreshTasks, t],
   );
 
   async function handleSendMessage(
@@ -1353,7 +1357,7 @@ export function TaskDetailView({
       await refreshTasks();
     } catch (err) {
       setUndoSendState(null);
-      toast.error(err instanceof Error ? err.message : "Could not undo send.");
+      toast.error(err instanceof Error ? err.message : t("tasks.detail.undoSend.errorFallback"));
     } finally {
       setUndoingSend(false);
     }
@@ -2329,9 +2333,10 @@ export function TaskDetailView({
         run?.errorMessage ?? answer.errorMessage,
         "failed",
         run?.interruptedReason,
+        t,
       ).summary;
     },
-    [loadedRunsById],
+    [loadedRunsById, t],
   );
   const renderAdviserActivity = useCallback(
     (run: RunRecord) => (
@@ -2418,9 +2423,7 @@ export function TaskDetailView({
             data-superseded-preview={isSupersededByEdit ? "true" : undefined}
           >
             {showEditRewindBoundary && (
-              <div className={styles.editRewindBoundary}>
-                Turns below will be replaced when you send
-              </div>
+              <div className={styles.editRewindBoundary}>{t("tasks.detail.editing.boundary")}</div>
             )}
             <WorkspaceMountEventCard
               event={item.event}
@@ -2455,9 +2458,7 @@ export function TaskDetailView({
           data-superseded-preview={isSupersededByEdit ? "true" : undefined}
         >
           {showEditRewindBoundary && (
-            <div className={styles.editRewindBoundary}>
-              Turns below will be replaced when you send
-            </div>
+            <div className={styles.editRewindBoundary}>{t("tasks.detail.editing.boundary")}</div>
           )}
           <RunTurn
             attempts={item.attempts}
@@ -2598,6 +2599,7 @@ export function TaskDetailView({
       handleOpenToolOutputPreview,
       onOpenInspectorTool,
       editingTimelineIndex,
+      t,
     ],
   );
 
@@ -2607,19 +2609,19 @@ export function TaskDetailView({
   const hadDirectMount = task.mounts.some((m) => m.mountMode === "direct");
 
   const archiveButtonTooltip = hasActiveWorktreeMount
-    ? "Archive task and clean up temporary worktrees (branches preserved)"
+    ? t("tasks.detail.archive.tooltipWorktree")
     : hasActiveDirectMount
-      ? "Archive task and release local repository lock (local files untouched)"
-      : "Archive task and release workspace resources";
+      ? t("tasks.detail.archive.tooltipDirect")
+      : t("tasks.detail.archive.tooltipDefault");
 
   const closedBannerText =
     task.status === "killed"
-      ? "Task discarded. Temporary worktrees and task branches were removed."
+      ? t("tasks.detail.closed.killed")
       : hadWorktreeMount
-        ? "Task archived. Temporary worktrees were cleaned up; task branches were preserved."
+        ? t("tasks.detail.closed.archivedWorktree")
         : hadDirectMount
-          ? "Task archived. Local repository lock and workspace resources were released."
-          : "Task archived. Workspace resources were released.";
+          ? t("tasks.detail.closed.archivedDirect")
+          : t("tasks.detail.closed.archivedDefault");
 
   async function handleClose(mode: "completed" | "killed", force = false) {
     setMenuOpen(false);
@@ -2655,24 +2657,26 @@ export function TaskDetailView({
       const notes: string[] = [];
       for (const m of res.restoredMounts) {
         if (m.fallbackReason === "local_mount_in_use") {
-          notes.push(`${m.mountSlug} switched to a worktree (local checkout in use)`);
+          notes.push(t("tasks.detail.reopen.fallbackWorktree", { slug: m.mountSlug }));
         }
       }
       for (const s of res.skippedMounts as ReopenTaskSkippedMount[]) {
         if (s.reason === "branch_discarded") {
-          notes.push(`${s.mountSlug} was not remounted (branch was discarded)`);
+          notes.push(t("tasks.detail.reopen.branchDiscarded", { slug: s.mountSlug }));
         } else if (s.reason === "branch_missing") {
-          notes.push(`${s.mountSlug} was not remounted (branch no longer exists)`);
+          notes.push(t("tasks.detail.reopen.branchMissing", { slug: s.mountSlug }));
         } else if (s.reason === "node_offline") {
-          notes.push(`${s.mountSlug} skipped (machine offline)`);
+          notes.push(t("tasks.detail.reopen.nodeOffline", { slug: s.mountSlug }));
         } else if (s.reason === "repo_removed") {
-          notes.push(`${s.mountSlug} skipped (repository removed)`);
+          notes.push(t("tasks.detail.reopen.repoRemoved", { slug: s.mountSlug }));
         } else {
-          notes.push(`${s.mountSlug} skipped (${s.message})`);
+          notes.push(
+            t("tasks.detail.reopen.skippedReason", { slug: s.mountSlug, message: s.message }),
+          );
         }
       }
       if (notes.length > 0) {
-        setReopenNotice(`Task reopened: ${notes.join("; ")}.`);
+        setReopenNotice(t("tasks.detail.reopen.notice", { notes: notes.join("; ") }));
       }
     } catch (err) {
       setCloseWarning({
@@ -2746,6 +2750,14 @@ export function TaskDetailView({
     return !knownRunIds.has(d.runId) && !task.hasMoreRuns;
   });
 
+  const primaryNodeStatusLabel = primaryNode
+    ? primaryNode.status === "online"
+      ? t("tasks.detail.host.online")
+      : primaryNode.status === "draining"
+        ? t("tasks.detail.host.draining")
+        : t("tasks.detail.host.offline")
+    : t("tasks.detail.host.unlinked");
+
   const hostStatusControl = showHeaderHost ? (
     <AdaptiveOverlay.Root
       open={hostPopoverOpen}
@@ -2761,18 +2773,21 @@ export function TaskDetailView({
         data-state={getMachineBeaconState(primaryNode)}
         title={
           primaryNode
-            ? `Running on ${primaryNode.name} (${primaryNode.status})`
-            : "Task machine is no longer linked"
+            ? t("tasks.detail.host.runningOnTooltip", {
+                name: primaryNode.name,
+                status: primaryNodeStatusLabel,
+              })
+            : t("tasks.detail.host.unlinkedTooltip")
         }
       >
         <span className={styles.machineDot} data-state={getMachineBeaconState(primaryNode)} />
         <span className={styles.headerHostName}>
-          {primaryNode ? primaryNode.name : "Unlinked machine"}
+          {primaryNode ? primaryNode.name : t("tasks.detail.host.unlinkedMachine")}
         </span>
         <ChevronDown size={11} className={styles.headerHostChevron} />
       </AdaptiveOverlay.Trigger>
       <AdaptiveOverlay.Content
-        title={primaryNode ? primaryNode.name : "Task machine"}
+        title={primaryNode ? primaryNode.name : t("tasks.detail.host.taskMachineTitle")}
         side="bottom"
         align="start"
         sideOffset={6}
@@ -2782,17 +2797,9 @@ export function TaskDetailView({
         <div className={styles.hostStatusHead}>
           <span className={styles.hostStatusTitle}>
             <span className={styles.machineDot} data-state={getMachineBeaconState(primaryNode)} />
-            <span>{primaryNode ? primaryNode.name : "Unlinked machine"}</span>
+            <span>{primaryNode ? primaryNode.name : t("tasks.detail.host.unlinkedMachine")}</span>
           </span>
-          <span className={styles.hostStatusLabel}>
-            {primaryNode
-              ? primaryNode.status === "online"
-                ? "Online"
-                : primaryNode.status === "draining"
-                  ? "Draining"
-                  : "Offline"
-              : "Unlinked"}
-          </span>
+          <span className={styles.hostStatusLabel}>{primaryNodeStatusLabel}</span>
         </div>
 
         {primaryNode ? (
@@ -2803,9 +2810,7 @@ export function TaskDetailView({
             </span>
           </div>
         ) : (
-          <div className={styles.hostStatusNote}>
-            The machine originally assigned to this task is no longer paired with this hub.
-          </div>
+          <div className={styles.hostStatusNote}>{t("tasks.detail.host.unlinkedNote")}</div>
         )}
 
         {primaryNode?.endpointUrl && (
@@ -2828,7 +2833,11 @@ export function TaskDetailView({
                 onClick={() => void handleReconnectPrimaryHost()}
               >
                 <RefreshCw size={12} />
-                <span>{reconnectingHost ? "Reconnecting…" : "Reconnect"}</span>
+                <span>
+                  {reconnectingHost
+                    ? t("tasks.detail.host.reconnecting")
+                    : t("tasks.detail.host.reconnect")}
+                </span>
               </button>
             )}
           <button
@@ -2840,7 +2849,7 @@ export function TaskDetailView({
               openSettings("nodes");
             }}
           >
-            Open in Machines
+            {t("tasks.detail.host.openInMachines")}
           </button>
         </div>
       </AdaptiveOverlay.Content>
@@ -2886,7 +2895,7 @@ export function TaskDetailView({
           fetchRemote={quickMountFetchRemote}
           onFetchRemoteChange={setQuickMountFetchRemote}
           busy={Boolean(mountingSlug)}
-          backLabel="Repositories"
+          backLabel={t("tasks.detail.quickMount.backToRepos")}
           onBack={() => setQuickMountBranchRepo(null)}
           onSelect={(ref, opts) => {
             const slug = quickMountBranchRepo.slug;
@@ -2909,7 +2918,7 @@ export function TaskDetailView({
           <div className={ws.mobileWorkspaceHead} style={{ marginBottom: 0 }}>
             <button type="button" className={ws.mobileWorkspaceBackBtn} onClick={onBack}>
               <ChevronLeft size={13} />
-              <span>Workspace</span>
+              <span>{t("tasks.detail.quickMount.backToWorkspace")}</span>
             </button>
           </div>
         )}
@@ -2918,7 +2927,7 @@ export function TaskDetailView({
           <input
             type="text"
             className={ws.repoPickerSearchInput}
-            placeholder="Search repos to mount..."
+            placeholder={t("tasks.detail.quickMount.searchPlaceholder")}
             value={quickMountSearch}
             onChange={(e) => setQuickMountSearch(e.target.value)}
           />
@@ -2926,7 +2935,7 @@ export function TaskDetailView({
             <button
               type="button"
               className={styles.pickerSearchClear}
-              aria-label="Clear search"
+              aria-label={t("tasks.detail.quickMount.clearSearch")}
               onClick={() => setQuickMountSearch("")}
             >
               <X size={11} />
@@ -2935,13 +2944,15 @@ export function TaskDetailView({
         </div>
         <div className={ws.repoPickerScroll}>
           {filteredQuickMountRepos.length === 0 ? (
-            <div className={ws.repoPickerEmpty}>No matching repositories.</div>
+            <div className={ws.repoPickerEmpty}>{t("tasks.detail.quickMount.noMatchingRepos")}</div>
           ) : nodes.length >= 2 && primaryNode ? (
             <>
               {groupedQuickMountRepos.local.length > 0 && (
                 <>
                   <div className={ws.repoPickerSection}>
-                    <span>On {primaryNode.name}</span>
+                    <span>
+                      {t("tasks.detail.quickMount.onMachine", { machine: primaryNode.name })}
+                    </span>
                     <span className="mono">{groupedQuickMountRepos.local.length}</span>
                   </div>
                   {groupedQuickMountRepos.local.map((r) => {
@@ -2983,8 +2994,10 @@ export function TaskDetailView({
                             type="button"
                             className={ws.repoPickerBranchBtn}
                             disabled={Boolean(mountingSlug)}
-                            title={`Choose base branch for ${r.slug}`}
-                            aria-label={`Choose base branch for ${r.slug}`}
+                            title={t("tasks.detail.quickMount.chooseBaseBranch", { slug: r.slug })}
+                            aria-label={t("tasks.detail.quickMount.chooseBaseBranch", {
+                              slug: r.slug,
+                            })}
                             onClick={() => setQuickMountBranchRepo({ id: r.id, slug: r.slug })}
                           >
                             <GitBranch size={12} />
@@ -2999,7 +3012,9 @@ export function TaskDetailView({
               {groupedQuickMountRepos.remoteClone.length > 0 && (
                 <>
                   <div className={ws.repoPickerSection}>
-                    <span>Remote clone on {primaryNode.name}</span>
+                    <span>
+                      {t("tasks.detail.quickMount.remoteCloneOn", { machine: primaryNode.name })}
+                    </span>
                     <span className="mono">{groupedQuickMountRepos.remoteClone.length}</span>
                   </div>
                   {groupedQuickMountRepos.remoteClone.map((r) => {
@@ -3031,7 +3046,11 @@ export function TaskDetailView({
                             </span>
                           </span>
                           <span className={ws.repoPickerRight}>
-                            {!isMounted && <span className={ws.repoAvailHint}>Clone remote</span>}
+                            {!isMounted && (
+                              <span className={ws.repoAvailHint}>
+                                {t("tasks.detail.quickMount.cloneRemote")}
+                              </span>
+                            )}
                             {isMounted ? (
                               <Check size={12} color="var(--status-review)" />
                             ) : (
@@ -3044,8 +3063,10 @@ export function TaskDetailView({
                             type="button"
                             className={ws.repoPickerBranchBtn}
                             disabled={Boolean(mountingSlug)}
-                            title={`Choose base branch for ${r.slug}`}
-                            aria-label={`Choose base branch for ${r.slug}`}
+                            title={t("tasks.detail.quickMount.chooseBaseBranch", { slug: r.slug })}
+                            aria-label={t("tasks.detail.quickMount.chooseBaseBranch", {
+                              slug: r.slug,
+                            })}
                             onClick={() => setQuickMountBranchRepo({ id: r.id, slug: r.slug })}
                           >
                             <GitBranch size={12} />
@@ -3060,11 +3081,11 @@ export function TaskDetailView({
               {groupedQuickMountRepos.otherLocalOnly.length > 0 && (
                 <>
                   <div className={ws.repoPickerSection}>
-                    <span>Only on other machines</span>
+                    <span>{t("tasks.detail.quickMount.onlyOtherMachines")}</span>
                     <span className="mono">{groupedQuickMountRepos.otherLocalOnly.length}</span>
                   </div>
                   <div className={ws.repoPickerNote}>
-                    No remote URL — start a task on that machine to use them.
+                    {t("tasks.detail.quickMount.otherMachinesNote")}
                   </div>
                   {groupedQuickMountRepos.otherLocalOnly.map(({ repo: r, ownerNodeName }) => {
                     const isMounted = activeMountSlugs.includes(r.slug);
@@ -3118,8 +3139,8 @@ export function TaskDetailView({
                       type="button"
                       className={ws.repoPickerBranchBtn}
                       disabled={Boolean(mountingSlug)}
-                      title={`Choose base branch for ${r.slug}`}
-                      aria-label={`Choose base branch for ${r.slug}`}
+                      title={t("tasks.detail.quickMount.chooseBaseBranch", { slug: r.slug })}
+                      aria-label={t("tasks.detail.quickMount.chooseBaseBranch", { slug: r.slug })}
                       onClick={() => setQuickMountBranchRepo({ id: r.id, slug: r.slug })}
                     >
                       <GitBranch size={12} />
@@ -3143,7 +3164,7 @@ export function TaskDetailView({
               setMountOpen(true);
             }}
           >
-            Mount by Git URL or custom ref...
+            {t("tasks.detail.quickMount.mountByUrl")}
           </button>
         </div>
       </>
@@ -3160,8 +3181,8 @@ export function TaskDetailView({
               <button
                 type="button"
                 className={layout.sidebarToggleBtn}
-                title="Show sidebar (⌘B)"
-                aria-label="Show sidebar"
+                title={t("tasks.detail.header.showSidebarTooltip")}
+                aria-label={t("tasks.detail.header.showSidebarAria")}
                 onClick={onToggleSidebar}
               >
                 <PanelLeft size={15} />
@@ -3202,8 +3223,8 @@ export function TaskDetailView({
                     className={styles.titleActionBtn}
                     data-visible="true"
                     disabled={regeneratingTitle}
-                    title="Regenerate task title automatically"
-                    aria-label="Regenerate task title"
+                    title={t("tasks.detail.header.regenerateTitleTooltip")}
+                    aria-label={t("tasks.detail.header.regenerateTitleAria")}
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => void handleRegenerateTitle()}
                   >
@@ -3216,7 +3237,7 @@ export function TaskDetailView({
                 <button
                   type="button"
                   className={styles.titleButton}
-                  title={isNarrow ? task.title : "Click to rename task"}
+                  title={isNarrow ? task.title : t("tasks.detail.header.clickToRename")}
                   onClick={() => {
                     if (!isCoarsePointerDevice()) {
                       startEditingTitle();
@@ -3231,8 +3252,8 @@ export function TaskDetailView({
                     className={styles.titleActionBtn}
                     data-visible={regeneratingTitle ? "true" : undefined}
                     disabled={regeneratingTitle}
-                    title="Regenerate task title automatically"
-                    aria-label="Regenerate task title"
+                    title={t("tasks.detail.header.regenerateTitleTooltip")}
+                    aria-label={t("tasks.detail.header.regenerateTitleAria")}
                     onClick={() => void handleRegenerateTitle()}
                   >
                     <Sparkles size={13} className={regeneratingTitle ? "spin" : undefined} />
@@ -3249,13 +3270,13 @@ export function TaskDetailView({
               <AdaptiveOverlay.Trigger
                 className={ambientStyles.headerContextBtn}
                 data-inspector-open={inspectorOpen ? "true" : "false"}
-                title="Task context"
+                title={t("tasks.detail.header.contextTitle")}
               >
                 <Info size={13} />
-                <span>Context</span>
+                <span>{t("tasks.detail.header.context")}</span>
               </AdaptiveOverlay.Trigger>
               <AdaptiveOverlay.Content
-                title="Task context"
+                title={t("tasks.detail.header.contextTitle")}
                 side="bottom"
                 align="end"
                 sideOffset={6}
@@ -3279,8 +3300,10 @@ export function TaskDetailView({
                   renderQuickMountContent={renderQuickMountContent}
                   quickMountTitle={
                     quickMountBranchRepo
-                      ? `Base branch · ${quickMountBranchRepo.slug}`
-                      : "Mount repository"
+                      ? t("tasks.detail.quickMount.baseBranchTitle", {
+                          slug: quickMountBranchRepo.slug,
+                        })
+                      : t("tasks.detail.mountDialog.title")
                   }
                   onQuickMountOpenChange={(open) => {
                     if (open) {
@@ -3315,13 +3338,15 @@ export function TaskDetailView({
                   disabled={!terminalSupported}
                   title={
                     terminalSupported
-                      ? "Toggle terminal (Ctrl+`)"
-                      : `${primaryNode?.name ?? "This machine"} does not support interactive terminals (missing terminal.pty.v1)`
+                      ? t("tasks.detail.header.terminalToggleTooltip")
+                      : t("tasks.detail.header.terminalUnsupported", {
+                          machine: primaryNode?.name ?? t("tasks.detail.header.thisMachine"),
+                        })
                   }
                   onClick={onToggleTerminal}
                 >
                   <Terminal size={13.5} />
-                  <span className={styles.headerBtnLabel}>Terminal</span>
+                  <span className={styles.headerBtnLabel}>{t("tasks.detail.header.terminal")}</span>
                   {runningTerminalCount > 0 && (
                     <span className={styles.headerBtnCount}>{runningTerminalCount}</span>
                   )}
@@ -3331,11 +3356,15 @@ export function TaskDetailView({
                   type="button"
                   className={`${styles.headerToolBtn} ${styles.headerDesktopViewBtn}`}
                   data-active={inspectorOpen ? "true" : "false"}
-                  title={inspectorOpen ? "Hide side panel" : "Show side panel"}
+                  title={
+                    inspectorOpen
+                      ? t("tasks.detail.header.hideSidePanel")
+                      : t("tasks.detail.header.showSidePanel")
+                  }
                   onClick={onToggleInspector}
                 >
                   <PanelRight size={13.5} />
-                  <span className={styles.headerBtnLabel}>Panel</span>
+                  <span className={styles.headerBtnLabel}>{t("tasks.detail.header.panel")}</span>
                   {inspectorTabs.length > 0 && (
                     <span className={styles.headerBtnCount}>{inspectorTabs.length}</span>
                   )}
@@ -3350,27 +3379,29 @@ export function TaskDetailView({
                 type="button"
                 className={`${styles.headerToolBtn} ${styles.headerArchiveBtn}`}
                 title={archiveButtonTooltip}
-                aria-label="Archive task"
+                aria-label={t("tasks.detail.archive.archiveTaskAria")}
                 disabled={closing}
                 onClick={() => void handleClose("completed")}
               >
                 <Archive size={14} className={styles.headerArchiveIcon} />
                 <span className={styles.headerBtnLabel}>
-                  {closing ? "Archiving..." : "Archive"}
+                  {closing
+                    ? t("tasks.detail.archive.archiving")
+                    : t("tasks.detail.archive.archive")}
                 </span>
               </button>
             ) : (
               <button
                 type="button"
                 className={`${styles.headerToolBtn} ${styles.headerArchiveBtn}`}
-                title="Reopen task and restore workspace"
-                aria-label="Reopen task"
+                title={t("tasks.detail.closed.reopenTooltip")}
+                aria-label={t("tasks.detail.closed.reopenTaskAria")}
                 disabled={reopening}
                 onClick={() => void handleReopen()}
               >
                 <RotateCcw size={13.5} className={styles.headerArchiveIcon} />
                 <span className={styles.headerBtnLabel}>
-                  {reopening ? "Reopening..." : "Reopen"}
+                  {reopening ? t("tasks.detail.closed.reopening") : t("tasks.detail.closed.reopen")}
                 </span>
               </button>
             )}
@@ -3378,12 +3409,12 @@ export function TaskDetailView({
             <AdaptiveOverlay.Root open={menuOpen} onOpenChange={setMenuOpen}>
               <AdaptiveOverlay.Trigger
                 className={styles.headerIconBtn}
-                aria-label="More task actions"
+                aria-label={t("tasks.detail.header.moreActionsAria")}
               >
                 <MoreHorizontal size={15} />
               </AdaptiveOverlay.Trigger>
               <AdaptiveOverlay.Content
-                title="Task actions"
+                title={t("tasks.detail.menu.title")}
                 side="bottom"
                 align="end"
                 sideOffset={6}
@@ -3405,7 +3436,9 @@ export function TaskDetailView({
                     ) : (
                       <Link2 size={13} />
                     )}
-                    {copiedTaskLink ? "Task link copied" : "Copy task link"}
+                    {copiedTaskLink
+                      ? t("tasks.detail.menu.taskLinkCopied")
+                      : t("tasks.detail.menu.copyTaskLink")}
                   </span>
                 </button>
                 <button
@@ -3417,7 +3450,7 @@ export function TaskDetailView({
                   }}
                 >
                   <span className={ui.row} style={{ gap: 8 }}>
-                    <Pencil size={13} /> Rename task
+                    <Pencil size={13} /> {t("tasks.detail.menu.renameTask")}
                   </span>
                 </button>
                 <button
@@ -3429,7 +3462,7 @@ export function TaskDetailView({
                   }}
                 >
                   <span className={ui.row} style={{ gap: 8 }}>
-                    <GitFork size={13} /> Continue in new task…
+                    <GitFork size={13} /> {t("tasks.detail.menu.continueInNewTask")}
                   </span>
                   {(() => {
                     const turnCount = task.runs.filter(
@@ -3441,7 +3474,7 @@ export function TaskDetailView({
                         className="mono"
                         style={{ fontSize: 11, color: "var(--text-muted)", marginLeft: "auto" }}
                       >
-                        {turnCount} turns
+                        {t("tasks.detail.menu.turnsCount", { count: turnCount })}
                       </span>
                     );
                   })()}
@@ -3458,7 +3491,9 @@ export function TaskDetailView({
                   >
                     <span className={ui.row} style={{ gap: 8 }}>
                       <Sparkles size={13} className={regeneratingTitle ? "spin" : undefined} />
-                      {regeneratingTitle ? "Regenerating title..." : "Regenerate title"}
+                      {regeneratingTitle
+                        ? t("tasks.detail.menu.regeneratingTitle")
+                        : t("tasks.detail.menu.regenerateTitle")}
                     </span>
                   </button>
                 )}
@@ -3472,7 +3507,7 @@ export function TaskDetailView({
                     }}
                   >
                     <span className={ui.row} style={{ gap: 8 }}>
-                      <Plus size={13} /> Mount repository
+                      <Plus size={13} /> {t("tasks.detail.menu.mountRepo")}
                     </span>
                   </button>
                 ) : (
@@ -3483,7 +3518,10 @@ export function TaskDetailView({
                     onClick={() => void handleReopen()}
                   >
                     <span className={ui.row} style={{ gap: 8 }}>
-                      <RotateCcw size={13} /> {reopening ? "Reopening..." : "Reopen task"}
+                      <RotateCcw size={13} />{" "}
+                      {reopening
+                        ? t("tasks.detail.closed.reopening")
+                        : t("tasks.detail.menu.reopenTask")}
                     </span>
                   </button>
                 )}
@@ -3506,7 +3544,7 @@ export function TaskDetailView({
                     }}
                   >
                     <span className={ui.row} style={{ gap: 8 }}>
-                      <ArchiveX size={13} /> Discard worktrees &amp; archive
+                      <ArchiveX size={13} /> {t("tasks.detail.menu.discardAndArchive")}
                     </span>
                   </button>
                 )}
@@ -3521,7 +3559,7 @@ export function TaskDetailView({
                   }}
                 >
                   <span className={ui.row} style={{ gap: 8 }}>
-                    <Trash2 size={13} /> Delete task
+                    <Trash2 size={13} /> {t("tasks.detail.menu.deleteTask")}
                   </span>
                 </button>
               </AdaptiveOverlay.Content>
@@ -3559,11 +3597,19 @@ export function TaskDetailView({
                   title={
                     primaryMount
                       ? activeMounts.length > 1
-                        ? `${activeMounts.length} mounted repositories`
+                        ? t("tasks.detail.workspace.mountedCountTooltip", {
+                            count: activeMounts.length,
+                          })
                         : primaryMountIsDirect
-                          ? `Local directory (${primaryMount.worktreePath}) — branch ${primaryMount.branchName}`
-                          : `Worktree branch ${primaryMount.branchName} — based on ${primaryMount.baseRef}`
-                      : "Mount repository"
+                          ? t("tasks.mount.actions.directTooltip", {
+                              path: primaryMount.worktreePath,
+                              branch: primaryMount.branchName,
+                            })
+                          : t("tasks.mount.actions.worktreeTooltip", {
+                              branch: primaryMount.branchName,
+                              baseRef: primaryMount.baseRef,
+                            })
+                      : t("tasks.detail.mountDialog.title")
                   }
                 >
                   {primaryMount ? (
@@ -3576,7 +3622,7 @@ export function TaskDetailView({
                             <span className={ws.mountSlash}>/</span>
                             {primaryMount.branchName && primaryMount.branchName !== "HEAD"
                               ? primaryMount.branchName
-                              : "local"}
+                              : t("tasks.mount.event.localChip")}
                           </span>
                         ) : (
                           primaryMountShortBase && (
@@ -3598,7 +3644,7 @@ export function TaskDetailView({
                   ) : (
                     <>
                       <Plus size={12} />
-                      <span>Mount</span>
+                      <span>{t("tasks.detail.workspace.mount")}</span>
                     </>
                   )}
                 </AdaptiveOverlay.Trigger>
@@ -3606,13 +3652,17 @@ export function TaskDetailView({
                   title={
                     mobileShowingQuickMount
                       ? quickMountBranchRepo
-                        ? `Base branch · ${quickMountBranchRepo.slug}`
-                        : "Mount repository"
+                        ? t("tasks.detail.quickMount.baseBranchTitle", {
+                            slug: quickMountBranchRepo.slug,
+                          })
+                        : t("tasks.detail.mountDialog.title")
                       : mobileFocusedMount
                         ? mobileWorkspaceRetargeting
-                          ? `Switch branch · ${mobileFocusedMount.mountSlug}`
+                          ? t("tasks.mount.actions.switchBranchTitle", {
+                              slug: mobileFocusedMount.mountSlug,
+                            })
                           : mobileFocusedMount.mountSlug
-                        : "Workspace"
+                        : t("tasks.detail.workspace.title")
                   }
                   side="bottom"
                   align="start"
@@ -3650,7 +3700,9 @@ export function TaskDetailView({
                         defaultFetchRemote={settings.fetchRemoteOnMount}
                         isClosed={isClosed}
                         unmounting={unmountingSlug === mobileFocusedMount.mountSlug}
-                        backLabel={activeMounts.length > 1 ? "Workspace" : undefined}
+                        backLabel={
+                          activeMounts.length > 1 ? t("tasks.detail.workspace.title") : undefined
+                        }
                         onBack={
                           activeMounts.length > 1
                             ? () => {
@@ -3673,7 +3725,9 @@ export function TaskDetailView({
                           {relatedSuggestions.length > 0 && (
                             <>
                               <div className={ws.mobileWorkspaceDivider} />
-                              <div className={ws.mobileWorkspaceSection}>Related repos</div>
+                              <div className={ws.mobileWorkspaceSection}>
+                                {t("tasks.detail.workspace.relatedRepos")}
+                              </div>
                               {relatedSuggestions.map((sug) => {
                                 const isMounting = mountingSlug === sug.repo.slug;
                                 return (
@@ -3691,7 +3745,9 @@ export function TaskDetailView({
                                       <Plus size={12} color="var(--text-muted)" />
                                       <span className="mono">
                                         {isMounting
-                                          ? `Mounting ${sug.repo.slug}...`
+                                          ? t("tasks.detail.workspace.mounting", {
+                                              slug: sug.repo.slug,
+                                            })
                                           : sug.repo.slug}
                                       </span>
                                     </span>
@@ -3712,7 +3768,7 @@ export function TaskDetailView({
                             onClick={() => setMobileWorkspaceMode("mount")}
                           >
                             <span className={ui.row} style={{ gap: 8 }}>
-                              <Plus size={12} /> Mount repository…
+                              <Plus size={12} /> {t("tasks.detail.workspace.mountRepoEllipsis")}
                             </span>
                           </button>
                         </>
@@ -3721,7 +3777,7 @@ export function TaskDetailView({
                   ) : (
                     <>
                       <div className={ws.mobileWorkspaceSection}>
-                        Mounted repositories ({activeMounts.length})
+                        {t("tasks.detail.workspace.mountedCount", { count: activeMounts.length })}
                       </div>
                       {activeMounts.map((m) => {
                         const repoRec = repos.find(
@@ -3752,7 +3808,7 @@ export function TaskDetailView({
                                     <span className={ws.mountSlash}>/</span>
                                     {m.branchName && m.branchName !== "HEAD"
                                       ? m.branchName
-                                      : "local"}
+                                      : t("tasks.mount.event.localChip")}
                                   </span>
                                 ) : (
                                   mBase && (
@@ -3777,7 +3833,9 @@ export function TaskDetailView({
                       {!isClosed && relatedSuggestions.length > 0 && (
                         <>
                           <div className={ws.mobileWorkspaceDivider} />
-                          <div className={ws.mobileWorkspaceSection}>Related repos</div>
+                          <div className={ws.mobileWorkspaceSection}>
+                            {t("tasks.detail.workspace.relatedRepos")}
+                          </div>
                           {relatedSuggestions.map((sug) => {
                             const isMounting = mountingSlug === sug.repo.slug;
                             return (
@@ -3794,7 +3852,11 @@ export function TaskDetailView({
                                 <span className={ui.row} style={{ gap: 7 }}>
                                   <Plus size={12} color="var(--text-muted)" />
                                   <span className="mono">
-                                    {isMounting ? `Mounting ${sug.repo.slug}...` : sug.repo.slug}
+                                    {isMounting
+                                      ? t("tasks.detail.workspace.mounting", {
+                                          slug: sug.repo.slug,
+                                        })
+                                      : sug.repo.slug}
                                   </span>
                                 </span>
                                 {!isMounting && (
@@ -3816,7 +3878,7 @@ export function TaskDetailView({
                             onClick={() => setMobileWorkspaceMode("mount")}
                           >
                             <span className={ui.row} style={{ gap: 8 }}>
-                              <Plus size={12} /> Mount repository…
+                              <Plus size={12} /> {t("tasks.detail.workspace.mountRepoEllipsis")}
                             </span>
                           </button>
                         </>
@@ -3830,7 +3892,7 @@ export function TaskDetailView({
           )}
 
           {/* Mobile Flat Workbench Tool Rail (Host / Diff / Files / Terminal / Turns) */}
-          <nav className={styles.mobileQuickBar} aria-label="Task quick views">
+          <nav className={styles.mobileQuickBar} aria-label={t("tasks.detail.quickBar.aria")}>
             {isNarrow && hostStatusControl}
             <button
               type="button"
@@ -3838,7 +3900,7 @@ export function TaskDetailView({
               data-active={activeInspectorTool === "diff" ? "true" : "false"}
               onClick={() => onOpenInspectorTool("diff")}
             >
-              <span>Diff</span>
+              <span>{t("tasks.detail.quickBar.diff")}</span>
               {diffKnownPaths.length > 0 && (
                 <span className={styles.instrumentCount}>{diffKnownPaths.length}</span>
               )}
@@ -3849,7 +3911,7 @@ export function TaskDetailView({
               data-active={activeInspectorTool === "files" ? "true" : "false"}
               onClick={() => onOpenInspectorTool("files")}
             >
-              <span>Files</span>
+              <span>{t("tasks.detail.quickBar.files")}</span>
             </button>
             <button
               type="button"
@@ -3858,12 +3920,14 @@ export function TaskDetailView({
               disabled={!terminalSupported}
               title={
                 terminalSupported
-                  ? "Toggle terminal"
-                  : `${primaryNode?.name ?? "This machine"} does not support interactive terminals (missing terminal.pty.v1)`
+                  ? t("tasks.detail.quickBar.terminalToggle")
+                  : t("tasks.detail.header.terminalUnsupported", {
+                      machine: primaryNode?.name ?? t("tasks.detail.header.thisMachine"),
+                    })
               }
               onClick={onToggleTerminal}
             >
-              <span>Terminal</span>
+              <span>{t("tasks.detail.quickBar.terminal")}</span>
               {runningTerminalCount > 0 && (
                 <span className={styles.instrumentCount}>{runningTerminalCount}</span>
               )}
@@ -3875,7 +3939,7 @@ export function TaskDetailView({
                 data-active={turnsHistoryOpen ? "true" : "false"}
                 onClick={() => setTurnsHistoryOpen(true)}
               >
-                <span>Turns</span>
+                <span>{t("tasks.detail.quickBar.turns")}</span>
                 <span className={styles.instrumentCount}>
                   {task.totalRuns ?? scrubberItems.length}
                 </span>
@@ -3921,12 +3985,17 @@ export function TaskDetailView({
                       type="button"
                       className={`${ws.ghostRepoChip} ${ws.workspaceGhostChip}`}
                       disabled={Boolean(mountingSlug)}
-                      title={`Mount related repository ${sug.repo.slug} (${sug.badgeText})`}
+                      title={t("tasks.detail.workspace.relatedTooltip", {
+                        slug: sug.repo.slug,
+                        badge: sug.badgeText,
+                      })}
                       onClick={() => void handleQuickMountRepo(sug.repo.slug)}
                     >
                       <Plus size={11} />
                       <span className="mono">
-                        {isMounting ? `Mounting ${sug.repo.slug}...` : sug.repo.slug}
+                        {isMounting
+                          ? t("tasks.detail.workspace.mounting", { slug: sug.repo.slug })
+                          : sug.repo.slug}
                       </span>
                       {!isMounting && <span className={ws.ghostRepoMeta}>{sug.badgeText}</span>}
                     </button>
@@ -3949,13 +4018,19 @@ export function TaskDetailView({
                 >
                   <AdaptiveOverlay.Trigger className={ws.stripActionBtn}>
                     <Plus size={12} />
-                    <span>{activeMounts.length === 0 ? "Mount repo" : "Mount"}</span>
+                    <span>
+                      {activeMounts.length === 0
+                        ? t("tasks.detail.workspace.mountRepo")
+                        : t("tasks.detail.workspace.mount")}
+                    </span>
                   </AdaptiveOverlay.Trigger>
                   <AdaptiveOverlay.Content
                     title={
                       quickMountBranchRepo
-                        ? `Base branch · ${quickMountBranchRepo.slug}`
-                        : "Mount repository"
+                        ? t("tasks.detail.quickMount.baseBranchTitle", {
+                            slug: quickMountBranchRepo.slug,
+                          })
+                        : t("tasks.detail.mountDialog.title")
                     }
                     side="bottom"
                     align="start"
@@ -4008,10 +4083,12 @@ export function TaskDetailView({
                       >
                         <ChevronUp size={13} />
                         {loadingOlderRuns
-                          ? "Loading earlier turns…"
+                          ? t("tasks.detail.timeline.loadingEarlier")
                           : remainingOlderCount > 0
-                            ? `Load earlier turns (${remainingOlderCount} more)`
-                            : "Load earlier turns"}
+                            ? t("tasks.detail.timeline.loadEarlierMore", {
+                                count: remainingOlderCount,
+                              })
+                            : t("tasks.detail.timeline.loadEarlier")}
                       </button>
                     </div>
                   )}
@@ -4023,10 +4100,10 @@ export function TaskDetailView({
                       <div className={styles.timelineLoadErrorBody}>
                         <div className={styles.timelineLoadErrorTitle}>
                           <AlertCircle size={14} color="var(--status-failed)" />
-                          <span>Couldn&apos;t load conversation</span>
+                          <span>{t("tasks.detail.loadError.title")}</span>
                         </div>
                         <p className={styles.timelineLoadErrorDesc}>
-                          The hub request failed or timed out. Check your connection and try again.
+                          {t("tasks.detail.loadError.desc")}
                         </p>
                       </div>
                       <button
@@ -4035,7 +4112,7 @@ export function TaskDetailView({
                         onClick={() => void hydrateTask(task.id, { force: true })}
                       >
                         <RefreshCw size={12.5} />
-                        <span>Retry</span>
+                        <span>{t("common.actions.retry")}</span>
                       </button>
                     </div>
                   ) : (
@@ -4043,13 +4120,13 @@ export function TaskDetailView({
                       className={styles.timelineSkeleton}
                       role="status"
                       aria-live="polite"
-                      aria-label="Loading conversation"
+                      aria-label={t("tasks.detail.loadingConversation")}
                     >
                       <div className={styles.timelineSkelStatus}>
                         <span className={styles.timelineSkelTrack} aria-hidden="true">
                           <span className={styles.timelineSkelSweep} />
                         </span>
-                        <span>Loading conversation</span>
+                        <span>{t("tasks.detail.loadingConversation")}</span>
                       </div>
 
                       <div className={styles.timelineSkelCanvas} aria-hidden="true">
@@ -4099,7 +4176,7 @@ export function TaskDetailView({
                         mountedSlugs={activeMountSlugs}
                       />
                     ) : (
-                      <span>Send a message below to launch the agent in this workspace.</span>
+                      <span>{t("tasks.detail.empty.launchPrompt")}</span>
                     )}
                   </div>
                 ) : (
@@ -4136,7 +4213,9 @@ export function TaskDetailView({
                     <div className={ui.decisionCard}>
                       <div className={ui.rowBetween}>
                         <strong style={{ fontSize: 13.5 }}>
-                          {closeWarning.dirty ? "Uncommitted changes detected" : "Action failed"}
+                          {closeWarning.dirty
+                            ? t("tasks.detail.archive.uncommittedDetected")
+                            : t("tasks.detail.archive.actionFailed")}
                         </strong>
                         <button
                           type="button"
@@ -4144,7 +4223,7 @@ export function TaskDetailView({
                           style={{ padding: "3px 8px", fontSize: 12 }}
                           onClick={() => setCloseWarning(null)}
                         >
-                          Dismiss
+                          {t("common.actions.dismiss")}
                         </button>
                       </div>
                       <span
@@ -4162,7 +4241,7 @@ export function TaskDetailView({
                               onOpenInspectorTool("diff");
                             }}
                           >
-                            Review diff
+                            {t("tasks.detail.archive.reviewDiff")}
                           </button>
                           <button
                             type="button"
@@ -4170,7 +4249,7 @@ export function TaskDetailView({
                             disabled={closing}
                             onClick={() => void handleClose("completed", true)}
                           >
-                            Discard uncommitted &amp; archive
+                            {t("tasks.detail.archive.discardAndArchive")}
                           </button>
                         </div>
                       )}
@@ -4186,7 +4265,7 @@ export function TaskDetailView({
                         style={{ padding: "3px 8px", fontSize: 12, flexShrink: 0 }}
                         onClick={() => setReopenNotice(null)}
                       >
-                        Dismiss
+                        {t("common.actions.dismiss")}
                       </button>
                     </div>
                   )}
@@ -4215,8 +4294,8 @@ export function TaskDetailView({
                       type="button"
                       className={styles.scrollToBottomBtn}
                       data-unread={hasUnreadBelow ? "true" : "false"}
-                      aria-label="Scroll to latest message"
-                      title="Scroll to latest message"
+                      aria-label={t("tasks.detail.scrollToLatest")}
+                      title={t("tasks.detail.scrollToLatest")}
                       initial={{ opacity: 0, y: 12, scale: 0.92 }}
                       animate={{ opacity: 1, y: 0, scale: 1 }}
                       exit={{ opacity: 0, y: 10, scale: 0.92 }}
@@ -4250,7 +4329,11 @@ export function TaskDetailView({
                   onClick={() => void handleReopen()}
                 >
                   <RotateCcw size={13} />
-                  <span>{reopening ? "Reopening..." : "Reopen"}</span>
+                  <span>
+                    {reopening
+                      ? t("tasks.detail.closed.reopening")
+                      : t("tasks.detail.closed.reopen")}
+                  </span>
                 </button>
               </div>
             ) : (
@@ -4269,9 +4352,11 @@ export function TaskDetailView({
                     >
                       <div className={styles.undoSendLeft}>
                         <Undo2 size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
-                        <span className={styles.undoSendTitle}>Message sent</span>
+                        <span className={styles.undoSendTitle}>
+                          {t("tasks.detail.undoSend.messageSent")}
+                        </span>
                         <span className={`${styles.undoSendCountdown} mono`}>
-                          {undoSendSecondsLeft}s
+                          {t("tasks.detail.undoSend.seconds", { seconds: undoSendSecondsLeft })}
                         </span>
                       </div>
                       <div className={styles.undoSendActions}>
@@ -4281,13 +4366,15 @@ export function TaskDetailView({
                           disabled={undoingSend}
                           onClick={() => void handleUndoSend()}
                         >
-                          {undoingSend ? "Undoing…" : "Undo"}
+                          {undoingSend
+                            ? t("tasks.detail.undoSend.undoing")
+                            : t("tasks.detail.undoSend.undo")}
                         </button>
                         <button
                           type="button"
                           className={`${ui.btn} ${ui.btnGhost}`}
                           style={{ padding: "2px 5px" }}
-                          aria-label="Dismiss undo"
+                          aria-label={t("tasks.detail.undoSend.dismissAria")}
                           onClick={() => setUndoSendState(null)}
                         >
                           <X size={12} />
@@ -4305,17 +4392,24 @@ export function TaskDetailView({
                       <History size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
                       <span className={styles.editingBannerTitle}>
                         {editingTurn.preview
-                          ? `Editing from turn #${editingTurn.preview.turnNumber}`
-                          : "Editing earlier turn"}
+                          ? t("tasks.detail.editing.bannerTitleTurn", {
+                              turn: editingTurn.preview.turnNumber,
+                            })
+                          : t("tasks.detail.editing.bannerTitleFallback")}
                       </span>
                       <span className={styles.editingBannerHint}>
                         {editingTurn.loadingPreview
-                          ? "Checking workspace snapshot…"
+                          ? t("tasks.detail.editing.checkingSnapshot")
                           : editingTurn.preview?.hasCodeChanges
-                            ? `${editingTurn.preview.repos.reduce((sum, r) => sum + r.changedFilesCount, 0)} file(s) changed since this turn`
+                            ? t("tasks.detail.editing.filesChanged", {
+                                count: editingTurn.preview.repos.reduce(
+                                  (sum, r) => sum + r.changedFilesCount,
+                                  0,
+                                ),
+                              })
                             : editingTurn.preview
-                              ? "No code changes since this turn"
-                              : "Press Esc to cancel"}
+                              ? t("tasks.detail.editing.noCodeChanges")
+                              : t("tasks.detail.editing.pressEsc")}
                       </span>
                     </div>
                     <button
@@ -4327,7 +4421,7 @@ export function TaskDetailView({
                         setRewindError(null);
                       }}
                     >
-                      <X size={12} /> Cancel
+                      <X size={12} /> {t("common.actions.cancel")}
                     </button>
                   </div>
                 )}
@@ -4401,7 +4495,7 @@ export function TaskDetailView({
         <aside
           className={ambientStyles.ambientRail}
           data-inspector-open={inspectorOpen ? "true" : "false"}
-          aria-label="Task context"
+          aria-label={t("tasks.detail.header.contextTitle")}
         >
           <TaskAmbientCard
             task={task}
@@ -4418,8 +4512,10 @@ export function TaskDetailView({
             renderQuickMountContent={renderQuickMountContent}
             quickMountTitle={
               quickMountBranchRepo
-                ? `Base branch · ${quickMountBranchRepo.slug}`
-                : "Mount repository"
+                ? t("tasks.detail.quickMount.baseBranchTitle", {
+                    slug: quickMountBranchRepo.slug,
+                  })
+                : t("tasks.detail.mountDialog.title")
             }
             onQuickMountOpenChange={(open) => {
               if (open) {
@@ -4448,16 +4544,16 @@ export function TaskDetailView({
       <AlertDialog
         open={killConfirmOpen}
         onOpenChange={setKillConfirmOpen}
-        title="Discard worktrees & archive?"
+        title={t("tasks.detail.kill.title")}
         description={
           hasActiveDirectMount
-            ? "Stops active runs and removes temporary worktrees and task branches. Local direct mounts are untouched, and conversation history stays readable."
-            : "Stops active runs and removes temporary worktrees and task branches. Conversation history stays readable and can be reopened."
+            ? t("tasks.detail.kill.descriptionWithDirect")
+            : t("tasks.detail.kill.descriptionDefault")
         }
         tone="danger"
-        confirmLabel="Discard & archive"
+        confirmLabel={t("tasks.detail.kill.confirmLabel")}
         busy={closing}
-        busyLabel="Discarding…"
+        busyLabel={t("tasks.detail.kill.busyLabel")}
         onConfirm={() => void handleClose("killed")}
       />
 
@@ -4468,23 +4564,21 @@ export function TaskDetailView({
           setDeleteConfirmOpen(open);
           if (!open) setDeleteError(null);
         }}
-        title="Delete task permanently?"
+        title={t("tasks.detail.delete.title")}
         description={
-          <>
-            Permanently deletes this task, its conversation history, runs, and attachments.
-            {hasActiveWorktreeMount
-              ? " Temporary worktrees and task branches will also be removed."
-              : ""}
-            {hasActiveDirectMount
-              ? " Local direct repository checkouts and branches will not be touched."
-              : ""}
-          </>
+          hasActiveWorktreeMount && hasActiveDirectMount
+            ? t("tasks.detail.delete.descBoth")
+            : hasActiveWorktreeMount
+              ? t("tasks.detail.delete.descWorktree")
+              : hasActiveDirectMount
+                ? t("tasks.detail.delete.descDirect")
+                : t("tasks.detail.delete.descBase")
         }
         error={deleteError}
         tone="danger"
-        confirmLabel="Delete permanently"
+        confirmLabel={t("tasks.detail.delete.confirmLabel")}
         busy={deleting}
-        busyLabel="Deleting…"
+        busyLabel={t("tasks.detail.delete.busyLabel")}
         onConfirm={() => void handleDeleteTask()}
       />
 
@@ -4510,17 +4604,24 @@ export function TaskDetailView({
                       color="var(--brand-gold)"
                       style={{ marginRight: 6, verticalAlign: "text-bottom" }}
                     />
-                    Rewind to turn #{pendingRewindConfirm.preview.turnNumber}
+                    {t("tasks.detail.rewind.title", {
+                      turn: pendingRewindConfirm.preview.turnNumber,
+                    })}
                   </Dialog.Title>
                   <Dialog.Description className={ui.dialogDesc} style={{ marginBottom: 0 }}>
                     {pendingRewindConfirm.preview.supersededRunCount > 1
-                      ? `This will archive ${pendingRewindConfirm.preview.supersededRunCount} turns from turn #${pendingRewindConfirm.preview.turnNumber} onward and run your edited prompt.`
-                      : `This will replace turn #${pendingRewindConfirm.preview.turnNumber} with your edited prompt.`}{" "}
+                      ? t("tasks.detail.rewind.descMultiple", {
+                          count: pendingRewindConfirm.preview.supersededRunCount,
+                          turn: pendingRewindConfirm.preview.turnNumber,
+                        })
+                      : t("tasks.detail.rewind.descSingle", {
+                          turn: pendingRewindConfirm.preview.turnNumber,
+                        })}{" "}
                     {pendingRewindConfirm.preview.sessionMode === "acp_fork"
-                      ? "Agent context will fork natively from the ACP turn cursor."
+                      ? t("tasks.detail.rewind.sessionAcpFork")
                       : pendingRewindConfirm.preview.sessionMode === "session_reuse"
-                        ? "The existing warm agent session will be reused directly."
-                        : "A fresh session will reconstruct prior turns as context."}
+                        ? t("tasks.detail.rewind.sessionReuse")
+                        : t("tasks.detail.rewind.sessionFresh")}
                   </Dialog.Description>
                 </div>
 
@@ -4536,14 +4637,26 @@ export function TaskDetailView({
                         </span>
                         <span style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
                           {repo.mountedAfterCheckpoint
-                            ? "Mounted after this turn (kept)"
+                            ? t("tasks.detail.rewind.repoMountedAfterTurn")
                             : repo.skippedReason === "non_git"
-                              ? "Non-Git folder (files unchanged)"
+                              ? t("tasks.detail.rewind.repoNonGit")
                               : repo.skippedReason === "node_offline"
-                                ? "Node offline"
+                                ? t("tasks.detail.rewind.repoNodeOffline")
                                 : repo.hasChanges
-                                  ? `${repo.changedFilesCount} file${repo.changedFilesCount === 1 ? "" : "s"} changed${repo.headChanged ? ", HEAD moved" : ""}${repo.pushedAheadOfCheckpoint ? " (pushed)" : ""}`
-                                  : "Unchanged"}
+                                  ? [
+                                      t("tasks.detail.rewind.repoFilesChanged", {
+                                        count: repo.changedFilesCount,
+                                      }),
+                                      repo.headChanged
+                                        ? t("tasks.detail.rewind.repoHeadMoved")
+                                        : null,
+                                      repo.pushedAheadOfCheckpoint
+                                        ? t("tasks.detail.rewind.repoPushed")
+                                        : null,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · ")
+                                  : t("tasks.detail.rewind.repoUnchanged")}
                         </span>
                       </div>
                     ))}
@@ -4564,12 +4677,12 @@ export function TaskDetailView({
                       />
                       <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
                         <strong style={{ fontSize: 12.5, color: "var(--text-primary)" }}>
-                          Restore workspace code to before turn #
-                          {pendingRewindConfirm.preview.turnNumber}
+                          {t("tasks.detail.rewind.restoreCodeTitle", {
+                            turn: pendingRewindConfirm.preview.turnNumber,
+                          })}
                         </strong>
                         <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                          Vael saves a safety snapshot of your current code first so you can undo
-                          until a newer turn is sent.
+                          {t("tasks.detail.rewind.restoreCodeDesc")}
                         </span>
                       </span>
                     </label>
@@ -4585,7 +4698,7 @@ export function TaskDetailView({
 
                 <div className={ui.dialogActions}>
                   <Dialog.Close className={ui.btn} disabled={rewindBusy}>
-                    Cancel
+                    {t("common.actions.cancel")}
                   </Dialog.Close>
                   <button
                     type="button"
@@ -4601,10 +4714,10 @@ export function TaskDetailView({
                   >
                     <RotateCcw size={13} />
                     {rewindBusy
-                      ? "Rewinding…"
+                      ? t("tasks.detail.rewind.rewinding")
                       : pendingRewindConfirm.restoreCode
-                        ? "Restore code & send"
-                        : "Rewind & send"}
+                        ? t("tasks.detail.rewind.restoreAndSend")
+                        : t("tasks.detail.rewind.rewindAndSend")}
                   </button>
                 </div>
               </div>
@@ -4632,11 +4745,10 @@ export function TaskDetailView({
                       color="var(--brand-gold)"
                       style={{ marginRight: 6, verticalAlign: "text-bottom" }}
                     />
-                    Undo rewind &amp; restore workspace code
+                    {t("tasks.detail.rewind.undoTitle")}
                   </Dialog.Title>
                   <Dialog.Description className={ui.dialogDesc} style={{ marginBottom: 0 }}>
-                    This will restore the previous conversation timeline and revert workspace files
-                    back to the pre-rewind safety snapshot so code and conversation stay in sync.
+                    {t("tasks.detail.rewind.undoDesc")}
                   </Dialog.Description>
                 </div>
 
@@ -4652,14 +4764,26 @@ export function TaskDetailView({
                         </span>
                         <span style={{ color: "var(--text-secondary)", fontSize: 11.5 }}>
                           {repo.mountedAfterCheckpoint
-                            ? "Mounted after snapshot (kept)"
+                            ? t("tasks.detail.rewind.repoMountedAfterSnapshot")
                             : repo.skippedReason === "non_git"
-                              ? "Non-Git folder (files unchanged)"
+                              ? t("tasks.detail.rewind.repoNonGit")
                               : repo.skippedReason === "node_offline"
-                                ? "Node offline"
+                                ? t("tasks.detail.rewind.repoNodeOffline")
                                 : repo.hasChanges
-                                  ? `${repo.changedFilesCount} file${repo.changedFilesCount === 1 ? "" : "s"} will revert${repo.headChanged ? ", HEAD moved" : ""}${repo.pushedAheadOfCheckpoint ? " (pushed)" : ""}`
-                                  : "Unchanged"}
+                                  ? [
+                                      t("tasks.detail.rewind.repoFilesRevert", {
+                                        count: repo.changedFilesCount,
+                                      }),
+                                      repo.headChanged
+                                        ? t("tasks.detail.rewind.repoHeadMoved")
+                                        : null,
+                                      repo.pushedAheadOfCheckpoint
+                                        ? t("tasks.detail.rewind.repoPushed")
+                                        : null,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · ")
+                                  : t("tasks.detail.rewind.repoUnchanged")}
                         </span>
                       </div>
                     ))}
@@ -4676,7 +4800,7 @@ export function TaskDetailView({
 
                 <div className={ui.dialogActions}>
                   <Dialog.Close className={ui.btn} disabled={undoingRewindId !== null}>
-                    Cancel
+                    {t("common.actions.cancel")}
                   </Dialog.Close>
                   <button
                     type="button"
@@ -4685,7 +4809,9 @@ export function TaskDetailView({
                     onClick={() => void executeUndoRewind(pendingUndoConfirm.rewindId)}
                   >
                     <RotateCcw size={13} />
-                    {undoingRewindId !== null ? "Restoring…" : "Restore & undo"}
+                    {undoingRewindId !== null
+                      ? t("tasks.detail.rewind.undoRestoring")
+                      : t("tasks.detail.rewind.undoRestore")}
                   </button>
                 </div>
               </div>
@@ -4701,10 +4827,10 @@ export function TaskDetailView({
           <Dialog.Popup className={ui.dialogPopup} style={{ maxWidth: 460 }}>
             <Dialog.Title className={ui.dialogTitle}>
               <History size={15} style={{ marginRight: 6, verticalAlign: "text-bottom" }} />
-              Conversation turns
+              {t("tasks.detail.turnsSheet.title")}
             </Dialog.Title>
             <Dialog.Description className={ui.dialogDesc}>
-              Jump directly to any turn in this task.
+              {t("tasks.detail.turnsSheet.desc")}
             </Dialog.Description>
             {hasMoreRuns && (
               <button
@@ -4716,10 +4842,10 @@ export function TaskDetailView({
               >
                 <ChevronUp size={13} />
                 {loadingOlderRuns
-                  ? "Loading earlier turns…"
+                  ? t("tasks.detail.timeline.loadingEarlier")
                   : remainingOlderCount > 0
-                    ? `Load earlier turns (${remainingOlderCount} more)`
-                    : "Load earlier turns"}
+                    ? t("tasks.detail.timeline.loadEarlierMore", { count: remainingOlderCount })
+                    : t("tasks.detail.timeline.loadEarlier")}
               </button>
             )}
             <div className={styles.turnsSheetList}>
@@ -4761,7 +4887,7 @@ export function TaskDetailView({
               ))}
             </div>
             <div className={ui.dialogActions}>
-              <Dialog.Close className={ui.btn}>Close</Dialog.Close>
+              <Dialog.Close className={ui.btn}>{t("common.actions.close")}</Dialog.Close>
             </div>
           </Dialog.Popup>
         </Dialog.Portal>
@@ -4788,19 +4914,21 @@ export function TaskDetailView({
           <Dialog.Popup className={ui.dialogPopup} initialFocus={skipTouchInitialFocus}>
             <Dialog.Title className={ui.dialogTitle}>
               <FolderGit2 size={15} style={{ marginRight: 6, verticalAlign: "text-bottom" }} />
-              Mount repository
+              {t("tasks.detail.mountDialog.title")}
             </Dialog.Title>
             <Dialog.Description className={ui.dialogDesc}>
               {nodes.length >= 2 && primaryNode
-                ? `Pick an indexed repository or paste a Git URL to mount into this task workspace on ${primaryNode.name}.`
-                : "Pick an indexed repository or paste a Git URL to mount into this task workspace."}
+                ? t("tasks.detail.mountDialog.descMachine", { machine: primaryNode.name })
+                : t("tasks.detail.mountDialog.descGeneric")}
             </Dialog.Description>
             <form
               onSubmit={handleMount}
               style={{ display: "flex", flexDirection: "column", gap: 12 }}
             >
               <label className={ui.field}>
-                <span className={ui.fieldLabel}>Repository slug or Git URL</span>
+                <span className={ui.fieldLabel}>
+                  {t("tasks.detail.mountDialog.repoInputLabel")}
+                </span>
                 <input
                   className={ui.input}
                   list="vael-repo-suggestions"
@@ -4809,7 +4937,7 @@ export function TaskDetailView({
                     setRepoRef(e.target.value);
                     setMountDialogPickerOpen(false);
                   }}
-                  placeholder="web-app or https://github.com/org/repo.git"
+                  placeholder={t("tasks.detail.mountDialog.repoInputPlaceholder")}
                   required
                 />
                 <datalist id="vael-repo-suggestions">
@@ -4829,17 +4957,25 @@ export function TaskDetailView({
 
               {isDialogRepoOtherLocalOnly && matchedDialogRepo && primaryNode && (
                 <div className={`${ws.mountInlineStatus} ${ws.mountInlineError}`}>
-                  <span className="mono">{matchedDialogRepo.slug}</span> is only available locally
-                  on{" "}
-                  <strong>
-                    {matchedDialogClassification?.localNodes[0]?.name ?? "another machine"}
-                  </strong>{" "}
-                  and has no remote URL to clone onto <strong>{primaryNode.name}</strong>.
+                  {rich(
+                    "tasks.detail.mountDialog.otherLocalOnly",
+                    {
+                      slug: matchedDialogRepo.slug,
+                      owner:
+                        matchedDialogClassification?.localNodes[0]?.name ??
+                        t("tasks.detail.mountDialog.anotherMachine"),
+                      target: primaryNode.name,
+                    },
+                    {
+                      mono: (children) => <span className="mono">{children}</span>,
+                      strong: (children) => <strong>{children}</strong>,
+                    },
+                  )}
                 </div>
               )}
 
               <div className={ui.field}>
-                <span className={ui.fieldLabel}>Mount mode</span>
+                <span className={ui.fieldLabel}>{t("tasks.detail.mountDialog.modeLabel")}</span>
                 <SegmentedControl<MountMode>
                   value={mountMode}
                   fullWidth
@@ -4852,25 +4988,25 @@ export function TaskDetailView({
                   options={[
                     {
                       value: "direct",
-                      label: "Local folder",
+                      label: t("tasks.detail.mountDialog.directOption"),
                       icon: <FolderOpen size={13} />,
                       disabled: !canUseDirectInDialog,
                       title:
-                        dialogDirectDisabledExplanation ?? "Edit directly inside your local folder",
+                        dialogDirectDisabledExplanation ??
+                        t("tasks.detail.mountDialog.directOptionTitle"),
                     },
                     {
                       value: "worktree",
-                      label: "Worktree",
+                      label: t("tasks.detail.mountDialog.worktreeOption"),
                       icon: <GitBranch size={13} />,
                       disabled: isDialogRepoOtherLocalOnly,
-                      title: "Create an isolated Git worktree and task branch",
+                      title: t("tasks.detail.mountDialog.worktreeOptionTitle"),
                     },
                   ]}
                 />
                 {mountMode === "direct" ? (
                   <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.4 }}>
-                    Edits your local folder directly on its active branch. Closing or killing the
-                    task never deletes local files or branches.
+                    {t("tasks.detail.mountDialog.directDesc")}
                   </span>
                 ) : !canUseDirectInDialog && dialogDirectDisabledExplanation ? (
                   <div
@@ -4897,7 +5033,9 @@ export function TaskDetailView({
                                 dialogMountPolicy.occupyingDirect.isRunning ? "true" : "false"
                               }
                             >
-                              {dialogMountPolicy.occupyingDirect.isRunning ? "Running" : "Idle"}
+                              {dialogMountPolicy.occupyingDirect.isRunning
+                                ? t("tasks.detail.mountDialog.running")
+                                : t("tasks.detail.mountDialog.idle")}
                             </span>
                           </div>
                           <div className={ws.mountModeActions}>
@@ -4912,7 +5050,7 @@ export function TaskDetailView({
                                 }
                               }}
                             >
-                              Open task
+                              {t("tasks.detail.mountDialog.openTask")}
                             </button>
                             {!dialogMountPolicy.occupyingDirect.isRunning && (
                               <button
@@ -4922,7 +5060,9 @@ export function TaskDetailView({
                                 disabled={releasingDialogDirect}
                                 onClick={() => void handleReleaseDialogDirectAndUseLocal()}
                               >
-                                {releasingDialogDirect ? "Releasing…" : "Release & use local"}
+                                {releasingDialogDirect
+                                  ? t("tasks.detail.mountDialog.releasing")
+                                  : t("tasks.detail.mountDialog.releaseAndUseLocal")}
                               </button>
                             )}
                           </div>
@@ -4931,8 +5071,7 @@ export function TaskDetailView({
                   </div>
                 ) : (
                   <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.4 }}>
-                    Creates an isolated Git worktree and task branch so parallel tasks never
-                    collide.
+                    {t("tasks.detail.mountDialog.worktreeDesc")}
                   </span>
                 )}
               </div>
@@ -4947,7 +5086,9 @@ export function TaskDetailView({
                         justifyContent: "space-between",
                       }}
                     >
-                      <span className={ui.fieldLabel}>Base branch or ref (optional)</span>
+                      <span className={ui.fieldLabel}>
+                        {t("tasks.detail.mountDialog.baseRefLabel")}
+                      </span>
                       {matchedDialogRepo && (
                         <button
                           type="button"
@@ -4956,7 +5097,9 @@ export function TaskDetailView({
                           onClick={() => setMountDialogPickerOpen((v) => !v)}
                         >
                           <GitBranch size={11} />
-                          {mountDialogPickerOpen ? "Hide branches" : "Browse branches"}
+                          {mountDialogPickerOpen
+                            ? t("tasks.detail.mountDialog.hideBranches")
+                            : t("tasks.detail.mountDialog.browseBranches")}
                         </button>
                       )}
                     </div>
@@ -4966,8 +5109,10 @@ export function TaskDetailView({
                       onChange={(e) => setMountBaseRef(e.target.value)}
                       placeholder={
                         matchedDialogRepo && dialogDefaultBase
-                          ? `Default (${dialogDefaultBase.label})`
-                          : "origin/main, feat/branch, or commit SHA"
+                          ? t("tasks.detail.mountDialog.baseRefPlaceholderDefault", {
+                              branch: dialogDefaultBase.label,
+                            })
+                          : t("tasks.detail.mountDialog.baseRefPlaceholder")
                       }
                     />
                   </label>
@@ -4995,8 +5140,8 @@ export function TaskDetailView({
                 onChange={setMountFetchRemote}
                 label={
                   mountMode === "direct"
-                    ? "Fetch latest remote refs before mounting"
-                    : "Fetch latest remote refs before creating worktree"
+                    ? t("tasks.detail.mountDialog.fetchDirect")
+                    : t("tasks.detail.mountDialog.fetchWorktree")
                 }
               />
 
@@ -5007,17 +5152,17 @@ export function TaskDetailView({
               )}
 
               <div className={ui.dialogActions}>
-                <Dialog.Close className={ui.btn}>Cancel</Dialog.Close>
+                <Dialog.Close className={ui.btn}>{t("common.actions.cancel")}</Dialog.Close>
                 <button
                   type="submit"
                   className={`${ui.btn} ${ui.btnPrimary}`}
                   disabled={mountBusy || isDialogRepoOtherLocalOnly}
                 >
                   {mountBusy
-                    ? "Mounting..."
+                    ? t("tasks.detail.mountDialog.mounting")
                     : mountMode === "direct"
-                      ? "Mount local repo"
-                      : "Mount worktree"}
+                      ? t("tasks.detail.mountDialog.mountLocal")
+                      : t("tasks.detail.mountDialog.mountWorktree")}
                 </button>
               </div>
             </form>

@@ -1,3 +1,5 @@
+import type { Translator, VaelMessageCatalog } from "@vael/i18n";
+import { useT } from "@vael/i18n/react";
 import {
   modelFamilyLabel,
   type ReviewRecord,
@@ -12,15 +14,54 @@ import ui from "../../styles/ui.module.css";
 import { LiveElapsedClock } from "../LiveWorkSpine.js";
 import { MarkdownView, type ParsedFileReference } from "../MarkdownView.js";
 
-const REVIEW_VERDICT_META: Record<
-  ReviewVerdict,
-  { label: string; tone: "review" | "decision" | "failed" }
-> = {
-  clean: { label: "Clean", tone: "review" },
-  issues: { label: "Issues", tone: "decision" },
-  blocking: { label: "Blocking", tone: "failed" },
-  unknown: { label: "No verdict", tone: "decision" },
+const REVIEW_VERDICT_TONE: Record<ReviewVerdict, "review" | "decision" | "failed"> = {
+  clean: "review",
+  issues: "decision",
+  blocking: "failed",
+  unknown: "decision",
 };
+
+function getReviewVerdictLabel(
+  verdict: ReviewVerdict,
+  t: Translator<VaelMessageCatalog>["t"],
+): string {
+  switch (verdict) {
+    case "clean":
+      return t("tasks.review.verdict.clean");
+    case "issues":
+      return t("tasks.review.verdict.issues");
+    case "blocking":
+      return t("tasks.review.verdict.blocking");
+    case "unknown":
+      return t("tasks.review.verdict.unknown");
+  }
+}
+
+function getRunStatusLabel(
+  status: RunRecord["status"],
+  t: Translator<VaelMessageCatalog>["t"],
+): string {
+  switch (status) {
+    case "queued":
+      return t("tasks.run.status.queued");
+    case "starting":
+      return t("tasks.run.status.starting");
+    case "running":
+      return t("tasks.run.status.running");
+    case "waiting_decision":
+      return t("tasks.run.status.waitingDecision");
+    case "waiting_children":
+      return t("tasks.run.status.waitingChildren");
+    case "waiting_node":
+      return t("tasks.run.status.waitingNode");
+    case "completed":
+      return t("tasks.run.status.completed");
+    case "failed":
+      return t("tasks.run.status.failed");
+    case "cancelled":
+      return t("tasks.run.status.cancelled");
+  }
+}
 
 function shortReviewRef(ref: string): string {
   return /^[0-9a-f]{12,}$/i.test(ref) ? ref.slice(0, 8) : ref;
@@ -65,12 +106,14 @@ export function ReviewTurn({
   /** Activity timeline of the review run. */
   children: React.ReactNode;
 }) {
+  const { t } = useT();
   const [busy, setBusy] = useState<"hand" | "dismiss" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const cancelled = run.status === "cancelled";
   const failed = run.status === "failed";
   const verdict = review?.verdict ?? null;
-  const verdictMeta = verdict ? REVIEW_VERDICT_META[verdict] : null;
+  const verdictTone = verdict ? REVIEW_VERDICT_TONE[verdict] : null;
+  const verdictLabel = verdict ? getReviewVerdictLabel(verdict, t) : null;
   const mountSlug = review?.mountSlug ?? run.cwdScope.replace(/^repos\//, "");
   const needsDecision = review !== null && reviewNeedsDecision(review);
   const canDecide = canAct && needsDecision;
@@ -79,7 +122,7 @@ export function ReviewTurn({
   const reviewerTag = review
     ? review.crossFamily
       ? `${reviewerLabel} · ${modelFamilyLabel(review.reviewerFamily)}`
-      : `${reviewerLabel} · same family as the Lead`
+      : t("tasks.review.sameFamily", { reviewer: reviewerLabel })
     : reviewerLabel;
 
   async function act(kind: "hand" | "dismiss") {
@@ -113,11 +156,11 @@ export function ReviewTurn({
         <div className={ui.row} style={{ gap: 8, minWidth: 0, flexWrap: "wrap" }}>
           <Shield size={13} color="var(--brand-gold)" />
           <strong style={{ color: "var(--text-primary)", fontSize: 12.5 }}>
-            Review · {mountSlug}
+            {t("tasks.review.heading", { slug: mountSlug })}
           </strong>
           {review && (
             <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-              {review.commitCount} commit{review.commitCount === 1 ? "" : "s"} ·{" "}
+              {t("tasks.review.commitsCount", { count: review.commitCount })} ·{" "}
               {shortReviewRef(review.baseRef)}..{shortReviewRef(review.headSha)}
             </span>
           )}
@@ -127,10 +170,14 @@ export function ReviewTurn({
         </div>
         <div className={ui.row} style={{ gap: 8, flexShrink: 0 }}>
           {review?.outcome === "handed" && (
-            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>Handed to Lead</span>
+            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+              {t("tasks.review.handedToLead")}
+            </span>
           )}
           {review?.outcome === "dismissed" && (
-            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>Dismissed</span>
+            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+              {t("tasks.review.dismissed")}
+            </span>
           )}
           {tokenLabel && (
             <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
@@ -148,22 +195,22 @@ export function ReviewTurn({
           )}
           <span
             className={ui.badge}
-            data-tone={failed ? "failed" : cancelled ? "closed" : (verdictMeta?.tone ?? "active")}
+            data-tone={failed ? "failed" : cancelled ? "closed" : (verdictTone ?? "active")}
           >
             {isStreaming
-              ? "Reviewing"
+              ? t("tasks.review.status.reviewing")
               : failed
-                ? "Failed"
+                ? t("tasks.review.status.failed")
                 : cancelled
-                  ? "Cancelled"
-                  : (verdictMeta?.label ?? run.status.replace(/_/g, " "))}
+                  ? t("tasks.review.status.cancelled")
+                  : (verdictLabel ?? getRunStatusLabel(run.status, t))}
           </span>
         </div>
       </summary>
 
       {verdict === "clean" ? (
         <div className={styles.reviewBody} style={{ color: "var(--text-secondary)" }}>
-          {findings ?? "No issues found."}
+          {findings ?? t("tasks.review.noIssuesFound")}
         </div>
       ) : verdict !== null && findings ? (
         <div className={styles.reviewBody}>{findings}</div>
@@ -177,7 +224,7 @@ export function ReviewTurn({
       ) : null}
 
       <details className={styles.reviewActivity} open={isStreaming && !verdict}>
-        <summary>Review activity</summary>
+        <summary>{t("tasks.review.activity")}</summary>
         {children}
       </details>
 
@@ -192,7 +239,7 @@ export function ReviewTurn({
                 disabled={busy !== null || leadBusy}
                 onClick={() => void act("hand")}
               >
-                {busy === "hand" ? "Handing…" : "Hand to Lead"}
+                {busy === "hand" ? t("tasks.review.handing") : t("tasks.review.handToLead")}
               </button>
               <button
                 type="button"
@@ -201,9 +248,9 @@ export function ReviewTurn({
                 disabled={busy !== null}
                 onClick={() => void act("dismiss")}
               >
-                Dismiss
+                {t("common.actions.dismiss")}
               </button>
-              {leadBusy && <span>You can hand these over when the Lead finishes its turn.</span>}
+              {leadBusy && <span>{t("tasks.review.leadBusyNote")}</span>}
             </>
           )}
           {error && <span style={{ color: "var(--status-failed)" }}>{error}</span>}

@@ -1,9 +1,13 @@
+import type { Translator, VaelMessageCatalog } from "@vael/i18n";
+import { useT } from "@vael/i18n/react";
 import {
   type AgentCatalogEntry,
   COUNSEL_SECTIONS,
   type CounselAnswerRecord,
   type CounselOptions,
+  type CounselPosition,
   type CounselRecord,
+  type CounselSectionKey,
   type CounselSections,
   getTranscriptBlocks,
   MAX_COUNSEL_ADVISERS,
@@ -22,12 +26,7 @@ import {
   useState,
 } from "react";
 import { vaelApi } from "../api/client.js";
-import {
-  adviserState,
-  COUNSEL_POSITION_LABELS,
-  counselProgress,
-  joinNames,
-} from "../lib/counsel.js";
+import { adviserState, counselProgress } from "../lib/counsel.js";
 import { formatToolFrontierLine } from "../lib/live-activity.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/counsel.module.css";
@@ -51,6 +50,38 @@ function adviserName(
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function getCounselPositionLabel(
+  position: CounselPosition,
+  t: Translator<VaelMessageCatalog>["t"],
+): string {
+  switch (position) {
+    case "kept":
+      return t("tasks.counsel.position.kept");
+    case "revised":
+      return t("tasks.counsel.position.revised");
+    case "changed":
+      return t("tasks.counsel.position.changed");
+    case "unknown":
+      return t("tasks.counsel.position.unknown");
+  }
+}
+
+function getCounselSectionHeading(
+  key: CounselSectionKey,
+  t: Translator<VaelMessageCatalog>["t"],
+): string {
+  switch (key) {
+    case "recommendation":
+      return t("tasks.counsel.sections.recommendation");
+    case "reasons":
+      return t("tasks.counsel.sections.reasons");
+    case "against":
+      return t("tasks.counsel.sections.against");
+    case "unverified":
+      return t("tasks.counsel.sections.unverified");
+  }
 }
 
 /** Request form for seeking counsel under the latest Lead answer. */
@@ -94,6 +125,7 @@ function SeekCounselForm({
   onRequested: () => Promise<void>;
   onCancel: () => void;
 }) {
+  const { t, format } = useT();
   const openSettings = useVaelStore((s) => s.openSettings);
   const [options, setOptions] = useState<CounselOptions | null>(null);
   const [question, setQuestion] = useState("");
@@ -141,19 +173,19 @@ function SeekCounselForm({
   return (
     <section className={styles.card} aria-labelledby={titleId}>
       <div className={styles.head}>
-        <h2 id={titleId}>Seek counsel</h2>
+        <h2 id={titleId}>{t("tasks.counsel.askForm.title")}</h2>
       </div>
       <div className={styles.form}>
         {options && advisers.length === 0 ? (
           <p className={styles.note}>
-            Counsel needs a model from a different family than{" "}
-            {modelFamilyLabel(options.leadFamily)}, and none is ready on this machine. Connect one
-            in Providers, then come back.
+            {t("tasks.counsel.askForm.noAdvisers", {
+              leadFamily: modelFamilyLabel(options.leadFamily),
+            })}
           </p>
         ) : options ? (
           <>
             <label className={styles.field}>
-              <span className={styles.label}>Question</span>
+              <span className={styles.label}>{t("tasks.counsel.askForm.question")}</span>
               <textarea
                 className={ui.textarea}
                 // biome-ignore lint/a11y/noAutofocus: opened by the user to edit this question
@@ -164,7 +196,7 @@ function SeekCounselForm({
               />
             </label>
             <fieldset className={styles.advisers}>
-              <legend className={styles.label}>Who to ask</legend>
+              <legend className={styles.label}>{t("tasks.counsel.askForm.whoToAsk")}</legend>
               {advisers.map((a) => {
                 const checked = picked.includes(a.family);
                 const checkboxId = `counsel-adviser-${a.family}`;
@@ -194,14 +226,17 @@ function SeekCounselForm({
               })}
             </fieldset>
             <p className={styles.note}>
-              {advisers.length > MAX_COUNSEL_ADVISERS ? "Choose up to two. " : ""}
-              {picked.length > 1
-                ? "They can read the workspace and the conversation before this question. They won't see the Lead's answer or each other's."
-                : "It can read the workspace and the conversation before this question. It won't see the Lead's answer."}
+              {advisers.length > MAX_COUNSEL_ADVISERS
+                ? picked.length > 1
+                  ? t("tasks.counsel.askForm.noteMultipleLimit")
+                  : t("tasks.counsel.askForm.noteSingleLimit")
+                : picked.length > 1
+                  ? t("tasks.counsel.askForm.noteMultiple")
+                  : t("tasks.counsel.askForm.noteSingle")}
             </p>
           </>
         ) : error ? null : (
-          <p className={styles.note}>Looking for models that can answer independently…</p>
+          <p className={styles.note}>{t("tasks.counsel.askForm.lookingForModels")}</p>
         )}
         {error && (
           <p className={styles.error} role="alert">
@@ -215,7 +250,7 @@ function SeekCounselForm({
               className={`${ui.btn} ${ui.btnPrimary}`}
               onClick={() => openSettings("providers")}
             >
-              Open Providers
+              {t("tasks.counsel.askForm.openProviders")}
             </button>
           ) : (
             <button
@@ -224,7 +259,11 @@ function SeekCounselForm({
               disabled={busy || names.length === 0 || !question.trim()}
               onClick={() => void submit()}
             >
-              {busy ? "Asking…" : names.length > 0 ? `Ask ${joinNames(names)}` : "Choose a model"}
+              {busy
+                ? t("tasks.counsel.askForm.asking")
+                : names.length > 0
+                  ? t("tasks.counsel.askForm.askModels", { names: format.list(names) })
+                  : t("tasks.counsel.askForm.chooseModel")}
             </button>
           )}
           <button
@@ -233,7 +272,7 @@ function SeekCounselForm({
             disabled={busy}
             onClick={onCancel}
           >
-            Cancel
+            {t("common.actions.cancel")}
           </button>
         </div>
       </div>
@@ -297,6 +336,7 @@ export function CounselCard({
   knownFileRefs: ReadonlySet<string>;
   mountedSlugs: readonly string[];
 }) {
+  const { t, format } = useT();
   const openSettings = useVaelStore((s) => s.openSettings);
   const cardRef = useRef<HTMLElement | null>(null);
   const titleId = useId();
@@ -323,14 +363,12 @@ export function CounselCard({
   const [unfold, setUnfold] = useState({ open, animate: false });
   if (unfold.open !== open) setUnfold({ open, animate: open });
 
-  const names = joinNames(answers.map((a) => a.name));
-  const waitingFor = joinNames(answers.filter((a) => a.state === "working").map((a) => a.name));
+  const names = format.list(answers.map((a) => a.name));
+  const waitingFor = format.list(answers.filter((a) => a.state === "working").map((a) => a.name));
   const status =
-    working > 0
-      ? answered > 0
-        ? `${answered} of ${answers.length} answered`
-        : `Waiting for ${waitingFor}`
-      : `${answered} of ${answers.length} answered`;
+    working > 0 && answered === 0
+      ? t("tasks.counsel.status.waitingFor", { names: waitingFor })
+      : t("tasks.counsel.status.answeredProgress", { answered, total: answers.length });
 
   async function act(key: string, action: () => Promise<void>) {
     setBusy(key);
@@ -356,12 +394,12 @@ export function CounselCard({
         aria-labelledby={titleId}
       >
         <div className={styles.head} data-folded="true">
-          <h2 id={titleId}>Counsel from {names}</h2>
+          <h2 id={titleId}>{t("tasks.counsel.dismissed.heading", { names })}</h2>
           <span>
-            Dismissed
+            {t("tasks.counsel.dismissed.label")}
             {answered > 0 && (
               <button type="button" className={styles.link} onClick={() => setReading(true)}>
-                Read again
+                {t("tasks.counsel.dismissed.readAgain")}
               </button>
             )}
           </span>
@@ -403,13 +441,13 @@ export function CounselCard({
       <div className={styles.head}>
         <h2 id={titleId} className={styles.headTitle}>
           <Scale size={13} className={styles.headIcon} />
-          <span>Counsel</span>
+          <span>{t("tasks.counsel.heading")}</span>
         </h2>
         <span className={styles.headStatus} role="status">
           {status}
           {counsel.outcome === "dismissed" && (
             <button type="button" className={styles.link} onClick={() => setReading(false)}>
-              Fold
+              {t("tasks.counsel.fold")}
             </button>
           )}
         </span>
@@ -445,13 +483,13 @@ export function CounselCard({
               ) : (
                 <div className={styles.sealedWrap}>
                   <SealedLetter
-                    label={`Open ${a.name}'s sealed answer early`}
+                    label={t("tasks.counsel.adviser.openEarlyAria", { name: a.name })}
                     onOpenEarly={openEarlyNow}
                   />
                   <div className={styles.wait}>
-                    <span>Sealed until {waitingFor} answers</span>
+                    <span>{t("tasks.counsel.adviser.sealedUntil", { names: waitingFor })}</span>
                     <button type="button" className={styles.link} onClick={openEarlyNow}>
-                      Open now
+                      {t("tasks.counsel.adviser.openNow")}
                     </button>
                   </div>
                 </div>
@@ -461,7 +499,7 @@ export function CounselCard({
                 {a.state === "failed" ? (
                   <p className={styles.error}>{describeError(a.record)}</p>
                 ) : (
-                  <p className={styles.progress}>Stopped before it answered.</p>
+                  <p className={styles.progress}>{t("tasks.counsel.adviser.stopped")}</p>
                 )}
                 {canAct && pending && (
                   <div className={styles.actions}>
@@ -471,7 +509,7 @@ export function CounselCard({
                       disabled={busy !== null}
                       onClick={() => void act("again", () => onAskAgain(a.record.runId))}
                     >
-                      Ask {a.name} again
+                      {t("tasks.counsel.adviser.askAgain", { name: a.name })}
                     </button>
                     {a.state === "failed" && (
                       <button
@@ -479,7 +517,7 @@ export function CounselCard({
                         className={`${ui.btn} ${ui.btnGhost}`}
                         onClick={() => openSettings("providers")}
                       >
-                        Check provider
+                        {t("tasks.counsel.adviser.checkProvider")}
                       </button>
                     )}
                   </div>
@@ -499,7 +537,7 @@ export function CounselCard({
               return (
                 <CounselCollapsibleSection
                   key={section.key}
-                  heading={section.heading}
+                  heading={getCounselSectionHeading(section.key, t)}
                   defaultOpen={pending && section.key === "reasons"}
                 >
                   <div className={styles.pair} data-cols={Math.min(Math.max(views.length, 1), 3)}>
@@ -533,7 +571,7 @@ export function CounselCard({
               />
               {counsel.position && (
                 <span className={styles.position} data-position={counsel.position}>
-                  {COUNSEL_POSITION_LABELS[counsel.position]}
+                  {getCounselPositionLabel(counsel.position, t)}
                 </span>
               )}
             </div>
@@ -562,7 +600,11 @@ export function CounselCard({
                   )
                 }
               >
-                {busy === "stop" ? "Stopping…" : answered > 0 ? "Stop waiting" : "Stop"}
+                {busy === "stop"
+                  ? t("tasks.counsel.stopping")
+                  : answered > 0
+                    ? t("tasks.counsel.stopWaiting")
+                    : t("tasks.counsel.stop")}
               </button>
             </div>
           ) : answered === 0 ? (
@@ -573,7 +615,7 @@ export function CounselCard({
                 disabled={busy !== null}
                 onClick={() => void act("dismiss", () => onDismiss(counsel.id))}
               >
-                Dismiss
+                {t("common.actions.dismiss")}
               </button>
             </div>
           ) : (
@@ -581,7 +623,7 @@ export function CounselCard({
               <LeadName lead={lead} agentById={agentById} />
               <div className={styles.leadActionGroup}>
                 {leadBusy && (
-                  <span className={styles.note}>Available when the Lead&apos;s turn ends</span>
+                  <span className={styles.note}>{t("tasks.counsel.lead.availableWhenDone")}</span>
                 )}
                 <div className={styles.actions}>
                   <button
@@ -590,7 +632,7 @@ export function CounselCard({
                     disabled={busy !== null}
                     onClick={() => void act("dismiss", () => onDismiss(counsel.id))}
                   >
-                    Dismiss
+                    {t("common.actions.dismiss")}
                   </button>
                   <button
                     type="button"
@@ -599,8 +641,8 @@ export function CounselCard({
                     onClick={() => void act("weigh", () => onWeigh(counsel.id))}
                   >
                     {busy === "weigh"
-                      ? "Asking…"
-                      : `Ask Lead to weigh ${answered > 1 ? "these" : "this"}`}
+                      ? t("tasks.counsel.lead.asking")
+                      : t("tasks.counsel.lead.askToWeigh", { count: answered })}
                   </button>
                 </div>
               </div>
@@ -666,6 +708,7 @@ function CounselCollapsibleSection({
 
 /** What a working adviser is doing. Never its text, which would break the seal. */
 function AdviserProgress({ runId }: { runId: string }) {
+  const { t } = useT();
   const activity = useVaelStore((s) => {
     const blocks = getTranscriptBlocks(s.liveTranscripts[runId]);
     for (let i = blocks.length - 1; i >= 0; i -= 1) {
@@ -679,16 +722,17 @@ function AdviserProgress({ runId }: { runId: string }) {
   return (
     <div className={styles.progressLive}>
       <span className={styles.progressDot} aria-hidden="true" />
-      <span>{activity ?? "Thinking it through"}</span>
+      <span>{activity ?? t("tasks.counsel.adviser.thinking")}</span>
     </div>
   );
 }
 
 function LeadName({ lead, agentById }: { lead: { agentId: string } | null; agentById: AgentById }) {
+  const { t } = useT();
   return (
     <div className={styles.leadWho}>
       <AgentIcon agent={lead ? agentById.get(lead.agentId) : null} size={16} />
-      <span>Lead</span>
+      <span>{t("tasks.counsel.lead.label")}</span>
     </div>
   );
 }
@@ -707,13 +751,14 @@ function WeighingResult({
     "onOpenFile" | "knownFileRefs" | "mountedSlugs"
   >;
 }) {
+  const { t } = useT();
   const { weighedRunId, position } = counsel;
   const status = weighedRunId
     ? (runsById.get(weighedRunId)?.status ?? counsel.weighedRunStatus)
     : null;
   const readReply = weighedRunId && (
     <button type="button" className={styles.link} onClick={() => onShowRun(weighedRunId)}>
-      Read its reply
+      {t("tasks.counsel.lead.readReply")}
     </button>
   );
   if (position) {
@@ -730,15 +775,15 @@ function WeighingResult({
     return (
       <div className={styles.progressLive}>
         <span className={styles.progressDot} aria-hidden="true" />
-        <span className={styles.progressShimmer}>Weighing the answers against its own</span>
+        <span className={styles.progressShimmer}>{t("tasks.counsel.lead.weighing")}</span>
       </div>
     );
   }
   return (
     <div className={styles.progress}>
       {status === "failed" || status === "cancelled"
-        ? "Did not finish weighing. Retry it from its turn."
-        : "Is following up on this in the conversation."}{" "}
+        ? t("tasks.counsel.lead.didNotFinish")
+        : t("tasks.counsel.lead.followingUp")}{" "}
       {readReply}
     </div>
   );
@@ -752,6 +797,7 @@ function Activity({
   runs: ReadonlyArray<{ name: string; run: RunRecord }>;
   renderActivity: (run: RunRecord) => ReactNode;
 }) {
+  const { t } = useT();
   const [shown, setShown] = useState(false);
   return (
     <div className={styles.sectionBlock}>
@@ -761,7 +807,7 @@ function Activity({
         aria-expanded={shown}
         onClick={() => setShown((v) => !v)}
       >
-        <span>Activity</span>
+        <span>{t("tasks.counsel.activity")}</span>
         <ChevronRight size={12} className={styles.sectionChevron} aria-hidden="true" />
       </button>
       <CollapsibleMotion open={shown}>

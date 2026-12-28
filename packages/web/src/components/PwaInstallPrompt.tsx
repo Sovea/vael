@@ -1,4 +1,4 @@
-import { BRAND } from "@vael/shared";
+import { useT } from "@vael/i18n/react";
 import { Check, Download, MonitorDown, Share, Smartphone, X } from "lucide-react";
 import { useState, useSyncExternalStore } from "react";
 import {
@@ -26,30 +26,34 @@ export function usePwaInstall(): PwaInstallSnapshot {
   );
 }
 
-function getPromptCopy(capability: PwaInstallCapability, isMobile: boolean) {
+function getPromptCopy(
+  capability: PwaInstallCapability,
+  isMobile: boolean,
+  t: ReturnType<typeof useT>["t"],
+) {
   if (capability === "safari-ios") {
     return {
-      title: "Add to Home Screen",
-      desc: "Full-screen mode & iOS push notifications.",
-      cta: "Show steps",
-      mobileCta: "Steps",
+      title: t("settings.pwa.prompt.iosTitle"),
+      desc: t("settings.pwa.prompt.iosDesc"),
+      cta: t("settings.pwa.prompt.showSteps"),
+      mobileCta: t("settings.pwa.prompt.stepsShort"),
     };
   }
   if (capability === "safari-macos") {
     return {
-      title: `Add ${BRAND.name} to Dock`,
-      desc: "Run in its own macOS window via Safari.",
-      cta: "How to add",
-      mobileCta: "Steps",
+      title: t("settings.pwa.prompt.macosTitle"),
+      desc: t("settings.pwa.prompt.macosDesc"),
+      cta: t("settings.pwa.prompt.howToAdd"),
+      mobileCta: t("settings.pwa.prompt.stepsShort"),
     };
   }
   return {
-    title: `Install ${BRAND.name} app`,
+    title: t("settings.pwa.prompt.installTitle"),
     desc: isMobile
-      ? "Full-screen mobile app with instant push alerts."
-      : "Integrated titlebar, app badges & faster launch.",
-    cta: "Install app",
-    mobileCta: "Install",
+      ? t("settings.pwa.prompt.installDescMobile")
+      : t("settings.pwa.prompt.installDescDesktop"),
+    cta: t("settings.pwa.prompt.installCta"),
+    mobileCta: t("common.actions.install"),
   };
 }
 
@@ -64,6 +68,7 @@ export function PwaInstallGuideDialog({
   onOpenChange: (open: boolean) => void;
   showDismissOption?: boolean;
 }) {
+  const { t, rich } = useT();
   const isIos = target === "safari-ios";
 
   return (
@@ -71,14 +76,10 @@ export function PwaInstallGuideDialog({
       open={open}
       onOpenChange={onOpenChange}
       maxWidth={420}
-      closeLabel="Close install guide"
-      eyebrow={isIos ? "iOS Safari · 3 Steps" : "macOS Safari · 2 Steps"}
-      title={isIos ? `Add ${BRAND.name} to Home Screen` : `Add ${BRAND.name} to your Dock`}
-      description={
-        isIos
-          ? `Safari on iOS installs web apps through the Share menu. Open ${BRAND.name} from your Home Screen to unlock full-screen layout and push notifications.`
-          : `Safari on macOS lets you save ${BRAND.name} as a standalone Dock app with its own window and app icon.`
-      }
+      closeLabel={t("settings.pwa.guide.closeAria")}
+      eyebrow={isIos ? t("settings.pwa.guide.iosEyebrow") : t("settings.pwa.guide.macosEyebrow")}
+      title={isIos ? t("settings.pwa.guide.iosTitle") : t("settings.pwa.guide.macosTitle")}
+      description={isIos ? t("settings.pwa.guide.iosDesc") : t("settings.pwa.guide.macosDesc")}
       footer={
         <>
           {showDismissOption && (
@@ -89,11 +90,11 @@ export function PwaInstallGuideDialog({
                 onOpenChange(false);
               }}
             >
-              Don&apos;t remind me
+              {t("settings.pwa.guide.dontRemind")}
             </Button>
           )}
           <Button variant="primary" onClick={() => onOpenChange(false)}>
-            Got it
+            {t("settings.pwa.guide.gotIt")}
           </Button>
         </>
       }
@@ -104,26 +105,30 @@ export function PwaInstallGuideDialog({
             <div className={styles.stepItem}>
               <span className={styles.stepNum}>1</span>
               <span>
-                Tap the{" "}
-                <strong>
-                  Share{" "}
-                  <span className={styles.inlineIcon} aria-hidden="true">
-                    <Share size={13} />
-                  </span>
-                </strong>{" "}
-                button in your Safari toolbar.
+                {rich("settings.pwa.guide.iosStep1", undefined, {
+                  strong: (children) => <strong>{children}</strong>,
+                  icon: () => (
+                    <span className={styles.inlineIcon} aria-hidden="true">
+                      <Share size={13} />
+                    </span>
+                  ),
+                })}
               </span>
             </div>
             <div className={styles.stepItem}>
               <span className={styles.stepNum}>2</span>
               <span>
-                Scroll down the share sheet and tap <strong>Add to Home Screen</strong>.
+                {rich("settings.pwa.guide.iosStep2", undefined, {
+                  strong: (children) => <strong>{children}</strong>,
+                })}
               </span>
             </div>
             <div className={styles.stepItem}>
               <span className={styles.stepNum}>3</span>
               <span>
-                Confirm <strong>Add</strong>, then launch {BRAND.name} from your Home Screen.
+                {rich("settings.pwa.guide.iosStep3", undefined, {
+                  strong: (children) => <strong>{children}</strong>,
+                })}
               </span>
             </div>
           </>
@@ -132,15 +137,17 @@ export function PwaInstallGuideDialog({
             <div className={styles.stepItem}>
               <span className={styles.stepNum}>1</span>
               <span>
-                In Safari&apos;s top menu bar, click <strong>File</strong> →{" "}
-                <strong>Add to Dock…</strong>
+                {rich("settings.pwa.guide.macosStep1", undefined, {
+                  strong: (children) => <strong>{children}</strong>,
+                })}
               </span>
             </div>
             <div className={styles.stepItem}>
               <span className={styles.stepNum}>2</span>
               <span>
-                Confirm the app name and click <strong>Add</strong> to launch {BRAND.name} as a
-                standalone desktop app.
+                {rich("settings.pwa.guide.macosStep2", undefined, {
+                  strong: (children) => <strong>{children}</strong>,
+                })}
               </span>
             </div>
           </>
@@ -157,11 +164,12 @@ export function PwaInstallSidebarCard({
   isNarrowViewport: boolean;
   onOpenGuide: (target: PwaGuideTarget) => void;
 }) {
+  const { t } = useT();
   const pwa = usePwaInstall();
 
   if (!pwa.canShowProactivePrompt) return null;
 
-  const copy = getPromptCopy(pwa.capability, isNarrowViewport || pwa.isIos);
+  const copy = getPromptCopy(pwa.capability, isNarrowViewport || pwa.isIos, t);
   const Icon = pwa.isIos || isNarrowViewport ? Smartphone : MonitorDown;
 
   function handleAction() {
@@ -187,8 +195,8 @@ export function PwaInstallSidebarCard({
         <button
           type="button"
           className={styles.dismissBtn}
-          title="Not now (hide for 14 days)"
-          aria-label="Dismiss install prompt"
+          title={t("settings.pwa.dismissTitle")}
+          aria-label={t("settings.pwa.dismissPromptAria")}
           onClick={() => dismissPwaInstallPrompt()}
         >
           <X size={12.5} />
@@ -202,7 +210,7 @@ export function PwaInstallSidebarCard({
           onClick={handleAction}
         >
           {pwa.capability === "native" && <Download size={12.5} />}
-          <span>{pwa.installing ? "Installing…" : copy.cta}</span>
+          <span>{pwa.installing ? t("settings.pwa.installing") : copy.cta}</span>
         </button>
       </div>
     </div>
@@ -214,11 +222,12 @@ export function PwaInstallMobileBanner({
 }: {
   onOpenGuide: (target: PwaGuideTarget) => void;
 }) {
+  const { t } = useT();
   const pwa = usePwaInstall();
 
   if (!pwa.canShowProactivePrompt) return null;
 
-  const copy = getPromptCopy(pwa.capability, true);
+  const copy = getPromptCopy(pwa.capability, true, t);
 
   function handleAction() {
     if (pwa.capability === "native") {
@@ -244,13 +253,13 @@ export function PwaInstallMobileBanner({
           disabled={pwa.installing}
           onClick={handleAction}
         >
-          {pwa.installing ? "Installing…" : copy.mobileCta}
+          {pwa.installing ? t("settings.pwa.installing") : copy.mobileCta}
         </button>
         <button
           type="button"
           className={styles.dismissBtn}
-          title="Not now (hide for 14 days)"
-          aria-label="Dismiss install banner"
+          title={t("settings.pwa.dismissTitle")}
+          aria-label={t("settings.pwa.dismissBannerAria")}
           onClick={() => dismissPwaInstallPrompt()}
         >
           <X size={13} />
@@ -267,6 +276,7 @@ export function PwaInstallGeneralRow({
   settingId?: string;
   highlighted?: boolean;
 } = {}) {
+  const { t } = useT();
   const pwa = usePwaInstall();
   const [guideTarget, setGuideTarget] = useState<PwaGuideTarget | null>(null);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "muted"; text: string } | null>(null);
@@ -277,12 +287,12 @@ export function PwaInstallGeneralRow({
     if (outcome === "accepted") {
       setFeedback({
         kind: "ok",
-        text: `${BRAND.name} has been installed. You can now launch it from your Dock, Taskbar, or Home Screen.`,
+        text: t("settings.pwa.feedback.installed"),
       });
     } else if (outcome === "dismissed") {
       setFeedback({
         kind: "muted",
-        text: "Installation was cancelled. You can install anytime from your browser address bar or menu.",
+        text: t("settings.pwa.feedback.cancelled"),
       });
     }
   }
@@ -299,23 +309,20 @@ export function PwaInstallGeneralRow({
             <span className={settingsStyles.rowIcon} aria-hidden="true">
               <MonitorDown size={14} />
             </span>
-            <strong className={settingsStyles.rowTitle}>Desktop &amp; mobile app (PWA)</strong>
+            <strong className={settingsStyles.rowTitle}>{t("settings.pwa.rowTitle")}</strong>
             {pwa.capability === "installed" && (
               <span className={ui.badge} data-tone="review">
-                Installed
+                {t("settings.pwa.installedBadge")}
               </span>
             )}
           </div>
-          <span className={settingsStyles.rowDesc}>
-            Install {BRAND.name} as a standalone app with an integrated desktop titlebar, app
-            badges, and direct launch from your Dock, Taskbar, or Home Screen.
-          </span>
+          <span className={settingsStyles.rowDesc}>{t("settings.pwa.rowDescription")}</span>
         </div>
 
         <div className={settingsStyles.rowControl}>
           {pwa.capability === "installed" ? (
             <span className={ui.badge} data-tone="review">
-              <Check size={12} /> Standalone
+              <Check size={12} /> {t("settings.pwa.standaloneBadge")}
             </span>
           ) : pwa.capability === "native" ? (
             <Button
@@ -325,7 +332,7 @@ export function PwaInstallGeneralRow({
               onClick={() => void handleNativeInstall()}
             >
               <Download size={13} />
-              {pwa.installing ? "Installing…" : "Install app"}
+              {pwa.installing ? t("settings.pwa.installing") : t("settings.pwa.prompt.installCta")}
             </Button>
           ) : pwa.capability === "safari-ios" || pwa.capability === "safari-macos" ? (
             <Button
@@ -336,11 +343,13 @@ export function PwaInstallGeneralRow({
               }
             >
               <Share size={13} />
-              {pwa.capability === "safari-ios" ? "Show steps" : "How to add"}
+              {pwa.capability === "safari-ios"
+                ? t("settings.pwa.prompt.showSteps")
+                : t("settings.pwa.prompt.howToAdd")}
             </Button>
           ) : pwa.capability === "insecure" ? (
             <Button variant="default" size="sm" disabled>
-              Requires HTTPS
+              {t("settings.pwa.requiresHttps")}
             </Button>
           ) : null}
         </div>
@@ -349,22 +358,20 @@ export function PwaInstallGeneralRow({
       {pwa.capability === "installed" && (
         <span className={generalStyles.noticeLine} data-kind="ok">
           {pwa.isStandalone
-            ? "Running as an installed standalone app."
-            : `${BRAND.name} is installed as a standalone app.`}
+            ? t("settings.pwa.notice.runningStandalone")
+            : t("settings.pwa.notice.installed")}
         </span>
       )}
 
       {pwa.capability === "insecure" && (
         <span className={generalStyles.noticeLine} data-kind="warn">
-          Installing {BRAND.name} as a PWA requires HTTPS (enable native TLS on {BRAND.daemonBin} or
-          open via an HTTPS reverse proxy) or localhost.
+          {t("settings.pwa.notice.insecure")}
         </span>
       )}
 
       {pwa.capability === "unsupported" && (
         <span className={generalStyles.noticeLine} data-kind="muted">
-          To install as a standalone app, open {BRAND.name} in Chrome, Edge, or Safari — or look for
-          the install icon in your browser&apos;s address bar.
+          {t("settings.pwa.notice.unsupported")}
         </span>
       )}
 

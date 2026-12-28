@@ -1,5 +1,11 @@
 import { useT } from "@vael/i18n/react";
-import { mcpToolName, type TaskDetail } from "@vael/shared";
+import {
+  type ArtifactKind,
+  type ArtifactStatus,
+  mcpToolName,
+  type TaskDetail,
+  type TaskRepoStatus,
+} from "@vael/shared";
 import {
   Activity,
   ArrowLeft,
@@ -45,48 +51,64 @@ import { RepoTopologyCanvas } from "./RepoTopologyCanvas.js";
 import { TaskFilesPane } from "./TaskFilesPane.js";
 import { TaskTerminalWorkbench } from "./TaskTerminalWorkbench.js";
 
+type InspectorTabLabelKey =
+  | "inspector.tab.diff"
+  | "inspector.tab.files"
+  | "inspector.tab.topology"
+  | "inspector.tab.workspace"
+  | "inspector.tab.activity"
+  | "inspector.tab.terminal";
+
+type InspectorToolDescKey =
+  | "inspector.tool.diff.description"
+  | "inspector.tool.files.description"
+  | "inspector.tool.topology.description"
+  | "inspector.tool.workspace.description"
+  | "inspector.tool.activity.description"
+  | "inspector.tool.terminal.description";
+
 interface ToolMeta {
   id: InspectorToolId;
-  label: string;
-  description: string;
+  labelKey: InspectorTabLabelKey;
+  descriptionKey: InspectorToolDescKey;
   icon: () => React.ReactNode;
 }
 
 const TOOL_CATALOG: ToolMeta[] = [
   {
     id: "diff",
-    label: "Diff",
-    description: "Inspect cross-repo code changes.",
+    labelKey: "inspector.tab.diff",
+    descriptionKey: "inspector.tool.diff.description",
     icon: () => <FileDiff size={13} />,
   },
   {
     id: "files",
-    label: "Files",
-    description: "Browse workspace files, mounted repos, and artifacts in read-only tree.",
+    labelKey: "inspector.tab.files",
+    descriptionKey: "inspector.tool.files.description",
     icon: () => <FolderTree size={13} />,
   },
   {
     id: "topology",
-    label: "Topology",
-    description: "Interactive multi-repo dependency graph and active mounts.",
+    labelKey: "inspector.tab.topology",
+    descriptionKey: "inspector.tool.topology.description",
     icon: () => <Network size={13} />,
   },
   {
     id: "workspace",
-    label: "Workspace",
-    description: "Mounted worktrees, projected skills, IDE actions, and port leases.",
+    labelKey: "inspector.tab.workspace",
+    descriptionKey: "inspector.tool.workspace.description",
     icon: () => <FolderGit2 size={13} />,
   },
   {
     id: "activity",
-    label: "Activity",
-    description: "Artifacts and live control-plane event timeline for this task.",
+    labelKey: "inspector.tab.activity",
+    descriptionKey: "inspector.tool.activity.description",
     icon: () => <Activity size={13} />,
   },
   {
     id: "terminal",
-    label: "Terminal",
-    description: "Interactive PTY shells inside this task workspace or mounted repos.",
+    labelKey: "inspector.tab.terminal",
+    descriptionKey: "inspector.tool.terminal.description",
     icon: () => <Terminal size={13} />,
   },
 ];
@@ -106,7 +128,7 @@ export function TaskInspectorDrawer({
   onToggleTerminalDock: () => void;
   onOpenTerminalInScope: (cwdScope: string, title?: string) => void;
 }) {
-  const { format } = useT();
+  const { t, rich, format } = useT();
   const { isCompact } = useViewport();
   const events = useVaelStore((s) => s.events);
   const nodes = useVaelStore((s) => s.nodes);
@@ -145,7 +167,7 @@ export function TaskInspectorDrawer({
         kind: "file",
         taskId: task.id,
         filePath: ref.path,
-        label: seg || "file",
+        label: seg || t("inspector.preview.fallbackFileLabel"),
         startLine: ref.startLine,
         endLine: ref.endLine,
       },
@@ -207,11 +229,56 @@ export function TaskInspectorDrawer({
 
   function getPreviewTabLabel(tab: InspectorTabInstance): string {
     const p = tab.preview;
-    if (!p) return "Preview";
+    if (!p) return t("inspector.preview.defaultTitle");
     if (p.kind === "file") {
       return p.startLine ? `${p.label}:${p.startLine}` : p.label;
     }
     return p.toolName;
+  }
+
+  function getMountStatusLabel(status: TaskRepoStatus): string {
+    switch (status) {
+      case "mounted":
+        return t("inspector.workspace.mountStatus.mounted");
+      case "mounting":
+        return t("inspector.workspace.mountStatus.mounting");
+      case "unmounted":
+        return t("inspector.workspace.mountStatus.unmounted");
+      case "error":
+        return t("inspector.workspace.mountStatus.error");
+    }
+  }
+
+  function getArtifactKindLabel(kind: ArtifactKind): string {
+    switch (kind) {
+      case "brief":
+        return t("inspector.activity.artifactKind.brief");
+      case "check":
+        return t("inspector.activity.artifactKind.check");
+      case "pr":
+        return t("inspector.activity.artifactKind.pr");
+      case "diff":
+        return t("inspector.activity.artifactKind.diff");
+      case "log":
+        return t("inspector.activity.artifactKind.log");
+      case "screenshot":
+        return t("inspector.activity.artifactKind.screenshot");
+      case "video":
+        return t("inspector.activity.artifactKind.video");
+      case "link":
+        return t("inspector.activity.artifactKind.link");
+    }
+  }
+
+  function getArtifactStatusLabel(status: ArtifactStatus): string {
+    switch (status) {
+      case "pass":
+        return t("inspector.activity.artifactStatus.pass");
+      case "fail":
+        return t("inspector.activity.artifactStatus.fail");
+      case "info":
+        return t("inspector.activity.artifactStatus.info");
+    }
   }
 
   function renderToolBadge(toolId: InspectorToolId): React.ReactNode {
@@ -234,11 +301,11 @@ export function TaskInspectorDrawer({
         <button
           type="button"
           className={styles.mobileBackBtn}
-          aria-label="Back to chat"
+          aria-label={t("inspector.drawer.backToChatAria")}
           onClick={onClose}
         >
           <ArrowLeft size={14} />
-          <span>Chat</span>
+          <span>{t("inspector.drawer.chat")}</span>
         </button>
         <div className={styles.tabStrip}>
           {visibleTabs.length === 0 ? (
@@ -250,7 +317,7 @@ export function TaskInspectorDrawer({
                 padding: "4px 6px 9px",
               }}
             >
-              Side tools
+              {t("inspector.drawer.sideTools")}
             </span>
           ) : (
             visibleTabs.map((tab) => {
@@ -265,7 +332,7 @@ export function TaskInspectorDrawer({
                       className={styles.tabChipMain}
                       title={
                         tab.isPreviewSlot
-                          ? `${fullTitle} (Preview — double-click to pin)`
+                          ? t("inspector.drawer.previewTabTitle", { title: fullTitle })
                           : fullTitle
                       }
                       onClick={() => setActiveInspectorTab(tab.id)}
@@ -285,8 +352,8 @@ export function TaskInspectorDrawer({
                       <button
                         type="button"
                         className={previewStyles.tabPinBtn}
-                        title="Pin tab"
-                        aria-label="Pin tab"
+                        title={t("inspector.drawer.pinTab")}
+                        aria-label={t("inspector.drawer.pinTab")}
                         onClick={() => pinInspectorTab(tab.id)}
                       >
                         <Pin size={10} />
@@ -295,8 +362,8 @@ export function TaskInspectorDrawer({
                     <button
                       type="button"
                       className={styles.tabCloseBtn}
-                      title={`Close ${label}`}
-                      aria-label={`Close ${label}`}
+                      title={t("inspector.drawer.closeTab", { label })}
+                      aria-label={t("inspector.drawer.closeTab", { label })}
                       onClick={() => handleCloseTab(tab.id)}
                     >
                       <X size={11} />
@@ -315,6 +382,7 @@ export function TaskInspectorDrawer({
 
               const meta = TOOL_BY_ID.get(tab.tool as InspectorToolId);
               if (!meta) return null;
+              const toolLabel = t(meta.labelKey);
               return (
                 <div key={tab.id} className={styles.tabChip} data-active={isActive}>
                   <button
@@ -323,7 +391,7 @@ export function TaskInspectorDrawer({
                     onClick={() => setActiveInspectorTab(tab.id)}
                   >
                     {meta.icon()}
-                    <span>{meta.label}</span>
+                    <span>{toolLabel}</span>
                     {tab.tool === "workspace" && activeMounts.length > 0 && (
                       <span className={ui.countPill}>{activeMounts.length}</span>
                     )}
@@ -341,8 +409,8 @@ export function TaskInspectorDrawer({
                   <button
                     type="button"
                     className={styles.tabCloseBtn}
-                    title={`Close ${meta.label} tab`}
-                    aria-label={`Close ${meta.label} tab`}
+                    title={t("inspector.drawer.closeToolTab", { label: toolLabel })}
+                    aria-label={t("inspector.drawer.closeToolTab", { label: toolLabel })}
                     onClick={() => handleCloseTab(tab.id)}
                   >
                     <X size={11} />
@@ -364,13 +432,13 @@ export function TaskInspectorDrawer({
           <AdaptiveOverlay.Root open={addMenuOpen} onOpenChange={setAddMenuOpen}>
             <AdaptiveOverlay.Trigger
               className={styles.addTabBtn}
-              title="Open tool tab"
-              aria-label="Open tool tab"
+              title={t("inspector.drawer.openToolTab")}
+              aria-label={t("inspector.drawer.openToolTab")}
             >
               <Plus size={14} />
             </AdaptiveOverlay.Trigger>
             <AdaptiveOverlay.Content
-              title="Open tool"
+              title={t("inspector.drawer.openTool")}
               side="bottom"
               align="start"
               sideOffset={6}
@@ -395,7 +463,7 @@ export function TaskInspectorDrawer({
                   >
                     <span className={ui.row} style={{ gap: 8 }}>
                       {tool.icon()}
-                      <span>{tool.label}</span>
+                      <span>{t(tool.labelKey)}</span>
                     </span>
                     <span className={ui.row} style={{ gap: 6 }}>
                       {renderToolBadge(tool.id)}
@@ -413,8 +481,8 @@ export function TaskInspectorDrawer({
             type="button"
             className={`${ui.btn} ${ui.btnGhost}`}
             style={{ padding: "5px 6px" }}
-            title="Close side panel"
-            aria-label="Close side panel"
+            title={t("inspector.drawer.closeSidePanel")}
+            aria-label={t("inspector.drawer.closeSidePanel")}
             onClick={onClose}
           >
             <X size={13} />
@@ -426,10 +494,13 @@ export function TaskInspectorDrawer({
       {!activeTab ? (
         <div className={styles.toolLauncher}>
           <div className={styles.toolLauncherHeader}>
-            <strong style={{ fontSize: 13.5, letterSpacing: "-0.01em" }}>Choose a tool</strong>
+            <strong style={{ fontSize: 13.5, letterSpacing: "-0.01em" }}>
+              {t("inspector.launcher.title")}
+            </strong>
             <span style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-              Open one or more tools as tabs in the side panel. Use <strong>+</strong> anytime to
-              add another tool.
+              {rich("inspector.launcher.subtitle", undefined, {
+                strong: (children) => <strong>{children}</strong>,
+              })}
             </span>
           </div>
 
@@ -451,8 +522,8 @@ export function TaskInspectorDrawer({
                   <div className={styles.toolCardLeft}>
                     <span className={styles.toolCardIcon}>{tool.icon()}</span>
                     <div className={styles.toolCardText}>
-                      <span className={styles.toolCardTitle}>{tool.label}</span>
-                      <span className={styles.toolCardDesc}>{tool.description}</span>
+                      <span className={styles.toolCardTitle}>{t(tool.labelKey)}</span>
+                      <span className={styles.toolCardDesc}>{t(tool.descriptionKey)}</span>
                     </div>
                   </div>
                   {renderToolBadge(tool.id)}
@@ -499,10 +570,12 @@ export function TaskInspectorDrawer({
         <div className={styles.scroll}>
           <div className={ui.card} style={{ gap: 10, flexShrink: 0 }}>
             <div className={ui.rowBetween}>
-              <strong>Mounted Worktrees ({task.mounts.length})</strong>
+              <strong>
+                {t("inspector.workspace.mountedWorktrees", { count: task.mounts.length })}
+              </strong>
               {!isClosed && (
                 <button type="button" className={ui.btn} onClick={onOpenMountDialog}>
-                  <Plus size={13} /> Mount
+                  <Plus size={13} /> {t("inspector.workspace.mount")}
                 </button>
               )}
             </div>
@@ -513,8 +586,11 @@ export function TaskInspectorDrawer({
 
             {task.mounts.length === 0 ? (
               <span style={{ color: "var(--text-muted)", fontSize: 12.5 }}>
-                Repo-less workspace. Mount a repository manually or let the Lead Agent mount one via{" "}
-                <code className="mono">{mcpToolName("mount_repo")}</code>.
+                {rich(
+                  "inspector.workspace.emptyMounts",
+                  { tool: mcpToolName("mount_repo") },
+                  { code: (children) => <code className="mono">{children}</code> },
+                )}
               </span>
             ) : (
               task.mounts.map((m) => {
@@ -537,13 +613,15 @@ export function TaskInspectorDrawer({
                           className={ui.badge}
                           data-tone={m.status === "mounted" ? "active" : "closed"}
                         >
-                          {m.status}
+                          {getMountStatusLabel(m.status)}
                         </span>
                         <span
                           className={ui.monoChip}
                           style={{ fontSize: 10.5, padding: "1px 6px" }}
                         >
-                          {m.mountMode === "direct" ? "local" : "worktree"}
+                          {m.mountMode === "direct"
+                            ? t("inspector.workspace.mountMode.local")
+                            : t("inspector.workspace.mountMode.worktree")}
                         </span>
                         <strong className="mono">{m.mountSlug}</strong>
                       </div>
@@ -601,7 +679,7 @@ export function TaskInspectorDrawer({
                         {m.discoveredInstructions.length > 0 && (
                           <div className={ui.row} style={{ gap: 4 }}>
                             <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                              Instructions:
+                              {t("inspector.workspace.instructions")}
                             </span>
                             {m.discoveredInstructions.map((inst) => (
                               <button
@@ -609,7 +687,7 @@ export function TaskInspectorDrawer({
                                 type="button"
                                 className={ui.monoChip}
                                 style={{ cursor: "pointer" }}
-                                title={`Open ${inst}`}
+                                title={t("inspector.workspace.openPath", { path: inst })}
                                 onClick={() => openFileInPreview({ path: inst })}
                               >
                                 {inst}
@@ -620,7 +698,7 @@ export function TaskInspectorDrawer({
                         {m.discoveredSkills.length > 0 && (
                           <div className={ui.row} style={{ gap: 4 }}>
                             <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                              Projected skills:
+                              {t("inspector.workspace.projectedSkills")}
                             </span>
                             {m.discoveredSkills.map((sk) => (
                               <button
@@ -628,7 +706,10 @@ export function TaskInspectorDrawer({
                                 type="button"
                                 className={ui.monoChip}
                                 style={{ cursor: "pointer" }}
-                                title={sk.description || `Open ${sk.skillFilePath}`}
+                                title={
+                                  sk.description ||
+                                  t("inspector.workspace.openPath", { path: sk.skillFilePath })
+                                }
                                 onClick={() => openFileInPreview({ path: sk.skillFilePath })}
                               >
                                 {sk.namespacedName}
@@ -643,10 +724,12 @@ export function TaskInspectorDrawer({
                         <button
                           type="button"
                           className={ui.btn}
-                          title={`Open integrated terminal in repos/${m.mountSlug}`}
+                          title={t("inspector.workspace.openShellTitle", {
+                            path: `repos/${m.mountSlug}`,
+                          })}
                           onClick={() => onOpenTerminalInScope(`repos/${m.mountSlug}`, m.mountSlug)}
                         >
-                          <Terminal size={12} /> Shell
+                          <Terminal size={12} /> {t("inspector.workspace.shell")}
                         </button>
                         {!isClosed && (
                           <button
@@ -657,7 +740,9 @@ export function TaskInspectorDrawer({
                             onClick={() => void handleUnmount(m.mountSlug)}
                           >
                             <Trash2 size={12} />
-                            {unmountingSlug === m.mountSlug ? "Unmounting..." : "Unmount"}
+                            {unmountingSlug === m.mountSlug
+                              ? t("inspector.workspace.unmounting")
+                              : t("inspector.workspace.unmount")}
                           </button>
                         )}
                       </div>
@@ -669,14 +754,18 @@ export function TaskInspectorDrawer({
           </div>
 
           <div className={ui.card} style={{ gap: 8, flexShrink: 0 }}>
-            <strong>Port Leases & Container</strong>
+            <strong>{t("inspector.workspace.portLeasesTitle")}</strong>
             <div className={ui.row}>
               <span className={ui.monoChip}>{task.id}</span>
               {task.portLeases.map((l) => {
                 const leaseNodeName = nodes.find((n) => n.id === l.nodeId)?.name ?? l.nodeId;
                 return (
                   <span key={`${l.nodeId}:${l.slotId}`} className={ui.monoChip}>
-                    {leaseNodeName} ports {l.portBase}–{l.portEnd}
+                    {t("inspector.workspace.portLeaseRange", {
+                      node: leaseNodeName,
+                      start: l.portBase,
+                      end: l.portEnd,
+                    })}
                   </span>
                 );
               })}
@@ -688,10 +777,10 @@ export function TaskInspectorDrawer({
       ) : (
         <div className={styles.scroll}>
           <div className={ui.card} style={{ gap: 8, flexShrink: 0 }}>
-            <strong>Artifacts ({task.artifacts.length})</strong>
+            <strong>{t("inspector.activity.artifacts", { count: task.artifacts.length })}</strong>
             {task.artifacts.length === 0 ? (
               <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
-                No evidence artifacts published yet.
+                {t("inspector.activity.noArtifacts")}
               </span>
             ) : (
               task.artifacts.map((a) => (
@@ -707,7 +796,9 @@ export function TaskInspectorDrawer({
                         a.status === "pass" ? "review" : a.status === "fail" ? "failed" : "active"
                       }
                     >
-                      {a.status ? `${a.kind} · ${a.status}` : a.kind}
+                      {a.status
+                        ? `${getArtifactKindLabel(a.kind)} · ${getArtifactStatusLabel(a.status)}`
+                        : getArtifactKindLabel(a.kind)}
                     </span>
                     {a.freshness === "stale" && (
                       <span
@@ -715,11 +806,13 @@ export function TaskInspectorDrawer({
                         data-tone="decision"
                         title={
                           a.staleRepos.length > 0
-                            ? `Code changed since this artifact was published (${a.staleRepos.join(", ")})`
-                            : "Code changed since this artifact was published"
+                            ? t("inspector.activity.staleReposTooltip", {
+                                repos: format.list(a.staleRepos),
+                              })
+                            : t("inspector.activity.staleTooltip")
                         }
                       >
-                        stale
+                        {t("inspector.activity.staleBadge")}
                       </span>
                     )}
                     <span style={{ fontSize: 12.5 }}>{a.title}</span>
@@ -753,9 +846,11 @@ export function TaskInspectorDrawer({
           </div>
 
           <div className={ui.card} style={{ gap: 6, flexShrink: 0 }}>
-            <strong>Event Log ({taskEvents.length})</strong>
+            <strong>{t("inspector.activity.eventLog", { count: taskEvents.length })}</strong>
             {taskEvents.length === 0 ? (
-              <span style={{ color: "var(--text-muted)", fontSize: 12 }}>No events yet.</span>
+              <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                {t("inspector.activity.noEvents")}
+              </span>
             ) : (
               taskEvents.map((ev) => (
                 <div

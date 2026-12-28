@@ -28,11 +28,12 @@ export function isModeConfigOption(opt: AgentConfigOption): boolean {
 export function resolveModelDisplayName(
   agent: AgentCatalogEntry | null | undefined,
   modelSlug: string,
+  providerDefaultLabel = "Provider default",
 ): string {
   if (!modelSlug || modelSlug === "default") {
     return agent?.defaultModel && agent.defaultModel !== "default"
-      ? resolveModelDisplayName(agent, agent.defaultModel)
-      : "Provider default";
+      ? resolveModelDisplayName(agent, agent.defaultModel, providerDefaultLabel)
+      : providerDefaultLabel;
   }
   const modelOpt = agent?.configOptions.find(
     (opt) => opt.category === "model" || opt.id === "model",

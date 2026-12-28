@@ -290,6 +290,7 @@ export function AttachmentLightbox({
   onOpenInInspector?: (path: string) => void;
   onClose: () => void;
 }) {
+  const { t } = useT();
   const gallery = useMemo<LightboxImageItem[]>(
     () =>
       items && items.length > 0
@@ -334,7 +335,7 @@ export function AttachmentLightbox({
       className={styles.lightboxBackdrop}
       role="dialog"
       aria-modal="true"
-      aria-label={`Preview ${active.name}`}
+      aria-label={t("composer.attachments.previewAria", { name: active.name })}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -360,7 +361,10 @@ export function AttachmentLightbox({
       </div>
 
       {hasMultiple && (
-        <nav className={styles.lightboxStrip} aria-label="Turn image gallery">
+        <nav
+          className={styles.lightboxStrip}
+          aria-label={t("composer.attachments.lightbox.galleryAria")}
+        >
           {gallery.map((item, i) => (
             <button
               key={item.attachmentId ?? item.url}
@@ -396,7 +400,7 @@ export function AttachmentLightbox({
               <button
                 type="button"
                 className={styles.lightboxActionBtn}
-                aria-label="Previous image"
+                aria-label={t("composer.attachments.lightbox.previousAria")}
                 onClick={() => setIndex((i) => (i - 1 + gallery.length) % gallery.length)}
               >
                 <ChevronLeft size={13} />
@@ -404,7 +408,7 @@ export function AttachmentLightbox({
               <button
                 type="button"
                 className={styles.lightboxActionBtn}
-                aria-label="Next image"
+                aria-label={t("composer.attachments.lightbox.nextAria")}
                 onClick={() => setIndex((i) => (i + 1) % gallery.length)}
               >
                 <ChevronRight size={13} />
@@ -425,7 +429,7 @@ export function AttachmentLightbox({
             aria-pressed={zoomMode === "fit"}
             onClick={() => setZoomMode("fit")}
           >
-            <span>Fit</span>
+            <span>{t("composer.attachments.lightbox.fit")}</span>
           </button>
           {active.workspaceRelPath && onOpenInInspector && (
             <button
@@ -437,7 +441,7 @@ export function AttachmentLightbox({
               }}
             >
               <ExternalLink size={12} />
-              <span>Inspect</span>
+              <span>{t("composer.attachments.actions.inspect")}</span>
             </button>
           )}
           {active.attachmentId && (
@@ -451,17 +455,17 @@ export function AttachmentLightbox({
               }}
             >
               <Download size={12} />
-              <span>Download</span>
+              <span>{t("composer.attachments.actions.download")}</span>
             </button>
           )}
           <button
             type="button"
             className={styles.lightboxActionBtn}
-            aria-label="Close preview"
+            aria-label={t("composer.attachments.closePreviewAria")}
             onClick={onClose}
           >
             <X size={13} />
-            <span>Close</span>
+            <span>{t("common.actions.close")}</span>
           </button>
         </div>
       </div>
@@ -517,13 +521,13 @@ export function AttachmentTextModal({
       })
       .catch((err) => {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : "Failed to load attachment");
+          setError(err instanceof Error ? err.message : t("composer.attachments.loadFailed"));
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [attachmentId, localText]);
+  }, [attachmentId, localText, t]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -541,7 +545,7 @@ export function AttachmentTextModal({
       className={styles.lightboxBackdrop}
       role="dialog"
       aria-modal="true"
-      aria-label={`Preview ${name}`}
+      aria-label={t("composer.attachments.previewAria", { name })}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -574,7 +578,7 @@ export function AttachmentTextModal({
                   onClose();
                 }}
               >
-                <span>Insert inline</span>
+                <span>{t("composer.attachments.actions.insertInline")}</span>
               </button>
             )}
             {text !== null && (
@@ -589,7 +593,7 @@ export function AttachmentTextModal({
                 }}
               >
                 {copied ? <Check size={12} /> : <Copy size={12} />}
-                <span>{copied ? "Copied" : "Copy"}</span>
+                <span>{copied ? t("common.actions.copied") : t("common.actions.copy")}</span>
               </button>
             )}
             {workspaceRelPath && onOpenInInspector && (
@@ -602,7 +606,7 @@ export function AttachmentTextModal({
                 }}
               >
                 <ExternalLink size={12} />
-                <span>Inspect</span>
+                <span>{t("composer.attachments.actions.inspect")}</span>
               </button>
             )}
             {attachmentId && (
@@ -612,14 +616,14 @@ export function AttachmentTextModal({
                 onClick={() => void downloadAuthenticatedAttachment(attachmentId, name)}
               >
                 <Download size={12} />
-                <span>Download</span>
+                <span>{t("composer.attachments.actions.download")}</span>
               </button>
             )}
             <button
               type="button"
               className={styles.textModalActionBtn}
               data-icon-only="true"
-              aria-label="Close preview"
+              aria-label={t("composer.attachments.closePreviewAria")}
               onClick={onClose}
             >
               <X size={13} />
@@ -633,12 +637,12 @@ export function AttachmentTextModal({
               {error}
             </div>
           ) : text === null ? (
-            <div className={styles.textModalStatus}>Loading preview…</div>
+            <div className={styles.textModalStatus}>{t("composer.attachments.loadingPreview")}</div>
           ) : (
             <>
               {truncated && (
                 <div className={styles.textModalNotice}>
-                  Showing the first 512 KB. Download to view the complete file.
+                  {t("composer.attachments.truncatedNotice")}
                 </div>
               )}
               <pre className={styles.textModalPre}>{text}</pre>
@@ -670,6 +674,7 @@ function ComposerStageChip({
   onRetry?: () => void;
   onRemove: () => void;
 }) {
+  const { t } = useT();
   const isRaster = isRasterImageAttachment(item);
   const { url: remoteUrl } = useAuthenticatedAttachmentUrl(
     item.record?.id ?? null,
@@ -696,14 +701,17 @@ function ComposerStageChip({
         ? `${item.progress}%`
         : "…"
       : item.status === "queued"
-        ? "Queued"
+        ? t("composer.attachments.status.queued")
         : item.status === "error"
-          ? "Failed"
+          ? t("common.status.failed")
           : formatAttachmentSize(item.sizeBytes);
 
+  const sizeLabel = formatAttachmentSize(item.sizeBytes);
   const title = item.error
     ? `${item.name} — ${item.error}`
-    : `${item.name} (${formatAttachmentSize(item.sizeBytes)})${cited ? " · Cited in message" : ""}`;
+    : cited
+      ? t("composer.attachments.chipTitleCited", { name: item.name, size: sizeLabel })
+      : t("composer.attachments.chipTitle", { name: item.name, size: sizeLabel });
 
   return (
     <div className={styles.stageChip} data-state={item.status} title={title}>
@@ -718,7 +726,11 @@ function ComposerStageChip({
         type="button"
         className={`${styles.stageWellBtn} ${isRaster && src && item.status !== "error" ? styles.matteWell : ""}`}
         data-state={item.status}
-        aria-label={item.status === "error" ? `Retry ${item.name}` : `Preview ${item.name}`}
+        aria-label={
+          item.status === "error"
+            ? t("composer.attachments.retryAria", { name: item.name })
+            : t("composer.attachments.previewAria", { name: item.name })
+        }
         onClick={handlePrimaryClick}
       >
         {item.status === "error" ? (
@@ -738,7 +750,9 @@ function ComposerStageChip({
         )}
       </button>
 
-      {cited && <span className={styles.citedDot} title="Cited inline in prompt" />}
+      {cited && (
+        <span className={styles.citedDot} title={t("composer.attachments.citedInlineTitle")} />
+      )}
 
       <button type="button" className={styles.stageNameBtn} onClick={handlePrimaryClick}>
         {item.name}
@@ -752,8 +766,8 @@ function ComposerStageChip({
               type="button"
               className={styles.stageIconAct}
               data-tone="accent"
-              aria-label={`Retry ${item.name}`}
-              title="Retry upload"
+              aria-label={t("composer.attachments.retryAria", { name: item.name })}
+              title={t("composer.attachments.retryUploadTitle")}
               onClick={onRetry}
             >
               <RotateCcw size={11} strokeWidth={2} />
@@ -764,8 +778,8 @@ function ComposerStageChip({
               type="button"
               className={styles.stageIconAct}
               data-tone="accent"
-              aria-label={`Cite ${item.name} inline`}
-              title="Insert inline reference into prompt"
+              aria-label={t("composer.attachments.citeInlineAria", { name: item.name })}
+              title={t("composer.attachments.citeInlineTitle")}
               onClick={onCite}
             >
               <AtSign size={11} strokeWidth={2} />
@@ -775,8 +789,16 @@ function ComposerStageChip({
             type="button"
             className={styles.stageIconAct}
             data-tone="danger"
-            aria-label={item.status === "uploading" ? `Cancel ${item.name}` : `Remove ${item.name}`}
-            title={item.status === "uploading" ? "Cancel upload" : "Remove"}
+            aria-label={
+              item.status === "uploading"
+                ? t("composer.attachments.cancelAria", { name: item.name })
+                : t("composer.attachments.removeAria", { name: item.name })
+            }
+            title={
+              item.status === "uploading"
+                ? t("composer.attachments.cancelUploadTitle")
+                : t("common.actions.remove")
+            }
             onClick={onRemove}
           >
             <X size={11} strokeWidth={2.2} />
@@ -810,6 +832,7 @@ export function ComposerAttachmentStrip({
   onCancelActive?: () => void;
   onCite?: (item: ComposerAttachmentItem) => void;
 }) {
+  const { t } = useT();
   const [lightbox, setLightbox] = useState<{ items: LightboxImageItem[]; index: number } | null>(
     null,
   );
@@ -893,23 +916,31 @@ export function ComposerAttachmentStrip({
 
   return (
     <>
-      <section className={styles.composerStaging} aria-label="Staged attachments">
+      <section className={styles.composerStaging} aria-label={t("composer.attachments.stagedAria")}>
         {showBatchStrip && (
           <div className={styles.batchStrip}>
             <div className={styles.batchStripLeft}>
               <span className={styles.batchStripCount}>
-                {items.length} {items.length === 1 ? "file" : "files"}
+                {t("common.units.files", { count: items.length })}
               </span>
               <span>{formatAttachmentSize(totalBytes)}</span>
               {uploadingItems.length > 0 || queuedItems.length > 0 ? (
                 <span className={styles.batchStripStatus} data-tone="uploading">
-                  · Uploading {uploadingItems.length}
-                  {queuedItems.length > 0 ? `, ${queuedItems.length} queued` : ""} ({aggregatePct}%)
+                  {queuedItems.length > 0
+                    ? t("composer.attachments.batch.uploadingWithQueued", {
+                        uploading: uploadingItems.length,
+                        queued: queuedItems.length,
+                        percent: aggregatePct,
+                      })
+                    : t("composer.attachments.batch.uploading", {
+                        uploading: uploadingItems.length,
+                        percent: aggregatePct,
+                      })}
                 </span>
               ) : null}
               {failedItems.length > 0 ? (
                 <span className={styles.batchStripStatus} data-tone="error">
-                  · {failedItems.length} failed
+                  {t("composer.attachments.batch.failed", { count: failedItems.length })}
                 </span>
               ) : null}
             </div>
@@ -921,7 +952,7 @@ export function ComposerAttachmentStrip({
                   data-tone="accent"
                   onClick={onRetryFailed}
                 >
-                  Retry failed
+                  {t("composer.attachments.actions.retryFailed")}
                 </button>
               )}
               {failedItems.length > 0 && (
@@ -931,7 +962,7 @@ export function ComposerAttachmentStrip({
                   data-tone="danger"
                   onClick={() => handleBulkRemove(failedItems.map((i) => i.localId))}
                 >
-                  Remove failed
+                  {t("composer.attachments.actions.removeFailed")}
                 </button>
               )}
               {(uploadingItems.length > 0 || queuedItems.length > 0) && onCancelActive && (
@@ -941,7 +972,7 @@ export function ComposerAttachmentStrip({
                   data-tone="danger"
                   onClick={onCancelActive}
                 >
-                  Cancel active
+                  {t("composer.attachments.actions.cancelActive")}
                 </button>
               )}
               {items.length >= 5 && (
@@ -955,7 +986,7 @@ export function ComposerAttachmentStrip({
                     setManageOpen(true);
                   }}
                 >
-                  Manage
+                  {t("composer.attachments.actions.manage")}
                 </button>
               )}
               <button
@@ -963,7 +994,7 @@ export function ComposerAttachmentStrip({
                 className={styles.quietStripBtn}
                 onClick={() => handleBulkRemove(items.map((i) => i.localId))}
               >
-                Clear all
+                {t("composer.attachments.actions.clearAll")}
               </button>
             </div>
           </div>
@@ -994,15 +1025,20 @@ export function ComposerAttachmentStrip({
       <Dialog
         open={manageOpen}
         onOpenChange={setManageOpen}
-        title={`Staged Attachments (${items.length})`}
-        description={`${formatAttachmentSize(totalBytes)} total across this draft.`}
+        title={t("composer.attachments.manageDialog.title", { count: items.length })}
+        description={t("composer.attachments.manageDialog.description", {
+          size: formatAttachmentSize(totalBytes),
+        })}
         maxWidth={580}
         footer={
           <div className={styles.batchDialogFooter}>
             <span className={styles.batchDialogFooterInfo}>
               {selectedIds.size > 0
-                ? `${selectedIds.size} selected`
-                : `${filteredManageItems.length} shown of ${items.length}`}
+                ? t("composer.attachments.manageDialog.selectedCount", { count: selectedIds.size })
+                : t("composer.attachments.manageDialog.shownCount", {
+                    shown: filteredManageItems.length,
+                    total: items.length,
+                  })}
             </span>
             <div className={styles.batchDialogFooterBtns}>
               <Button
@@ -1020,8 +1056,8 @@ export function ComposerAttachmentStrip({
                 }}
               >
                 {filteredManageItems.length > 0 && selectedIds.size === filteredManageItems.length
-                  ? "Deselect all"
-                  : "Select visible"}
+                  ? t("composer.attachments.actions.deselectAll")
+                  : t("composer.attachments.actions.selectVisible")}
               </Button>
               {selectedIds.size > 0 && (
                 <Button
@@ -1033,7 +1069,7 @@ export function ComposerAttachmentStrip({
                     handleBulkRemove(ids);
                   }}
                 >
-                  Remove ({selectedIds.size})
+                  {t("composer.attachments.actions.removeCount", { count: selectedIds.size })}
                 </Button>
               )}
             </div>
@@ -1045,23 +1081,23 @@ export function ComposerAttachmentStrip({
             value={filter}
             onChange={setFilter}
             options={[
-              { value: "all", label: "All" },
-              { value: "image", label: "Images" },
-              { value: "file", label: "Files" },
-              { value: "error", label: "Failed" },
+              { value: "all", label: t("composer.attachments.filter.all") },
+              { value: "image", label: t("composer.attachments.filter.images") },
+              { value: "file", label: t("composer.attachments.filter.files") },
+              { value: "error", label: t("common.status.failed") },
             ]}
           />
           <Input
             size="sm"
             wrapperClassName={styles.batchDialogSearch}
-            placeholder="Filter filename…"
+            placeholder={t("composer.attachments.filterPlaceholder")}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
         <div className={styles.batchDialogList}>
           {filteredManageItems.length === 0 ? (
-            <div className={styles.batchDialogEmpty}>No matching attachments.</div>
+            <div className={styles.batchDialogEmpty}>{t("composer.attachments.empty")}</div>
           ) : (
             filteredManageItems.map((item) => {
               const checked = selectedIds.has(item.localId);
@@ -1078,7 +1114,7 @@ export function ComposerAttachmentStrip({
                 >
                   <Checkbox
                     checked={checked}
-                    ariaLabel={`Select ${item.name}`}
+                    ariaLabel={t("composer.attachments.selectAria", { name: item.name })}
                     onCheckedChange={(next) => {
                       setSelectedIds((prev) => {
                         const copy = new Set(prev);
@@ -1114,18 +1150,22 @@ export function ComposerAttachmentStrip({
                     >
                       {item.error
                         ? item.error
-                        : `${formatAttachmentSize(item.sizeBytes)}${isCited ? " · Cited in prompt" : ""}`}
+                        : isCited
+                          ? t("composer.attachments.sizeWithCited", {
+                              size: formatAttachmentSize(item.sizeBytes),
+                            })
+                          : formatAttachmentSize(item.sizeBytes)}
                     </span>
                   </div>
                   {onCite &&
                     (item.status === "ready" || item.status === "uploading") &&
                     !isCited && (
                       <Button variant="ghost" size="sm" onClick={() => onCite(item)}>
-                        Cite
+                        {t("composer.attachments.actions.cite")}
                       </Button>
                     )}
                   <Button variant="ghost" size="sm" onClick={() => onRemove(item.localId)}>
-                    Remove
+                    {t("common.actions.remove")}
                   </Button>
                 </div>
               );
@@ -1173,6 +1213,7 @@ function TurnImageChip({
   attachment: AttachmentRecord;
   onOpenLightbox: (url: string) => void;
 }) {
+  const { t } = useT();
   const [retryNonce, setRetryNonce] = useState(0);
   const [imgFailed, setImgFailed] = useState(false);
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
@@ -1190,7 +1231,7 @@ function TurnImageChip({
         <button
           type="button"
           className={styles.turnChip}
-          title={`Failed to load ${attachment.name} — click to retry`}
+          title={t("composer.attachments.imageLoadFailedTitle", { name: attachment.name })}
           onClick={() => {
             setImgFailed(false);
             setRetryNonce((n) => n + 1);
@@ -1201,7 +1242,7 @@ function TurnImageChip({
           </span>
           <span className={styles.turnChipText}>
             <span className={styles.turnChipName}>{attachment.name}</span>
-            <span className={styles.turnChipMeta}>Tap to reload image</span>
+            <span className={styles.turnChipMeta}>{t("composer.attachments.tapToReload")}</span>
           </span>
         </button>
       </div>
@@ -1213,8 +1254,11 @@ function TurnImageChip({
       <button
         type="button"
         className={styles.turnChip}
-        title={`Preview ${attachment.name} (${formatAttachmentSize(attachment.sizeBytes)})`}
-        aria-label={`Preview ${attachment.name}`}
+        title={t("composer.attachments.previewWithSizeTitle", {
+          name: attachment.name,
+          size: formatAttachmentSize(attachment.sizeBytes),
+        })}
+        aria-label={t("composer.attachments.previewAria", { name: attachment.name })}
         onClick={() => {
           if (url) onOpenLightbox(url);
         }}
@@ -1259,7 +1303,11 @@ function TurnImageChip({
               {dims ? `${dims.w}×${dims.h} · ` : ""}
               {formatAttachmentSize(attachment.sizeBytes)}
             </span>
-            <span>{dims && dims.w <= 480 && dims.h <= 360 ? "1:1" : "Fit"}</span>
+            <span>
+              {dims && dims.w <= 480 && dims.h <= 360
+                ? "1:1"
+                : t("composer.attachments.lightbox.fit")}
+            </span>
           </div>
         </div>
       )}
@@ -1381,10 +1429,10 @@ export function RunAttachmentGallery({
                 className={styles.turnChip}
                 title={
                   canPreviewText
-                    ? `Preview ${att.name}`
+                    ? t("composer.attachments.previewAria", { name: att.name })
                     : att.workspaceRelPath
-                      ? `Open ${att.workspaceRelPath}`
-                      : `Download ${att.name}`
+                      ? t("composer.attachments.openPathTitle", { path: att.workspaceRelPath })
+                      : t("composer.attachments.downloadTitle", { name: att.name })
                 }
                 onClick={() => handleOpenNonImage(att)}
               >
@@ -1443,10 +1491,10 @@ export function RunAttachmentGallery({
             >
               <span className={styles.turnChipText}>
                 <span className={`${styles.turnChipName} ${styles.turnChipOverflowName}`}>
-                  +{hiddenCount} more {hiddenCount === 1 ? "file" : "files"}
+                  {t("composer.attachments.moreFiles", { count: hiddenCount })}
                 </span>
                 <span className={styles.turnChipMeta}>
-                  <span>{attachments.length} files</span>
+                  <span>{t("common.units.files", { count: attachments.length })}</span>
                   <span>{formatAttachmentSize(totalBytes)}</span>
                 </span>
               </span>
@@ -1465,14 +1513,14 @@ export function RunAttachmentGallery({
                 setListModalOpen(true);
               }}
             >
-              Search all ({attachments.length})
+              {t("composer.attachments.actions.searchAll", { count: attachments.length })}
             </button>
             <button
               type="button"
               className={styles.quietStripBtn}
               onClick={() => setExpanded(false)}
             >
-              Collapse
+              {t("composer.attachments.actions.collapse")}
             </button>
           </div>
         )}
@@ -1481,8 +1529,10 @@ export function RunAttachmentGallery({
       <Dialog
         open={listModalOpen}
         onOpenChange={setListModalOpen}
-        title={`Turn Attachments (${attachments.length})`}
-        description={`${formatAttachmentSize(totalBytes)} materialized in .vael/attachments/`}
+        title={t("composer.attachments.turnDialog.title", { count: attachments.length })}
+        description={t("composer.attachments.turnDialog.description", {
+          size: formatAttachmentSize(totalBytes),
+        })}
         maxWidth={560}
       >
         <div className={styles.batchDialogControls}>
@@ -1490,22 +1540,22 @@ export function RunAttachmentGallery({
             value={listFilter}
             onChange={setListFilter}
             options={[
-              { value: "all", label: "All" },
-              { value: "image", label: "Images" },
-              { value: "file", label: "Files" },
+              { value: "all", label: t("composer.attachments.filter.all") },
+              { value: "image", label: t("composer.attachments.filter.images") },
+              { value: "file", label: t("composer.attachments.filter.files") },
             ]}
           />
           <Input
             size="sm"
             wrapperClassName={styles.batchDialogSearch}
-            placeholder="Filter filename…"
+            placeholder={t("composer.attachments.filterPlaceholder")}
             value={listQuery}
             onChange={(e) => setListQuery(e.target.value)}
           />
         </div>
         <div className={styles.batchDialogList}>
           {filteredModalAttachments.length === 0 ? (
-            <div className={styles.batchDialogEmpty}>No matching attachments.</div>
+            <div className={styles.batchDialogEmpty}>{t("composer.attachments.empty")}</div>
           ) : (
             filteredModalAttachments.map((att) => {
               const meta = classifyAttachmentFile(att.name, att.mimeType, att.source);
@@ -1541,7 +1591,7 @@ export function RunAttachmentGallery({
                       }
                     }}
                   >
-                    Open
+                    {t("common.actions.open")}
                   </Button>
                 </div>
               );

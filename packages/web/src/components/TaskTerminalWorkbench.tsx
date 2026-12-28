@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import type { TaskDetail } from "@vael/shared";
 import {
   Folder,
@@ -35,6 +36,7 @@ export function TaskTerminalWorkbench({
   onCloseBottomDock?: () => void;
   onResizeBottomHeight?: (nextHeight: number) => void;
 }) {
+  const { t } = useT();
   const terminals = useVaelStore((s) => s.terminalsByTask[task.id]) ?? EMPTY_TERMINALS;
   const activeTerminalId = useVaelStore((s) => s.activeTerminalIdByTask[task.id] ?? null);
   const loadTaskTerminals = useVaelStore((s) => s.loadTaskTerminals);
@@ -162,12 +164,16 @@ export function TaskTerminalWorkbench({
           className={styles.resizeHandle}
           data-dragging={draggingResize ? "true" : "false"}
           onPointerDown={handleStartBottomResize}
-          title="Drag to resize terminal"
+          title={t("inspector.terminal.dragToResize")}
         />
       )}
 
       <div className={styles.headerBar}>
-        <div className={styles.tabStrip} role="tablist" aria-label="Task terminals">
+        <div
+          className={styles.tabStrip}
+          role="tablist"
+          aria-label={t("inspector.terminal.tablistAria")}
+        >
           {terminals.map((term) => {
             const isActive = activeSession?.id === term.id;
             return (
@@ -190,8 +196,8 @@ export function TaskTerminalWorkbench({
                 <button
                   type="button"
                   className={styles.tabCloseBtn}
-                  title="Kill & close terminal"
-                  aria-label={`Close terminal ${term.title}`}
+                  title={t("inspector.terminal.killAndClose")}
+                  aria-label={t("inspector.terminal.closeTabAria", { title: term.title })}
                   onClick={(e) => {
                     e.stopPropagation();
                     void handleCloseSession(term.id);
@@ -207,20 +213,20 @@ export function TaskTerminalWorkbench({
             <AdaptiveOverlay.Root open={scopeMenuOpen} onOpenChange={setScopeMenuOpen}>
               <AdaptiveOverlay.Trigger
                 className={styles.iconBtn}
-                title="New terminal…"
-                aria-label="New terminal"
+                title={t("inspector.terminal.newMenuTrigger")}
+                aria-label={t("inspector.terminal.newTerminal")}
               >
                 <Plus size={13} />
               </AdaptiveOverlay.Trigger>
               <AdaptiveOverlay.Content
-                title="Open terminal in"
+                title={t("inspector.terminal.openIn")}
                 side={dock === "bottom" ? "top" : "bottom"}
                 align="start"
                 sideOffset={6}
                 className={prim.menuPopup}
                 style={{ minWidth: 210 }}
               >
-                <div className={styles.scopeHeader}>Open terminal in</div>
+                <div className={styles.scopeHeader}>{t("inspector.terminal.openIn")}</div>
                 <button
                   type="button"
                   className={prim.menuItem}
@@ -256,8 +262,8 @@ export function TaskTerminalWorkbench({
             <button
               type="button"
               className={styles.iconBtn}
-              title="New terminal in workspace/"
-              aria-label="New terminal"
+              title={t("inspector.terminal.newInWorkspace")}
+              aria-label={t("inspector.terminal.newTerminal")}
               onClick={() => void handleSpawnTerminal(".", "workspace")}
             >
               <Plus size={13} />
@@ -270,9 +276,15 @@ export function TaskTerminalWorkbench({
             <button
               type="button"
               className={styles.iconBtn}
-              title={dock === "right" ? "Dock terminal to bottom" : "Dock terminal to right panel"}
+              title={
+                dock === "right"
+                  ? t("inspector.terminal.dockBottom")
+                  : t("inspector.terminal.dockRight")
+              }
               aria-label={
-                dock === "right" ? "Dock terminal to bottom" : "Dock terminal to right panel"
+                dock === "right"
+                  ? t("inspector.terminal.dockBottom")
+                  : t("inspector.terminal.dockRight")
               }
               onClick={onToggleDock}
             >
@@ -284,8 +296,8 @@ export function TaskTerminalWorkbench({
             <button
               type="button"
               className={styles.iconBtn}
-              title="Hide terminal (Ctrl+`)"
-              aria-label="Hide terminal"
+              title={t("inspector.terminal.hideShortcut")}
+              aria-label={t("inspector.terminal.hideAria")}
               onClick={onCloseBottomDock}
             >
               <X size={13} />
@@ -298,7 +310,7 @@ export function TaskTerminalWorkbench({
         {errorMsg ? (
           <div className={styles.overlayStatus}>
             <span style={{ color: "var(--status-failed)", fontWeight: 500 }}>
-              Could not start terminal
+              {t("inspector.terminal.startError")}
             </span>
             <span style={{ maxWidth: 360 }}>{errorMsg}</span>
             <button
@@ -308,13 +320,15 @@ export function TaskTerminalWorkbench({
               onClick={() => void handleSpawnTerminal(".", "workspace")}
             >
               <RotateCw size={12} />
-              Retry
+              {t("common.actions.retry")}
             </button>
           </div>
         ) : terminals.length === 0 ? (
           <div className={styles.overlayStatus}>
             <TerminalIcon size={18} color="var(--text-muted)" />
-            <span>{booting ? "Starting shell…" : "No open terminals"}</span>
+            <span>
+              {booting ? t("inspector.terminal.startingShell") : t("inspector.terminal.empty")}
+            </span>
             {!booting && (
               <button
                 type="button"
@@ -323,7 +337,7 @@ export function TaskTerminalWorkbench({
                 onClick={() => void handleSpawnTerminal(".", "workspace")}
               >
                 <Plus size={12} />
-                New terminal
+                {t("inspector.terminal.newTerminal")}
               </button>
             )}
           </div>
@@ -356,8 +370,9 @@ export function TaskTerminalWorkbench({
         {activeSession?.status === "exited" && (
           <div className={styles.exitedBanner}>
             <span>
-              Shell exited
-              {activeSession.exitCode !== null ? ` (code ${activeSession.exitCode})` : ""}.
+              {activeSession.exitCode !== null
+                ? t("inspector.terminal.shellExitedWithCode", { code: activeSession.exitCode })
+                : t("inspector.terminal.shellExited")}
             </span>
             <span className={ui.row} style={{ gap: 6 }}>
               <button
@@ -369,7 +384,7 @@ export function TaskTerminalWorkbench({
                 }
               >
                 <RotateCw size={11} />
-                New shell
+                {t("inspector.terminal.newShell")}
               </button>
               <button
                 type="button"
@@ -377,7 +392,7 @@ export function TaskTerminalWorkbench({
                 style={{ padding: "3px 8px", fontSize: 11.5 }}
                 onClick={() => void handleCloseSession(activeSession.id)}
               >
-                Close
+                {t("common.actions.close")}
               </button>
             </span>
           </div>

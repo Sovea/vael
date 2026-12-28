@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import { BRAND, type DefaultBaseStrategy, type RepoRefEntry } from "@vael/shared";
 import {
   ArrowLeft,
@@ -47,17 +48,6 @@ export function isNonDefaultBaseRef(
   const def = (defaultBranch || "main").trim();
   if (normalized === def || normalized === `${primaryRemote}/${def}`) return false;
   return true;
-}
-
-function formatRelativeAge(tsMs: number | null): string {
-  if (!tsMs) return "";
-  const deltaSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
-  if (deltaSec < 60) return "now";
-  if (deltaSec < 3600) return `${Math.floor(deltaSec / 60)}m`;
-  if (deltaSec < 86_400) return `${Math.floor(deltaSec / 3600)}h`;
-  const days = Math.floor(deltaSec / 86_400);
-  if (days < 30) return `${days}d`;
-  return `${Math.floor(days / 30)}mo`;
 }
 
 interface GroupedRefSection {
@@ -127,7 +117,7 @@ export function BranchPickerPanel({
   nodeId,
   fetchRemote,
   onFetchRemoteChange,
-  fetchToggleLabel = "Fetch latest on mount",
+  fetchToggleLabel,
   embedded = false,
   busy = false,
   externalError = null,
@@ -137,6 +127,8 @@ export function BranchPickerPanel({
   onSelect,
   onClose,
 }: BranchPickerPanelProps) {
+  const { t, format } = useT();
+  const resolvedFetchToggleLabel = fetchToggleLabel ?? t("composer.branch.fetchLatestOnMount");
   const storeBaseStrategy = useVaelStore((s) => s.settings.defaultBaseStrategy);
   const baseStrategy = baseStrategyProp ?? storeBaseStrategy;
 
@@ -225,18 +217,32 @@ export function BranchPickerPanel({
     });
 
     const out: GroupedRefSection[] = [];
-    if (baseline.length > 0) out.push({ key: "baseline", label: "Baseline", items: baseline });
+    if (baseline.length > 0) {
+      out.push({ key: "baseline", label: t("composer.branch.section.baseline"), items: baseline });
+    }
     if (activeTasks.length > 0) {
-      out.push({ key: "active_tasks", label: "Active tasks", items: activeTasks });
+      out.push({
+        key: "active_tasks",
+        label: t("composer.branch.section.activeTasks"),
+        items: activeTasks,
+      });
     }
     if (localBranches.length > 0) {
-      out.push({ key: "local", label: "Local branches", items: localBranches });
+      out.push({
+        key: "local",
+        label: t("composer.branch.section.local"),
+        items: localBranches,
+      });
     }
     if (remoteBranches.length > 0) {
-      out.push({ key: "remote", label: "Remote branches", items: remoteBranches });
+      out.push({
+        key: "remote",
+        label: t("composer.branch.section.remote"),
+        items: remoteBranches,
+      });
     }
     return out;
-  }, [data, normalizedQuery, baseStrategy]);
+  }, [data, normalizedQuery, baseStrategy, t]);
 
   const exactMatchExists = useMemo(() => {
     const q = query.trim();
@@ -311,10 +317,12 @@ export function BranchPickerPanel({
           {onBack ? (
             <button type="button" className={styles.headerBackBtn} onClick={onBack}>
               <ArrowLeft size={12} />
-              <span>{backLabel ?? "Back"}</span>
+              <span>{backLabel ?? t("common.actions.back")}</span>
             </button>
           ) : (
-            <span className={`${styles.headerTitle} mono`}>{repoLabel ?? "Base branch"}</span>
+            <span className={`${styles.headerTitle} mono`}>
+              {repoLabel ?? t("composer.branch.baseBranch")}
+            </span>
           )}
           <span className={styles.headerMeta}>
             {onBack && repoLabel && (
@@ -322,7 +330,7 @@ export function BranchPickerPanel({
             )}
             {showReset && onResetToDefault && (
               <button type="button" className={styles.resetLink} onClick={onResetToDefault}>
-                Reset
+                {t("common.actions.reset")}
               </button>
             )}
           </span>
@@ -335,7 +343,7 @@ export function BranchPickerPanel({
           ref={inputRef}
           type="text"
           className={styles.searchInput}
-          placeholder="Filter branches or commit SHA"
+          placeholder={t("composer.branch.filterPlaceholder")}
           value={query}
           disabled={busy}
           onChange={(e) => {
@@ -348,7 +356,7 @@ export function BranchPickerPanel({
           <button
             type="button"
             className={styles.clearBtn}
-            aria-label="Clear filter"
+            aria-label={t("composer.branch.clearFilterAria")}
             onClick={() => setQuery("")}
           >
             <X size={11} />
@@ -358,11 +366,11 @@ export function BranchPickerPanel({
           type="button"
           className={styles.fetchBtn}
           disabled={fetching || loading || busy}
-          title="Fetch latest branches from remote"
+          title={t("composer.branch.fetchTitle")}
           onClick={handleManualFetch}
         >
           <RefreshCw size={11} className={fetching ? styles.spin : undefined} />
-          <span>{fetching ? "Fetching" : "Fetch"}</span>
+          <span>{fetching ? t("composer.branch.fetching") : t("composer.branch.fetch")}</span>
         </button>
         <div className={styles.searchSeam} aria-hidden="true" />
       </div>
@@ -377,19 +385,19 @@ export function BranchPickerPanel({
             disabled={loading || fetching}
             onClick={handleRetryLocal}
           >
-            Retry
+            {t("common.actions.retry")}
           </button>
         </div>
       )}
       {data?.fetchWarning && <div className={styles.warningBanner}>{data.fetchWarning}</div>}
 
-      <div className={styles.scrollArea} role="listbox" aria-label="Git branches">
+      <div className={styles.scrollArea} role="listbox" aria-label={t("composer.branch.listAria")}>
         {loading && flatRefs.length === 0 ? (
           <div
             className={styles.skeletonList}
             role="status"
             aria-busy="true"
-            aria-label="Loading branches"
+            aria-label={t("composer.branch.loadingAria")}
           >
             {SKELETON_ROWS.map((rowIdx) => (
               <div key={rowIdx} className={styles.skeletonRow}>
@@ -408,11 +416,11 @@ export function BranchPickerPanel({
               onClick={handleRetryLocal}
             >
               <RefreshCw size={11} className={fetching ? styles.spin : undefined} />
-              <span>Retry</span>
+              <span>{t("common.actions.retry")}</span>
             </button>
           </div>
         ) : flatRefs.length === 0 ? (
-          <div className={styles.emptyState}>No matching branches</div>
+          <div className={styles.emptyState}>{t("composer.branch.empty")}</div>
         ) : (
           <>
             {sections.map((section) => (
@@ -423,7 +431,7 @@ export function BranchPickerPanel({
                   runningIndex += 1;
                   const isSelected = Boolean(activeRef && activeRef === item.ref);
                   const isHighlighted = idx === activeHighlightIdx;
-                  const age = formatRelativeAge(item.committedAt);
+                  const age = item.committedAt ? format.compactRelativeTime(item.committedAt) : "";
 
                   const primaryText =
                     item.kind === "active_task" && item.taskTitle
@@ -435,13 +443,13 @@ export function BranchPickerPanel({
                     item.kind === "active_task"
                       ? item.ref
                       : item.dirty && !item.subject
-                        ? `${item.dirtyFilesCount} uncommitted ${item.dirtyFilesCount === 1 ? "change" : "changes"}`
+                        ? t("composer.branch.uncommittedChanges", { count: item.dirtyFilesCount })
                         : item.subject;
 
                   const roleLabel = item.isCurrentLocalHead
-                    ? "Current"
+                    ? t("composer.branch.role.current")
                     : item.isDefault
-                      ? "Default"
+                      ? t("composer.branch.role.default")
                       : null;
 
                   return (
@@ -456,7 +464,9 @@ export function BranchPickerPanel({
                       disabled={busy}
                       title={
                         item.dirty
-                          ? `${item.dirtyFilesCount} uncommitted ${item.dirtyFilesCount === 1 ? "file" : "files"} in local checkout; worktrees branch from committed state`
+                          ? t("composer.branch.dirtyCheckoutTooltip", {
+                              count: item.dirtyFilesCount,
+                            })
                           : undefined
                       }
                       onMouseEnter={() => setHighlightIdx(idx)}
@@ -487,7 +497,9 @@ export function BranchPickerPanel({
                               {item.dirty && item.subject ? (
                                 <>
                                   <span className={styles.dirtyInline}>
-                                    {item.dirtyFilesCount} uncommitted
+                                    {t("composer.branch.uncommittedInline", {
+                                      count: item.dirtyFilesCount,
+                                    })}
                                   </span>
                                   <span className={styles.secondarySubject}>{item.subject}</span>
                                 </>
@@ -523,7 +535,7 @@ export function BranchPickerPanel({
 
             {query.trim() && !exactMatchExists && (
               <div className={styles.sectionGroup}>
-                <div className={styles.sectionLabel}>Custom ref</div>
+                <div className={styles.sectionLabel}>{t("composer.branch.section.customRef")}</div>
                 <button
                   type="button"
                   role="option"
@@ -538,7 +550,9 @@ export function BranchPickerPanel({
                     <GitCommitHorizontal size={12} className={styles.refIcon} />
                     <span className={styles.refText}>
                       <span className={`${styles.refPrimary} mono`}>{query.trim()}</span>
-                      <span className={styles.refSecondary}>Branch, tag, or commit SHA</span>
+                      <span className={styles.refSecondary}>
+                        {t("composer.branch.customRefHint")}
+                      </span>
                     </span>
                   </span>
                 </button>
@@ -553,7 +567,7 @@ export function BranchPickerPanel({
           <BranchFetchSwitch
             checked={fetchRemote}
             onChange={onFetchRemoteChange}
-            label={fetchToggleLabel}
+            label={resolvedFetchToggleLabel}
           />
         </div>
       )}

@@ -1,5 +1,4 @@
-import { formatDateTime, type RuntimeLocale } from "@vael/i18n";
-import { useLocale } from "@vael/i18n/react";
+import { useT } from "@vael/i18n/react";
 import {
   BRAND,
   buildNodeReattachCommand,
@@ -34,20 +33,12 @@ import { QrScannerPanel, supportsLiveCameraQrScan } from "./QrScannerPanel.js";
 
 type HandoffMode = "push" | "receive";
 
-function formatExpiry(ts: number, locale: RuntimeLocale): string {
-  try {
-    return formatDateTime(ts, locale, "time");
-  } catch {
-    return "";
-  }
-}
-
 export function HubMigrationSection({
   highlightedId = null,
 }: {
   highlightedId?: string | null;
 } = {}) {
-  const locale = useLocale();
+  const { t, rich, format } = useT();
   const hubMigrated = useVaelStore((s) => s.hubMigrated);
   const setHubMigrated = useVaelStore((s) => s.setHubMigrated);
   const bootstrap = useVaelStore((s) => s.bootstrap);
@@ -105,18 +96,21 @@ export function HubMigrationSection({
   const effectiveTargetUrl = parsedTarget.url ?? (targetInput.trim() || null);
   const effectiveCode = parsedTarget.code ?? null;
 
-  const copyText = useCallback(async (key: string, value: string, label: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopiedKey(key);
-      toast.success(`${label} copied`);
-      setTimeout(() => {
-        setCopiedKey((prev) => (prev === key ? null : prev));
-      }, 2000);
-    } catch {
-      toast.error("Could not copy to clipboard");
-    }
-  }, []);
+  const copyText = useCallback(
+    async (key: string, value: string, label: string) => {
+      try {
+        await navigator.clipboard.writeText(value);
+        setCopiedKey(key);
+        toast.success(t("settings.handoff.copiedToast", { label }));
+        setTimeout(() => {
+          setCopiedKey((prev) => (prev === key ? null : prev));
+        }, 2000);
+      } catch {
+        toast.error(t("settings.handoff.copyError"));
+      }
+    },
+    [t],
+  );
 
   const handleGenerateReceiveCode = useCallback(async () => {
     setIssuingCode(true);
@@ -125,11 +119,13 @@ export function HubMigrationSection({
       const issued = await vaelApi.issueHubHandoffReceiveCode();
       setReceiveCode(issued);
     } catch (err) {
-      setReceiveError(err instanceof Error ? err.message : "Failed to generate receive link.");
+      setReceiveError(
+        err instanceof Error ? err.message : t("settings.handoff.receiveGenerateError"),
+      );
     } finally {
       setIssuingCode(false);
     }
-  }, []);
+  }, [t]);
 
   const handleConfirmPush = useCallback(async () => {
     if (!effectiveTargetUrl) return;
@@ -148,10 +144,10 @@ export function HubMigrationSection({
       setPushResult(res);
       setHubMigrated(res.migrated);
       setConfirmPushOpen(false);
-      toast.success(`Hub transferred to ${res.targetUrl}`);
+      toast.success(t("settings.handoff.pushSuccessToast", { url: res.targetUrl }));
       void loadStatus();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Hub transfer failed.";
+      const msg = err instanceof Error ? err.message : t("settings.handoff.pushError");
       setPushError(msg);
       setConfirmPushOpen(false);
     } finally {
@@ -163,6 +159,7 @@ export function HubMigrationSection({
     loadStatus,
     parsedTarget.urls,
     setHubMigrated,
+    t,
     targetAuthToken,
     targetInput,
   ]);
@@ -174,14 +171,14 @@ export function HubMigrationSection({
       setHubMigrated(res.migrated);
       setPushResult(null);
       setConfirmUnlockOpen(false);
-      toast.success("Migration lock cleared — this Hub can accept writes again.");
+      toast.success(t("settings.handoff.unlockSuccessToast"));
       void loadStatus();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to unlock Hub.");
+      toast.error(err instanceof Error ? err.message : t("settings.handoff.unlockError"));
     } finally {
       setUnlocking(false);
     }
-  }, [loadStatus, setHubMigrated]);
+  }, [loadStatus, setHubMigrated, t]);
 
   const handleExportBundle = useCallback(async () => {
     setExporting(true);
@@ -199,18 +196,20 @@ export function HubMigrationSection({
       setBackupNotice({
         kind: "ok",
         text: sourceNodeId
-          ? `Exported ${filename}. Preserved machine node ID ${sourceNodeId}${remappedFromLegacy ? " (remapped from legacy node_local)" : ""}.`
-          : `Exported ${filename}.`,
+          ? remappedFromLegacy
+            ? t("settings.snapshot.exportedWithNodeLegacy", { filename, nodeId: sourceNodeId })
+            : t("settings.snapshot.exportedWithNode", { filename, nodeId: sourceNodeId })
+          : t("settings.snapshot.exportedSimple", { filename }),
       });
     } catch (err) {
       setBackupNotice({
         kind: "error",
-        text: err instanceof Error ? err.message : "Failed to export Hub snapshot.",
+        text: err instanceof Error ? err.message : t("settings.snapshot.exportError"),
       });
     } finally {
       setExporting(false);
     }
-  }, []);
+  }, [t]);
 
   const handleConfirmImportFile = useCallback(async () => {
     if (!pendingImportFile) return;
@@ -224,22 +223,30 @@ export function HubMigrationSection({
       setBackupNotice({
         kind: "ok",
         text: res.reloaded
-          ? `Imported ${res.tasksImported} tasks, ${res.reposImported} repos, and ${res.nodesImported} nodes. Hub hot-reloaded in place.`
-          : `Imported ${res.tasksImported} tasks, ${res.reposImported} repos, and ${res.nodesImported} nodes. Restart ${BRAND.daemonBin} to activate.`,
+          ? t("settings.snapshot.importedReloaded", {
+              tasks: res.tasksImported,
+              repos: res.reposImported,
+              nodes: res.nodesImported,
+            })
+          : t("settings.snapshot.importedRestartRequired", {
+              tasks: res.tasksImported,
+              repos: res.reposImported,
+              nodes: res.nodesImported,
+            }),
       });
-      toast.success("Hub snapshot imported and activated");
+      toast.success(t("settings.snapshot.importSuccessToast"));
       void bootstrap();
       void loadStatus();
     } catch (err) {
       setBackupNotice({
         kind: "error",
-        text: err instanceof Error ? err.message : "Failed to import Hub snapshot.",
+        text: err instanceof Error ? err.message : t("settings.snapshot.importError"),
       });
       setPendingImportFile(null);
     } finally {
       setImporting(false);
     }
-  }, [bootstrap, loadStatus, pendingImportFile, setHubMigrated]);
+  }, [bootstrap, loadStatus, pendingImportFile, setHubMigrated, t]);
 
   const activeMigrated = hubMigrated;
   const activeReattachCommand =
@@ -279,25 +286,21 @@ export function HubMigrationSection({
               <span className={settingsStyles.rowIcon} aria-hidden="true">
                 <ArrowRightLeft size={14} />
               </span>
-              <strong className={settingsStyles.rowTitle}>Hub migration &amp; handoff</strong>
+              <strong className={settingsStyles.rowTitle}>{t("settings.handoff.title")}</strong>
               {activeMigrated && (
                 <span className={ui.badge} data-tone="decision">
-                  Migrated
+                  {t("settings.handoff.migratedBadge")}
                 </span>
               )}
             </div>
-            <span className={settingsStyles.rowDesc}>
-              Move this Hub&apos;s tasks, history, repos, and attachments directly to another{" "}
-              {BRAND.name} Hub (for example a Mac mini or VPS). If the target machine is already
-              paired as a node, its identity and repositories promote seamlessly.
-            </span>
+            <span className={settingsStyles.rowDesc}>{t("settings.handoff.description")}</span>
           </div>
 
           <SegmentedControl<HandoffMode>
             value={mode}
             options={[
-              { value: "push", label: "Transfer out" },
-              { value: "receive", label: "Receive here" },
+              { value: "push", label: t("settings.handoff.modePush") },
+              { value: "receive", label: t("settings.handoff.modeReceive") },
             ]}
             onChange={(next) => {
               setMode(next);
@@ -313,13 +316,16 @@ export function HubMigrationSection({
               <div className={styles.rowTop}>
                 <div className={styles.rowCopy}>
                   <strong className={styles.rowTitle} style={{ fontSize: 13 }}>
-                    Hub moved to <span className="mono">{activeMigrated.migratedToUrl}</span>
+                    {rich(
+                      "settings.handoff.movedTo",
+                      { url: activeMigrated.migratedToUrl },
+                      { mono: (children) => <span className="mono">{children}</span> },
+                    )}
                   </strong>
                   <span className={styles.cliHint}>
-                    This retired Hub is locked read-only to prevent split-brain writes.
                     {pushResult?.promotedExistingNode
-                      ? " The target machine's paired node record was promoted to its local Hub node."
-                      : ""}
+                      ? t("settings.handoff.retiredPromotedHint")
+                      : t("settings.handoff.retiredHint")}
                   </span>
                 </div>
                 <div className={ui.row} style={{ gap: 8 }}>
@@ -328,10 +334,10 @@ export function HubMigrationSection({
                     className={`${ui.btn} ${ui.btnPrimary}`}
                     style={{ textDecoration: "none" }}
                   >
-                    <ExternalLink size={13} /> Open new Hub
+                    <ExternalLink size={13} /> {t("settings.handoff.openNewHub")}
                   </a>
                   <Button variant="default" size="sm" onClick={() => setConfirmUnlockOpen(true)}>
-                    <LockOpen size={12} /> Unlock this Hub
+                    <LockOpen size={12} /> {t("settings.handoff.unlockButton")}
                   </Button>
                 </div>
               </div>
@@ -339,20 +345,31 @@ export function HubMigrationSection({
               {pushResult && (
                 <div className={styles.metaGrid}>
                   <div className={styles.metaCell}>
-                    <span className={styles.metaLabel}>Transferred</span>
+                    <span className={styles.metaLabel}>
+                      {t("settings.handoff.meta.transferred")}
+                    </span>
                     <span className={styles.metaValue}>
-                      {pushResult.tasksImported} tasks · {pushResult.reposImported} repos ·{" "}
-                      {pushResult.nodesImported} machines
+                      {t("settings.handoff.meta.transferredValue", {
+                        tasks: pushResult.tasksImported,
+                        repos: pushResult.reposImported,
+                        nodes: pushResult.nodesImported,
+                      })}
                     </span>
                   </div>
                   <div className={styles.metaCell}>
-                    <span className={styles.metaLabel}>Attachments</span>
+                    <span className={styles.metaLabel}>
+                      {t("settings.handoff.meta.attachments")}
+                    </span>
                     <span className={styles.metaValue}>{pushResult.attachmentsRestored}</span>
                   </div>
                   <div className={styles.metaCell}>
-                    <span className={styles.metaLabel}>Target activation</span>
+                    <span className={styles.metaLabel}>
+                      {t("settings.handoff.meta.activation")}
+                    </span>
                     <span className={styles.metaValue}>
-                      {pushResult.reloaded ? "Hot-reloaded — live now" : "Restart target Hub"}
+                      {pushResult.reloaded
+                        ? t("settings.handoff.meta.activationHotReloaded")
+                        : t("settings.handoff.meta.activationRestart")}
                     </span>
                   </div>
                 </div>
@@ -360,10 +377,7 @@ export function HubMigrationSection({
 
               {activeReattachCommand && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <span className={styles.cliHint}>
-                    Keep this machine&apos;s local repos and workspaces online by re-attaching it to
-                    the new Hub as a worker node:
-                  </span>
+                  <span className={styles.cliHint}>{t("settings.handoff.reattachHint")}</span>
                   <div className={styles.cmdRow}>
                     <code className={`${styles.cmdCode} mono`}>{activeReattachCommand}</code>
                     <button
@@ -371,11 +385,17 @@ export function HubMigrationSection({
                       className={`${ui.btn} ${ui.btnGhost}`}
                       style={{ padding: "4px 8px", fontSize: 12, flexShrink: 0 }}
                       onClick={() =>
-                        void copyText("reattach", activeReattachCommand, "Re-attach command")
+                        void copyText(
+                          "reattach",
+                          activeReattachCommand,
+                          t("settings.handoff.copyLabel.reattachCommand"),
+                        )
                       }
                     >
                       {copiedKey === "reattach" ? <Check size={12} /> : <Copy size={12} />}
-                      {copiedKey === "reattach" ? "Copied" : "Copy"}
+                      {copiedKey === "reattach"
+                        ? t("common.actions.copied")
+                        : t("common.actions.copy")}
                     </button>
                   </div>
                 </div>
@@ -384,16 +404,16 @@ export function HubMigrationSection({
           ) : (
             <div className={styles.cliStrip}>
               <span className={styles.cliHint}>
-                On the target Hub, open <strong>Settings → Backup &amp; Migration</strong> and click{" "}
-                <strong>Receive here</strong> (or run{" "}
-                <code className="mono">{BRAND.cli} hub receive</code>), then paste its receive link
-                below. This Hub will push the snapshot directly server-to-server.
+                {rich("settings.handoff.pushInstructions", undefined, {
+                  strong: (children) => <strong>{children}</strong>,
+                  code: (children) => <code className="mono">{children}</code>,
+                })}
               </span>
 
               {suggestedTargets.length > 0 && (
                 <div className={styles.handoffChips}>
                   <span className={styles.metaLabel} style={{ alignSelf: "center" }}>
-                    Paired machines:
+                    {t("settings.handoff.pairedMachines")}
                   </span>
                   {suggestedTargets.map((m) => (
                     <button
@@ -427,7 +447,9 @@ export function HubMigrationSection({
                   <Input
                     className="mono"
                     value={targetInput}
-                    placeholder={`Paste ${BRAND.cli}-handoff://host:${BRAND.defaultHubPort}#XXXX-XXXX-XXXX or target Hub URL`}
+                    placeholder={t("settings.handoff.targetPlaceholder", {
+                      port: BRAND.defaultHubPort,
+                    })}
                     onChange={(e) => {
                       setTargetInput(e.target.value);
                       setPushError(null);
@@ -439,12 +461,16 @@ export function HubMigrationSection({
                   onClick={() => setShowQrScanner((v) => !v)}
                   title={
                     supportsLiveCameraQrScan()
-                      ? "Scan QR code printed by vael hub receive"
-                      : "Capture or upload a QR photo from vael hub receive"
+                      ? t("settings.handoff.qrScanTitle")
+                      : t("settings.handoff.qrPhotoTitle")
                   }
                 >
                   {supportsLiveCameraQrScan() ? <QrCode size={13} /> : <Camera size={13} />}
-                  {showQrScanner ? "Close QR" : supportsLiveCameraQrScan() ? "Scan QR" : "QR photo"}
+                  {showQrScanner
+                    ? t("settings.handoff.closeQr")
+                    : supportsLiveCameraQrScan()
+                      ? t("settings.handoff.scanQr")
+                      : t("settings.handoff.qrPhoto")}
                 </Button>
                 <Button
                   variant="primary"
@@ -452,19 +478,21 @@ export function HubMigrationSection({
                   onClick={() => setConfirmPushOpen(true)}
                 >
                   <ArrowRightLeft size={13} />
-                  {pushing ? "Transferring…" : "Transfer Hub"}
+                  {pushing
+                    ? t("settings.handoff.transferring")
+                    : t("settings.handoff.transferButton")}
                 </Button>
               </div>
 
               {showQrScanner && (
                 <QrScannerPanel
-                  hint={`Point at the QR code printed by ${BRAND.cli} hub receive`}
+                  hint={t("settings.handoff.qrScannerHint")}
                   onClose={() => setShowQrScanner(false)}
                   onScanned={(rawText) => {
                     setTargetInput(rawText.trim());
                     setShowQrScanner(false);
                     setPushError(null);
-                    toast.success("Handoff receive link scanned");
+                    toast.success(t("settings.handoff.qrScannedToast"));
                   }}
                 />
               )}
@@ -473,16 +501,23 @@ export function HubMigrationSection({
                 <div className={styles.handoffParsedLine}>
                   <Radio size={12} color="var(--status-review)" />
                   <span>
-                    Target <code className="mono">{effectiveTargetUrl}</code>
+                    {rich(
+                      "settings.handoff.parsedTarget",
+                      { url: effectiveTargetUrl ?? "" },
+                      { code: (children) => <code className="mono">{children}</code> },
+                    )}
                     {parsedTarget.urls.length > 1
-                      ? ` (+${parsedTarget.urls.length - 1} fallback)`
+                      ? t("settings.handoff.parsedFallbacks", {
+                          count: parsedTarget.urls.length - 1,
+                        })
                       : ""}
-                    {effectiveCode ? (
-                      <>
-                        {" "}
-                        · One-time receive code <code className="mono">{effectiveCode}</code>
-                      </>
-                    ) : null}
+                    {effectiveCode
+                      ? rich(
+                          "settings.handoff.parsedCode",
+                          { code: effectiveCode },
+                          { code: (children) => <code className="mono">{children}</code> },
+                        )
+                      : null}
                   </span>
                 </div>
               )}
@@ -497,8 +532,8 @@ export function HubMigrationSection({
                   >
                     <KeyRound size={11} />
                     {showAdvancedAuth
-                      ? "Hide target bearer token"
-                      : "Use target Hub bearer token instead of receive code"}
+                      ? t("settings.handoff.hideTargetToken")
+                      : t("settings.handoff.useTargetToken")}
                   </button>
                   {showAdvancedAuth && (
                     <div style={{ marginTop: 8 }}>
@@ -506,7 +541,9 @@ export function HubMigrationSection({
                         className={`mono ${styles.tokenMaskedInput}`}
                         data-masked="true"
                         value={targetAuthToken}
-                        placeholder={`Optional target Hub bearer token (${BRAND.tokenPrefix}...)`}
+                        placeholder={t("settings.handoff.targetTokenPlaceholder", {
+                          tokenPrefix: BRAND.tokenPrefix,
+                        })}
                         onChange={(e) => setTargetAuthToken(e.target.value)}
                       />
                     </div>
@@ -516,8 +553,7 @@ export function HubMigrationSection({
 
               {(status?.activeRuns ?? 0) > 0 && (
                 <span className={styles.noticeLine} data-kind="warn">
-                  {status?.activeRuns} active run{status?.activeRuns === 1 ? " is" : "s are"}{" "}
-                  currently executing. Wait for active runs to finish before transferring this Hub.
+                  {t("settings.handoff.activeRunsWarning", { count: status?.activeRuns ?? 0 })}
                 </span>
               )}
 
@@ -530,11 +566,7 @@ export function HubMigrationSection({
           )
         ) : (
           <div className={styles.cliStrip}>
-            <span className={styles.cliHint}>
-              Generate a short-lived, single-use receive link on this Hub. Paste it into the source
-              Hub to push its state here — this Hub will back up its current database, import the
-              snapshot, and hot-reload automatically.
-            </span>
+            <span className={styles.cliHint}>{t("settings.handoff.receiveHint")}</span>
 
             <div className={ui.row} style={{ gap: 8, flexWrap: "wrap" }}>
               <Button
@@ -544,14 +576,16 @@ export function HubMigrationSection({
               >
                 <Radio size={13} />
                 {issuingCode
-                  ? "Generating…"
+                  ? t("settings.handoff.generatingLink")
                   : receiveCode
-                    ? "Regenerate receive link"
-                    : "Generate receive link"}
+                    ? t("settings.handoff.regenerateLink")
+                    : t("settings.handoff.generateLink")}
               </Button>
               {receiveCode && (
                 <span className={styles.metaLabel}>
-                  Single-use · expires at {formatExpiry(receiveCode.expiresAt, locale)}
+                  {t("settings.handoff.receiveExpires", {
+                    time: format.dateTime(receiveCode.expiresAt, "time"),
+                  })}
                 </span>
               )}
             </div>
@@ -564,11 +598,17 @@ export function HubMigrationSection({
                   className={`${ui.btn} ${ui.btnGhost}`}
                   style={{ padding: "4px 8px", fontSize: 12, flexShrink: 0 }}
                   onClick={() =>
-                    void copyText("receiveUri", receiveCode.handoffUri, "Handoff receive link")
+                    void copyText(
+                      "receiveUri",
+                      receiveCode.handoffUri,
+                      t("settings.handoff.copyLabel.receiveLink"),
+                    )
                   }
                 >
                   {copiedKey === "receiveUri" ? <Check size={12} /> : <Copy size={12} />}
-                  {copiedKey === "receiveUri" ? "Copied" : "Copy"}
+                  {copiedKey === "receiveUri"
+                    ? t("common.actions.copied")
+                    : t("common.actions.copy")}
                 </button>
               </div>
             )}
@@ -590,11 +630,8 @@ export function HubMigrationSection({
       >
         <div className={settingsStyles.rowTop}>
           <div className={settingsStyles.rowCopy}>
-            <strong className={settingsStyles.rowTitle}>Manual Hub snapshot (.vael-hub)</strong>
-            <span className={settingsStyles.rowDesc}>
-              Download a self-contained backup of the SQLite ledger and attachments, or restore one
-              onto this Hub directly in the browser.
-            </span>
+            <strong className={settingsStyles.rowTitle}>{t("settings.snapshot.title")}</strong>
+            <span className={settingsStyles.rowDesc}>{t("settings.snapshot.description")}</span>
           </div>
 
           <div className={ui.row} style={{ gap: 8 }}>
@@ -604,7 +641,7 @@ export function HubMigrationSection({
               onClick={() => void handleExportBundle()}
             >
               <Download size={13} />
-              {exporting ? "Exporting…" : "Export .vael-hub"}
+              {exporting ? t("settings.snapshot.exporting") : t("settings.snapshot.exportButton")}
             </Button>
             <Button
               variant="default"
@@ -612,7 +649,7 @@ export function HubMigrationSection({
               onClick={() => fileInputRef.current?.click()}
             >
               <Upload size={13} />
-              {importing ? "Importing…" : "Import .vael-hub"}
+              {importing ? t("settings.snapshot.importing") : t("settings.snapshot.importButton")}
             </Button>
             <input
               ref={fileInputRef}
@@ -640,9 +677,8 @@ export function HubMigrationSection({
           <div className={styles.cliStrip}>
             <span className={styles.cliHint}>
               {importResult.promotedExistingNode
-                ? "This machine's existing paired node was promoted to the local Hub node. "
-                : ""}
-              Re-attach the old Hub machine as a worker node with this one-time pairing command:
+                ? t("settings.snapshot.reattachPromotedHint")
+                : t("settings.snapshot.reattachHint")}
             </span>
             <div className={styles.cmdRow}>
               <code className={`${styles.cmdCode} mono`}>{importReattachCommand}</code>
@@ -651,11 +687,17 @@ export function HubMigrationSection({
                 className={`${ui.btn} ${ui.btnGhost}`}
                 style={{ padding: "4px 8px", fontSize: 12, flexShrink: 0 }}
                 onClick={() =>
-                  void copyText("importReattach", importReattachCommand, "Re-attach command")
+                  void copyText(
+                    "importReattach",
+                    importReattachCommand,
+                    t("settings.handoff.copyLabel.reattachCommand"),
+                  )
                 }
               >
                 {copiedKey === "importReattach" ? <Check size={12} /> : <Copy size={12} />}
-                {copiedKey === "importReattach" ? "Copied" : "Copy"}
+                {copiedKey === "importReattach"
+                  ? t("common.actions.copied")
+                  : t("common.actions.copy")}
               </button>
             </div>
           </div>
@@ -666,18 +708,15 @@ export function HubMigrationSection({
       <AlertDialog
         open={confirmPushOpen}
         onOpenChange={setConfirmPushOpen}
-        title="Transfer Hub to target machine?"
-        description={
-          <>
-            This Hub will export its ledger and attachments and push them directly to{" "}
-            <strong className="mono">{effectiveTargetUrl}</strong>. The target Hub will back up its
-            current database, hot-reload in place, and this Hub will switch to read-only to prevent
-            split-brain writes.
-          </>
-        }
-        confirmLabel="Transfer Hub"
+        title={t("settings.handoff.confirmPush.title")}
+        description={rich(
+          "settings.handoff.confirmPush.description",
+          { url: effectiveTargetUrl ?? "" },
+          { strong: (children) => <strong className="mono">{children}</strong> },
+        )}
+        confirmLabel={t("settings.handoff.transferButton")}
         busy={pushing}
-        busyLabel="Transferring…"
+        busyLabel={t("settings.handoff.transferring")}
         onConfirm={() => void handleConfirmPush()}
       />
 
@@ -686,33 +725,35 @@ export function HubMigrationSection({
         onOpenChange={(open) => {
           if (!open) setPendingImportFile(null);
         }}
-        title="Import Hub snapshot onto this machine?"
+        title={t("settings.snapshot.confirmImport.title")}
         description={
-          pendingImportFile ? (
-            <>
-              Replace this Hub&apos;s database with{" "}
-              <strong className="mono">{pendingImportFile.name}</strong>? The existing database is
-              automatically backed up under <code className="mono">backups/</code> before this Hub
-              hot-reloads in place.
-            </>
-          ) : null
+          pendingImportFile
+            ? rich(
+                "settings.snapshot.confirmImport.description",
+                { filename: pendingImportFile.name },
+                {
+                  strong: (children) => <strong className="mono">{children}</strong>,
+                  code: (children) => <code className="mono">{children}</code>,
+                },
+              )
+            : null
         }
         tone="danger"
-        confirmLabel="Back up & import"
+        confirmLabel={t("settings.snapshot.confirmImport.confirm")}
         busy={importing}
-        busyLabel="Importing…"
+        busyLabel={t("settings.snapshot.importing")}
         onConfirm={() => void handleConfirmImportFile()}
       />
 
       <AlertDialog
         open={confirmUnlockOpen}
         onOpenChange={setConfirmUnlockOpen}
-        title="Unlock this retired Hub?"
-        description="Clearing the migration lock allows new tasks and runs to be created on this Hub again. Only unlock if you intend to use this machine as an independent Hub."
+        title={t("settings.handoff.confirmUnlock.title")}
+        description={t("settings.handoff.confirmUnlock.description")}
         tone="danger"
-        confirmLabel="Unlock Hub"
+        confirmLabel={t("settings.handoff.confirmUnlock.confirm")}
         busy={unlocking}
-        busyLabel="Unlocking…"
+        busyLabel={t("settings.handoff.confirmUnlock.busy")}
         onConfirm={() => void handleConfirmUnlock()}
       />
     </>

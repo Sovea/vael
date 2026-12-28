@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import {
   type AgentConfigOption,
   type AgentProfile,
@@ -54,54 +55,6 @@ interface FleetProviderAggregate {
   nodeNames: string[];
 }
 
-const POLICY_OPTIONS: Array<OptionCardItem<DelegationPolicy>> = [
-  {
-    value: "auto",
-    label: "Auto",
-    description:
-      "Lead can delegate to any schedulable model family, online machine, or enabled preset when its own session is not enough.",
-  },
-  {
-    value: "same_model",
-    label: "Same model",
-    description:
-      "Allows isolated worktrees, multi-repo scopes, and parallel sub-runs while staying on the Lead's current model.",
-  },
-  {
-    value: "manual",
-    label: "Manual",
-    description:
-      "No autonomous delegation guidance is injected. Sub-runs start only when you explicitly request them or mention a target.",
-  },
-];
-
-const PERMISSION_CHOICES: Array<{
-  value: PresetPermissionChoice;
-  label: string;
-  hint: string;
-}> = [
-  {
-    value: "read_only",
-    label: "Read-only",
-    hint: "Hard-blocks file writes and mutating tool calls at the permission layer.",
-  },
-  {
-    value: "ask",
-    label: "Ask",
-    hint: "Prompts for human approval before edits or shell commands run.",
-  },
-  {
-    value: "auto_edits",
-    label: "Auto edits",
-    hint: "Auto-approves file reads and edits; asks before privileged shell commands.",
-  },
-  {
-    value: "full_auto",
-    label: "Full auto",
-    hint: "Auto-approves all tool calls inside the isolated task worktree.",
-  },
-];
-
 function profileToDraft(p: AgentProfile): PresetDraft {
   return {
     id: p.id,
@@ -117,14 +70,8 @@ function profileToDraft(p: AgentProfile): PresetDraft {
   };
 }
 
-function formatPermissionBadge(p: AgentProfile): string {
-  if (p.readOnly) return "Read-only";
-  if (p.permissionMode === "auto_edits") return "Auto edits";
-  if (p.permissionMode === "full_auto") return "Full auto";
-  return "Ask";
-}
-
 export function ProfilesView() {
+  const { t } = useT();
   const profiles = useVaelStore((s) => s.profiles);
   const agents = useVaelStore((s) => s.agents);
   const agentsByNode = useVaelStore((s) => s.agentsByNode);
@@ -147,6 +94,62 @@ export function ProfilesView() {
   const [deleting, setDeleting] = useState(false);
 
   const delegationPolicy: DelegationPolicy = settings?.delegationPolicy ?? "auto";
+
+  const policyOptions = useMemo<Array<OptionCardItem<DelegationPolicy>>>(
+    () => [
+      {
+        value: "auto",
+        label: t("fleet.orchestrator.policyAutoLabel"),
+        description: t("fleet.orchestrator.policyAutoDesc"),
+      },
+      {
+        value: "same_model",
+        label: t("fleet.orchestrator.policySameModelLabel"),
+        description: t("fleet.orchestrator.policySameModelDesc"),
+      },
+      {
+        value: "manual",
+        label: t("fleet.orchestrator.policyManualLabel"),
+        description: t("fleet.orchestrator.policyManualDesc"),
+      },
+    ],
+    [t],
+  );
+
+  const permissionChoices = useMemo<
+    Array<{ value: PresetPermissionChoice; label: string; hint: string }>
+  >(
+    () => [
+      {
+        value: "read_only",
+        label: t("fleet.orchestrator.permReadOnlyLabel"),
+        hint: t("fleet.orchestrator.permReadOnlyHint"),
+      },
+      {
+        value: "ask",
+        label: t("fleet.orchestrator.permAskLabel"),
+        hint: t("fleet.orchestrator.permAskHint"),
+      },
+      {
+        value: "auto_edits",
+        label: t("fleet.orchestrator.permAutoEditsLabel"),
+        hint: t("fleet.orchestrator.permAutoEditsHint"),
+      },
+      {
+        value: "full_auto",
+        label: t("fleet.orchestrator.permFullAutoLabel"),
+        hint: t("fleet.orchestrator.permFullAutoHint"),
+      },
+    ],
+    [t],
+  );
+
+  function formatPermissionBadge(p: AgentProfile): string {
+    if (p.readOnly) return t("fleet.orchestrator.permReadOnlyLabel");
+    if (p.permissionMode === "auto_edits") return t("fleet.orchestrator.permAutoEditsLabel");
+    if (p.permissionMode === "full_auto") return t("fleet.orchestrator.permFullAutoLabel");
+    return t("fleet.orchestrator.permAskLabel");
+  }
 
   // Sort nodes: online first, then by name
   const sortedNodes = useMemo(
@@ -310,7 +313,7 @@ export function ProfilesView() {
     const map = new Map<string, { schedulable: boolean; reason: string | null }>();
     for (const p of profiles) {
       if (!p.enabled) {
-        map.set(p.id, { schedulable: false, reason: "Disabled" });
+        map.set(p.id, { schedulable: false, reason: t("common.status.disabled") });
         continue;
       }
       if (preview) {
@@ -326,7 +329,7 @@ export function ProfilesView() {
       }
     }
     return map;
-  }, [profiles, onlineNodes, preview, readyAgents, catalogByAgentId]);
+  }, [profiles, onlineNodes, preview, readyAgents, catalogByAgentId, t]);
 
   const schedulablePresetCount = useMemo(
     () => profiles.filter((p) => p.enabled && schedulabilityById.get(p.id)?.schedulable).length,
@@ -373,17 +376,20 @@ export function ProfilesView() {
     const opts = fleetProviders.map((p) => ({
       value: p.agentId,
       label: p.name,
-      badge: p.nodeNames.length === 1 ? p.nodeNames[0] : `${p.nodeNames.length} machines`,
+      badge:
+        p.nodeNames.length === 1
+          ? p.nodeNames[0]
+          : t("fleet.orchestrator.machinesCount", { count: p.nodeNames.length }),
     }));
     if (draft?.agentId && !opts.some((o) => o.value === draft.agentId)) {
       opts.unshift({
         value: draft.agentId,
         label: catalogByAgentId.get(draft.agentId)?.name ?? draft.agentId,
-        badge: "offline",
+        badge: t("common.status.offline"),
       });
     }
     return opts;
-  }, [fleetProviders, draft?.agentId, catalogByAgentId]);
+  }, [fleetProviders, draft?.agentId, catalogByAgentId, t]);
 
   const modelSelectOptions = useMemo(() => {
     const set = new Set<string>(["default", ...(boundProvider?.models ?? [])]);
@@ -391,11 +397,14 @@ export function ProfilesView() {
     if (draft?.model) set.add(draft.model);
     return [...set].map((m) => ({
       value: m,
-      label: m === "default" ? "Provider default" : m,
-      badge: m !== "default" && m === boundProvider?.defaultModel ? "default" : undefined,
+      label: m === "default" ? t("fleet.orchestrator.providerDefault") : m,
+      badge:
+        m !== "default" && m === boundProvider?.defaultModel
+          ? t("fleet.orchestrator.defaultBadge")
+          : undefined,
       mono: m !== "default",
     }));
-  }, [boundProvider, draft?.model]);
+  }, [boundProvider, draft?.model, t]);
 
   const activeTagsSet = useMemo(() => {
     if (!draft) return new Set<string>();
@@ -421,13 +430,18 @@ export function ProfilesView() {
     try {
       await updateSettings({ delegationPolicy: nextPolicy });
       toast.info(
-        `Delegation policy set to ${
-          nextPolicy === "auto" ? "Auto" : nextPolicy === "same_model" ? "Same model" : "Manual"
-        }`,
+        t("fleet.orchestrator.toastPolicySet", {
+          policy:
+            nextPolicy === "auto"
+              ? t("fleet.orchestrator.policyAutoLabel")
+              : nextPolicy === "same_model"
+                ? t("fleet.orchestrator.policySameModelLabel")
+                : t("fleet.orchestrator.policyManualLabel"),
+        }),
       );
     } catch (err) {
       toast.error(
-        "Failed to update delegation policy",
+        t("fleet.orchestrator.toastPolicyError"),
         err instanceof Error ? err.message : undefined,
       );
     } finally {
@@ -452,9 +466,16 @@ export function ProfilesView() {
         instructions: "",
         enabled: nextEnabled,
       });
-      toast.info(`${profile.name} ${nextEnabled ? "enabled" : "disabled"}`);
+      toast.info(
+        nextEnabled
+          ? t("fleet.orchestrator.toastPresetEnabled", { name: profile.name })
+          : t("fleet.orchestrator.toastPresetDisabled", { name: profile.name }),
+      );
     } catch (err) {
-      toast.error("Failed to update preset", err instanceof Error ? err.message : undefined);
+      toast.error(
+        t("fleet.orchestrator.toastPresetUpdateError"),
+        err instanceof Error ? err.message : undefined,
+      );
     } finally {
       setTogglingId(null);
     }
@@ -464,14 +485,16 @@ export function ProfilesView() {
     e.preventDefault();
     if (!draft) return;
     if (!draft.agentId) {
-      setFormError("Select a ready provider first.");
+      setFormError(t("fleet.orchestrator.errorSelectProvider"));
       return;
     }
     const provName =
       boundProvider?.name ?? catalogByAgentId.get(draft.agentId)?.name ?? draft.agentId;
     const resolvedName =
       draft.name.trim() ||
-      `${provName} ${draft.permissionChoice === "read_only" ? "Read-Only" : "Preset"}`;
+      (draft.permissionChoice === "read_only"
+        ? t("fleet.orchestrator.defaultPresetNameReadOnly", { provider: provName })
+        : t("fleet.orchestrator.defaultPresetName", { provider: provName }));
 
     setSaving(true);
     setFormError(null);
@@ -503,8 +526,10 @@ export function ProfilesView() {
       });
       setDraft(null);
       toast.success(
-        draft.isNew ? `Pinned preset @${saved.id}` : `Saved preset @${saved.id}`,
-        "Active Lead sessions sync automatically on their next turn.",
+        draft.isNew
+          ? t("fleet.orchestrator.toastPresetPinned", { id: saved.id })
+          : t("fleet.orchestrator.toastPresetSaved", { id: saved.id }),
+        t("fleet.orchestrator.toastPresetSyncNote"),
       );
     } catch (err) {
       setFormError(err instanceof Error ? err.message : String(err));
@@ -519,35 +544,35 @@ export function ProfilesView() {
     try {
       await deleteProfile(deleteTarget.id);
       if (draft?.id === deleteTarget.id) setDraft(null);
-      toast.info(`Deleted preset @${deleteTarget.id}`);
+      toast.info(t("fleet.orchestrator.toastPresetDeleted", { id: deleteTarget.id }));
       setDeleteTarget(null);
     } catch (err) {
-      toast.error("Failed to delete preset", err instanceof Error ? err.message : undefined);
+      toast.error(
+        t("fleet.orchestrator.toastPresetDeleteError"),
+        err instanceof Error ? err.message : undefined,
+      );
     } finally {
       setDeleting(false);
     }
   }
 
   const activePermissionMeta =
-    PERMISSION_CHOICES.find((c) => c.value === draft?.permissionChoice) ?? PERMISSION_CHOICES[0];
+    permissionChoices.find((c) => c.value === draft?.permissionChoice) ?? permissionChoices[0];
 
   const promptStatusLabel =
     delegationPolicy === "manual"
-      ? "Disabled (Manual)"
+      ? t("fleet.orchestrator.promptStatusManual")
       : delegationPolicy === "same_model"
-        ? "Injected (Same model)"
-        : "Injected (Auto)";
+        ? t("fleet.orchestrator.promptStatusSameModel")
+        : t("fleet.orchestrator.promptStatusAuto");
 
   return (
     <div className={styles.pageScroll}>
       <div className={styles.pageInner}>
         <header className={styles.pageHeader}>
           <div className={styles.pageHeaderCopy}>
-            <h1 className={styles.pageTitle}>Orchestrator</h1>
-            <p className={styles.pageSubtitle}>
-              Control how Lead sessions delegate across your online machines, model families, and
-              optional pinned runtime configurations.
-            </p>
+            <h1 className={styles.pageTitle}>{t("fleet.orchestrator.title")}</h1>
+            <p className={styles.pageSubtitle}>{t("fleet.orchestrator.subtitle")}</p>
           </div>
           <div className={styles.readinessPill}>
             <span
@@ -561,8 +586,10 @@ export function ProfilesView() {
               }
             />
             <span>
-              {fleetProviders.length} provider{fleetProviders.length === 1 ? "" : "s"} ready on{" "}
-              {onlineNodes.length} online machine{onlineNodes.length === 1 ? "" : "s"}
+              {t("fleet.orchestrator.readinessPill", {
+                providers: fleetProviders.length,
+                machines: onlineNodes.length,
+              })}
             </span>
           </div>
         </header>
@@ -571,10 +598,8 @@ export function ProfilesView() {
         <section className={styles.section}>
           <div className={styles.sectionHeader}>
             <div className={styles.sectionTitleGroup}>
-              <h2 className={styles.sectionTitle}>Delegation policy</h2>
-              <span className={styles.sectionCaption}>
-                Sets the default dispatch boundary for every Lead session
-              </span>
+              <h2 className={styles.sectionTitle}>{t("fleet.orchestrator.policyTitle")}</h2>
+              <span className={styles.sectionCaption}>{t("fleet.orchestrator.policyCaption")}</span>
             </div>
           </div>
 
@@ -583,9 +608,9 @@ export function ProfilesView() {
               <OptionCardGroup
                 className={styles.policyGrid}
                 value={delegationPolicy}
-                options={POLICY_OPTIONS}
+                options={policyOptions}
                 disabled={policyBusy}
-                ariaLabel="Delegation policy"
+                ariaLabel={t("fleet.orchestrator.policyTitle")}
                 onChange={(next) => void handlePolicyChange(next)}
               />
             </div>
@@ -598,7 +623,9 @@ export function ProfilesView() {
                     data-tone={readyFamilies.size > 0 ? "online" : "offline"}
                   />
                   <span className={styles.metricValue}>{readyFamilies.size}</span>
-                  <span>model {readyFamilies.size === 1 ? "family" : "families"} ready</span>
+                  <span>
+                    {t("fleet.orchestrator.metricModelFamilies", { count: readyFamilies.size })}
+                  </span>
                 </span>
                 <span className={styles.metricItem}>
                   <span
@@ -614,16 +641,16 @@ export function ProfilesView() {
                   <span className={styles.metricValue}>
                     {schedulablePresetCount}/{profiles.length}
                   </span>
-                  <span>presets schedulable</span>
+                  <span>{t("fleet.orchestrator.metricPresetsSchedulable")}</span>
                 </span>
                 <span className={styles.metricItem}>
-                  <span>Cross-family dispatch:</span>
+                  <span>{t("fleet.orchestrator.metricCrossFamilyLabel")}</span>
                   <span className={styles.metricValue}>
                     {delegationPolicy === "auto"
-                      ? "Enabled"
+                      ? t("common.status.enabled")
                       : delegationPolicy === "same_model"
-                        ? "Same model only"
-                        : "Explicit only"}
+                        ? t("fleet.orchestrator.crossFamilySameModel")
+                        : t("fleet.orchestrator.crossFamilyExplicitOnly")}
                   </span>
                 </span>
               </div>
@@ -641,13 +668,13 @@ export function ProfilesView() {
         <section className={styles.section}>
           <div className={styles.sectionHeader}>
             <div className={styles.sectionTitleGroup}>
-              <h2 className={styles.sectionTitle}>Live fleet</h2>
+              <h2 className={styles.sectionTitle}>{t("fleet.orchestrator.liveFleetTitle")}</h2>
               <span className={styles.sectionCaption}>
-                Discovered automatically from online machines — dispatchable with zero presets
+                {t("fleet.orchestrator.liveFleetCaption")}
               </span>
             </div>
             <Button variant="ghost" size="sm" onClick={() => openSettings("providers")}>
-              Manage providers
+              {t("fleet.orchestrator.manageProviders")}
             </Button>
           </div>
 
@@ -655,28 +682,29 @@ export function ProfilesView() {
             {sortedNodes.length === 0 ? (
               <div className={styles.fleetEmpty}>
                 <div className={styles.emptyCopy}>
-                  <strong className={styles.emptyTitle}>No execution machines registered</strong>
+                  <strong className={styles.emptyTitle}>
+                    {t("fleet.orchestrator.emptyNoNodesTitle")}
+                  </strong>
                   <span className={styles.emptyDesc}>
-                    Start or pair an execution node to make providers available to the orchestrator.
+                    {t("fleet.orchestrator.emptyNoNodesDesc")}
                   </span>
                 </div>
                 <Button variant="primary" size="sm" onClick={() => openSettings("nodes")}>
-                  Open Machines
+                  {t("fleet.orchestrator.openMachines")}
                 </Button>
               </div>
             ) : fleetProviders.length === 0 && onlineNodes.length > 0 ? (
               <div className={styles.fleetEmpty}>
                 <div className={styles.emptyCopy}>
                   <strong className={styles.emptyTitle}>
-                    Configure a provider to enable dispatch
+                    {t("fleet.orchestrator.emptyNoProvidersTitle")}
                   </strong>
                   <span className={styles.emptyDesc}>
-                    Enable at least one ACP provider on an online machine so Lead sessions can
-                    discover ready models and delegate work.
+                    {t("fleet.orchestrator.emptyNoProvidersDesc")}
                   </span>
                 </div>
                 <Button variant="primary" size="sm" onClick={() => openSettings("providers")}>
-                  Open Providers
+                  {t("fleet.orchestrator.openProviders")}
                 </Button>
               </div>
             ) : (
@@ -709,7 +737,9 @@ export function ProfilesView() {
                         className={styles.fleetNodeState}
                         data-online={isOnline ? "true" : "false"}
                       >
-                        {isOnline ? "Online" : "Offline (filtered from Lead)"}
+                        {isOnline
+                          ? t("common.status.online")
+                          : t("fleet.orchestrator.nodeOfflineFiltered")}
                       </span>
                     </div>
 
@@ -717,7 +747,7 @@ export function ProfilesView() {
                       (nodeProviders.length === 0 ? (
                         <div className={styles.fleetEmpty}>
                           <span className={styles.emptyDesc}>
-                            No providers enabled on this machine yet.
+                            {t("fleet.orchestrator.nodeNoProviders")}
                           </span>
                         </div>
                       ) : (
@@ -729,7 +759,9 @@ export function ProfilesView() {
                             const dispatchTone =
                               delegationPolicy === "manual" ? undefined : "online";
                             const dispatchText =
-                              delegationPolicy === "manual" ? "Manual only" : "Dispatchable";
+                              delegationPolicy === "manual"
+                                ? t("fleet.orchestrator.manualOnly")
+                                : t("fleet.orchestrator.dispatchable");
 
                             return (
                               <div
@@ -768,7 +800,7 @@ export function ProfilesView() {
                                     })
                                   }
                                 >
-                                  Pin preset
+                                  {t("fleet.orchestrator.pinPreset")}
                                 </Button>
                               </div>
                             );
@@ -786,10 +818,9 @@ export function ProfilesView() {
         <section className={styles.section}>
           <div className={styles.sectionHeader}>
             <div className={styles.sectionTitleGroup}>
-              <h2 className={styles.sectionTitle}>Execution presets</h2>
+              <h2 className={styles.sectionTitle}>{t("fleet.orchestrator.presetsTitle")}</h2>
               <span className={styles.sectionCaption}>
-                Optional pinned runtime tiers derived from your fleet for @alias dispatch or
-                boundary enforcement
+                {t("fleet.orchestrator.presetsCaption")}
               </span>
             </div>
             <Button
@@ -798,7 +829,7 @@ export function ProfilesView() {
               disabled={fleetProviders.length === 0}
               onClick={() => openNewPreset()}
             >
-              <Plus size={13} /> Pin preset
+              <Plus size={13} /> {t("fleet.orchestrator.pinPreset")}
             </Button>
           </div>
 
@@ -807,20 +838,19 @@ export function ProfilesView() {
               <div className={styles.fleetEmpty}>
                 <div className={styles.emptyCopy}>
                   <strong className={styles.emptyTitle}>
-                    Zero presets configured — Orchestrator is ready out of the box
+                    {t("fleet.orchestrator.emptyPresetsTitle")}
                   </strong>
                   <span className={styles.emptyDesc}>
-                    Lead sessions already discover and dispatch across your{" "}
                     {fleetProviders.length > 0
-                      ? `${fleetProviders.length} ready provider${fleetProviders.length === 1 ? "" : "s"}`
-                      : "online fleet"}{" "}
-                    above. Pin a preset only when you want to lock a specific reasoning effort, hard
-                    read-only boundary, or machine tag for reuse.
+                      ? t("fleet.orchestrator.emptyPresetsDescWithCount", {
+                          count: fleetProviders.length,
+                        })
+                      : t("fleet.orchestrator.emptyPresetsDescGeneric")}
                   </span>
                 </div>
                 {fleetProviders.length > 0 && (
                   <Button size="sm" onClick={() => openNewPreset()}>
-                    <Plus size={13} /> Pin first preset
+                    <Plus size={13} /> {t("fleet.orchestrator.pinFirstPreset")}
                   </Button>
                 )}
               </div>
@@ -853,14 +883,14 @@ export function ProfilesView() {
                           @{p.id}
                         </span>
                         {!p.enabled ? (
-                          <span className={styles.tag}>Disabled</span>
+                          <span className={styles.tag}>{t("common.status.disabled")}</span>
                         ) : sched.schedulable ? (
                           <span className={styles.tag} data-tone="online">
-                            Schedulable
+                            {t("fleet.orchestrator.statusSchedulable")}
                           </span>
                         ) : (
                           <span className={styles.tag} data-tone="warn">
-                            Unschedulable
+                            {t("fleet.orchestrator.statusUnschedulable")}
                           </span>
                         )}
                       </div>
@@ -890,8 +920,7 @@ export function ProfilesView() {
 
                       {p.enabled && !sched.schedulable && sched.reason ? (
                         <div className={styles.presetWarningLine}>
-                          {sched.reason} — omitted from Lead guidance until a matching machine is
-                          ready.
+                          {t("fleet.orchestrator.unschedulableWarning", { reason: sched.reason })}
                         </div>
                       ) : (
                         p.description.trim().length > 0 && (
@@ -902,10 +931,10 @@ export function ProfilesView() {
 
                     <div className={styles.presetActions}>
                       <Button size="sm" onClick={() => openEditPreset(p)}>
-                        <SlidersHorizontal size={12} /> Configure
+                        <SlidersHorizontal size={12} /> {t("fleet.orchestrator.configure")}
                       </Button>
                       <Switch
-                        ariaLabel={`Enable ${p.name}`}
+                        ariaLabel={t("fleet.orchestrator.enablePresetAria", { name: p.name })}
                         checked={p.enabled}
                         disabled={togglingId === p.id}
                         onCheckedChange={(checked) => void handleTogglePresetEnabled(p, checked)}
@@ -922,11 +951,8 @@ export function ProfilesView() {
         <section className={styles.section}>
           <div className={styles.sectionHeader}>
             <div className={styles.sectionTitleGroup}>
-              <h2 className={styles.sectionTitle}>Observability &amp; Lead context</h2>
-              <span className={styles.sectionCaption}>
-                Live schedulability-filtered guidance injected into Lead runs alongside 30-day
-                routing telemetry
-              </span>
+              <h2 className={styles.sectionTitle}>{t("fleet.orchestrator.obsTitle")}</h2>
+              <span className={styles.sectionCaption}>{t("fleet.orchestrator.obsCaption")}</span>
             </div>
           </div>
 
@@ -935,29 +961,29 @@ export function ProfilesView() {
               <div className={styles.panelHead}>
                 <span className={styles.panelTitle}>
                   <Eye size={14} color="var(--text-muted)" />
-                  What the Lead agent sees
+                  {t("fleet.orchestrator.leadContextTitle")}
                 </span>
                 <span className={`${styles.tag} ${styles.tagMono}`}>{promptStatusLabel}</span>
               </div>
 
               <pre className={styles.promptCode}>
                 {loadingPreview && !preview
-                  ? "Loading live orchestrator guidance…"
+                  ? t("fleet.orchestrator.loadingGuidance")
                   : preview?.promptPreview
                     ? preview.promptPreview
-                    : "Manual delegation policy active — no autonomous orchestration block is injected into Lead sessions.\n\nSub-runs still work whenever you explicitly ask or mention @preset."}
+                    : t("fleet.orchestrator.manualGuidancePlaceholder")}
               </pre>
 
               <div className={styles.panelFoot}>
                 {unschedulableEnabledCount > 0 ? (
                   <span className={styles.panelFootWarn}>
-                    {unschedulableEnabledCount} unschedulable preset
-                    {unschedulableEnabledCount === 1 ? "" : "s"} filtered out automatically.
+                    {t("fleet.orchestrator.unschedulableFilteredFoot", {
+                      count: unschedulableEnabledCount,
+                    })}
                   </span>
                 ) : (
                   <span>
-                    {schedulablePresetCount} preset{schedulablePresetCount === 1 ? "" : "s"} synced
-                    to active Lead sessions.
+                    {t("fleet.orchestrator.syncedPresetsFoot", { count: schedulablePresetCount })}
                   </span>
                 )}
                 {preview?.profilesFingerprint && (
@@ -979,8 +1005,14 @@ export function ProfilesView() {
         onOpenChange={(open) => {
           if (!open && !saving) setDraft(null);
         }}
-        title={draft?.isNew ? "Pin execution preset" : `Configure ${draft?.name || "preset"}`}
-        description="Lock a concrete runtime configuration from your live fleet so Lead or @alias dispatch can reuse it."
+        title={
+          draft?.isNew
+            ? t("fleet.orchestrator.dialogPinTitle")
+            : t("fleet.orchestrator.dialogConfigureTitle", {
+                name: draft?.name || t("fleet.orchestrator.presetFallbackName"),
+              })
+        }
+        description={t("fleet.orchestrator.dialogDesc")}
         maxWidth={540}
         footer={
           draft && (
@@ -996,7 +1028,7 @@ export function ProfilesView() {
                     if (found) setDeleteTarget(found);
                   }}
                 >
-                  <Trash2 size={13} /> Delete
+                  <Trash2 size={13} /> {t("common.actions.delete")}
                 </Button>
               )}
               <div className={styles.dialogFooterRight}>
@@ -1007,7 +1039,7 @@ export function ProfilesView() {
                   disabled={saving}
                   onClick={() => setDraft(null)}
                 >
-                  Cancel
+                  {t("common.actions.cancel")}
                 </Button>
                 <Button
                   type="submit"
@@ -1016,7 +1048,9 @@ export function ProfilesView() {
                   size="sm"
                   loading={saving}
                 >
-                  {draft.isNew ? "Pin preset" : "Save changes"}
+                  {draft.isNew
+                    ? t("fleet.orchestrator.pinPreset")
+                    : t("fleet.orchestrator.saveChanges")}
                 </Button>
               </div>
             </div>
@@ -1037,12 +1071,14 @@ export function ProfilesView() {
 
             {/* 1. Runtime target FIRST */}
             <div className={styles.formGroup}>
-              <span className={styles.formGroupTitle}>Runtime target</span>
+              <span className={styles.formGroupTitle}>
+                {t("fleet.orchestrator.formRuntimeTarget")}
+              </span>
               <div className={styles.formGrid}>
                 <div className={styles.field}>
-                  <span className={styles.fieldLabel}>Provider</span>
+                  <span className={styles.fieldLabel}>{t("fleet.orchestrator.formProvider")}</span>
                   <Select
-                    ariaLabel="Provider"
+                    ariaLabel={t("fleet.orchestrator.formProvider")}
                     value={draft.agentId}
                     options={providerSelectOptions}
                     onChange={(nextAgentId) => {
@@ -1058,11 +1094,11 @@ export function ProfilesView() {
                 </div>
 
                 <div className={styles.field}>
-                  <span className={styles.fieldLabel}>Model</span>
+                  <span className={styles.fieldLabel}>{t("fleet.orchestrator.formModel")}</span>
                   <Select
-                    ariaLabel="Model"
+                    ariaLabel={t("fleet.orchestrator.formModel")}
                     searchable
-                    searchPlaceholder="Filter models…"
+                    searchPlaceholder={t("fleet.orchestrator.filterModelsPlaceholder")}
                     mono={draft.model !== "default"}
                     value={draft.model}
                     options={modelSelectOptions}
@@ -1081,9 +1117,16 @@ export function ProfilesView() {
                         ariaLabel={opt.name}
                         value={currentVal}
                         options={[
-                          { value: "__inherit__", label: "Provider default" },
+                          { value: "__inherit__", label: t("fleet.orchestrator.providerDefault") },
                           ...(isDeprecated && storedVal
-                            ? [{ value: storedVal, label: `${storedVal} (deprecated)` }]
+                            ? [
+                                {
+                                  value: storedVal,
+                                  label: t("fleet.orchestrator.optionDeprecated", {
+                                    value: storedVal,
+                                  }),
+                                },
+                              ]
                             : []),
                           ...opt.options.map((o) => ({ value: o.value, label: o.name })),
                         ]}
@@ -1099,12 +1142,12 @@ export function ProfilesView() {
                 })}
 
                 <div className={styles.field}>
-                  <span className={styles.fieldLabel}>Short @alias ID</span>
+                  <span className={styles.fieldLabel}>{t("fleet.orchestrator.formAliasId")}</span>
                   <Input
                     mono
                     size="sm"
                     disabled={!draft.isNew}
-                    placeholder="auto-generated (e.g. codex-ro)"
+                    placeholder={t("fleet.orchestrator.formAliasIdPlaceholder")}
                     value={draft.id}
                     onChange={(e) => setDraft({ ...draft, id: e.target.value })}
                   />
@@ -1114,11 +1157,13 @@ export function ProfilesView() {
 
             {/* 2. Permission boundary */}
             <div className={`${styles.formGroup} ${styles.formGroupDivider}`}>
-              <span className={styles.formGroupTitle}>Permission boundary</span>
+              <span className={styles.formGroupTitle}>
+                {t("fleet.orchestrator.formPermissionBoundary")}
+              </span>
               <SegmentedControl
                 className={styles.permControl}
                 value={draft.permissionChoice}
-                options={PERMISSION_CHOICES.map((c) => ({
+                options={permissionChoices.map((c) => ({
                   value: c.value,
                   label: c.label,
                   icon: c.value === "read_only" ? <Lock size={11} /> : undefined,
@@ -1132,7 +1177,9 @@ export function ProfilesView() {
 
             {/* 3. Machine placement */}
             <div className={`${styles.formGroup} ${styles.formGroupDivider}`}>
-              <span className={styles.formGroupTitle}>Machine placement (optional)</span>
+              <span className={styles.formGroupTitle}>
+                {t("fleet.orchestrator.formMachinePlacement")}
+              </span>
               {availableNodeTags.length > 0 && (
                 <div className={styles.tagChips}>
                   {availableNodeTags.map((tag) => (
@@ -1151,7 +1198,7 @@ export function ProfilesView() {
               <Input
                 mono
                 size="sm"
-                placeholder="Leave blank to schedule on any online machine"
+                placeholder={t("fleet.orchestrator.formMachineTagsPlaceholder")}
                 value={draft.nodeTagsText}
                 onChange={(e) => setDraft({ ...draft, nodeTagsText: e.target.value })}
               />
@@ -1159,20 +1206,24 @@ export function ProfilesView() {
 
             {/* 4. Label & routing condition (at bottom, zero persona framing) */}
             <div className={`${styles.formGroup} ${styles.formGroupDivider}`}>
-              <span className={styles.formGroupTitle}>Label &amp; routing condition</span>
+              <span className={styles.formGroupTitle}>
+                {t("fleet.orchestrator.formLabelAndRouting")}
+              </span>
               <div className={styles.field}>
-                <span className={styles.fieldLabel}>Display label</span>
+                <span className={styles.fieldLabel}>
+                  {t("fleet.orchestrator.formDisplayLabel")}
+                </span>
                 <Input
                   required
-                  placeholder="e.g. Codex High Read-Only, GPU Linux Runner"
+                  placeholder={t("fleet.orchestrator.formDisplayLabelPlaceholder")}
                   value={draft.name}
                   onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                 />
               </div>
               <div className={styles.field}>
-                <span className={styles.fieldLabel}>Route when (optional)</span>
+                <span className={styles.fieldLabel}>{t("fleet.orchestrator.formRouteWhen")}</span>
                 <Input
-                  placeholder="e.g. When independent cross-family verification or a GPU host is needed"
+                  placeholder={t("fleet.orchestrator.formRouteWhenPlaceholder")}
                   value={draft.routeWhen}
                   onChange={(e) => setDraft({ ...draft, routeWhen: e.target.value })}
                 />
@@ -1188,11 +1239,15 @@ export function ProfilesView() {
           if (!open && !deleting) setDeleteTarget(null);
         }}
         tone="danger"
-        title={deleteTarget ? `Delete preset @${deleteTarget.id}?` : "Delete preset?"}
-        description="Existing task history stays intact, and active Lead sessions will stop seeing this preset on their next turn."
-        confirmLabel="Delete preset"
+        title={
+          deleteTarget
+            ? t("fleet.orchestrator.deleteTitleNamed", { id: deleteTarget.id })
+            : t("fleet.orchestrator.deleteTitle")
+        }
+        description={t("fleet.orchestrator.deleteDesc")}
+        confirmLabel={t("fleet.orchestrator.deleteConfirm")}
         busy={deleting}
-        busyLabel="Deleting…"
+        busyLabel={t("fleet.orchestrator.deleting")}
         onConfirm={() => void handleConfirmDelete()}
       />
     </div>

@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import type { VaelEvent } from "@vael/shared";
 import { ArrowRightLeft, FolderGit2, FolderOpen, GitBranch } from "lucide-react";
 import { fileBasename } from "../../lib/live-activity.js";
@@ -17,6 +18,7 @@ export function WorkspaceMountEventCard({
   onOpenFile?: (ref: ParsedFileReference) => void;
   onOpenInspectorTool?: (tool: InspectorToolId) => void;
 }) {
+  const { t, rich } = useT();
   const isUnmounted = event.type === "task.repo.unmounted";
   const isRetargeted = event.type === "task.repo.retargeted";
   const slug = String(event.payload.mountSlug ?? "");
@@ -37,13 +39,13 @@ export function WorkspaceMountEventCard({
     : [];
   const fallbackLabel =
     fallbackReason === "local_mount_in_use"
-      ? "Auto-switched to worktree (local checkout in use by another task)"
+      ? t("tasks.mount.event.fallbackInUse")
       : fallbackReason === "no_local_checkout"
-        ? "Auto-switched to worktree (no local checkout on target machine)"
+        ? t("tasks.mount.event.fallbackNoLocal")
         : fallbackReason === "custom_base_ref"
-          ? "Using worktree for custom base branch"
+          ? t("tasks.mount.event.fallbackCustomBase")
           : fallbackReason === "node_unsupported"
-            ? "Auto-switched to worktree (node does not support local mounts)"
+            ? t("tasks.mount.event.fallbackNodeUnsupported")
             : null;
   return (
     <div className={ws.mountEventCard} data-kind={isUnmounted ? "unmounted" : "mounted"}>
@@ -60,7 +62,11 @@ export function WorkspaceMountEventCard({
             />
           )}
           <span style={{ fontWeight: 580 }}>
-            {isUnmounted ? "Unmounted" : isRetargeted ? "Switched base for" : "Mounted"}{" "}
+            {isUnmounted
+              ? t("tasks.mount.event.unmounted")
+              : isRetargeted
+                ? t("tasks.mount.event.switchedBase")
+                : t("tasks.mount.event.mounted")}{" "}
             {!isUnmounted && onOpenInspectorTool ? (
               <button
                 type="button"
@@ -76,7 +82,7 @@ export function WorkspaceMountEventCard({
                   textDecorationColor: "var(--border-strong)",
                   textUnderlineOffset: 2,
                 }}
-                title={`Browse files in repos/${slug}`}
+                title={t("tasks.mount.event.browseFilesTitle", { slug })}
                 onClick={() => onOpenInspectorTool("files")}
               >
                 repos/{slug}
@@ -87,7 +93,7 @@ export function WorkspaceMountEventCard({
           </span>
           {!isUnmounted && !isRetargeted && mountMode === "direct" && (
             <span className={ui.monoChip} style={{ fontSize: 10.5, padding: "1px 6px" }}>
-              local
+              {t("tasks.mount.event.localChip")}
             </span>
           )}
         </span>
@@ -102,14 +108,20 @@ export function WorkspaceMountEventCard({
         <div className={ws.mountEventMeta}>
           {isRetargeted && previousBaseRef && baseRef ? (
             <span>
-              <span className="mono">{previousBaseRef}</span> to{" "}
-              <span className="mono">{baseRef}</span>
+              {rich(
+                "tasks.mount.event.retargetedRange",
+                { from: previousBaseRef, to: baseRef },
+                {
+                  from: (children) => <span className="mono">{children}</span>,
+                  to: (children) => <span className="mono">{children}</span>,
+                },
+              )}
               {strategyUsed ? ` (${strategyUsed})` : ""}
             </span>
           ) : mountMode === "direct" ? (
-            <span>local checkout</span>
+            <span>{t("tasks.mount.event.localCheckout")}</span>
           ) : (
-            baseRef && <span>from {baseRef}</span>
+            baseRef && <span>{t("tasks.mount.event.fromBase", { baseRef })}</span>
           )}
           {fallbackLabel && <span>{fallbackLabel}</span>}
           {instructions.map((inst) =>
@@ -119,7 +131,7 @@ export function WorkspaceMountEventCard({
                 type="button"
                 className={ui.monoChip}
                 style={{ cursor: "pointer", fontSize: 11, padding: "1px 6px" }}
-                title={`Preview ${inst}`}
+                title={t("tasks.mount.event.previewFileTitle", { path: inst })}
                 onClick={() => onOpenFile({ path: inst })}
               >
                 {fileBasename(inst)}
@@ -138,7 +150,7 @@ export function WorkspaceMountEventCard({
                 type="button"
                 className={ui.monoChip}
                 style={{ cursor: "pointer", fontSize: 11, padding: "1px 6px" }}
-                title={`Preview skill ${skillName}`}
+                title={t("tasks.mount.event.previewSkillTitle", { name: skillName })}
                 onClick={() => onOpenFile({ path: skillPath })}
               >
                 ${skillName}

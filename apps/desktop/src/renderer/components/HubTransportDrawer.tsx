@@ -1,5 +1,6 @@
+import { useT } from "@vael/i18n/react";
 import { LogIn, LogOut, Plus, Shield, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { DesktopHubEntry, HubProbeResult } from "../../common/types.js";
 import { DesktopSelect } from "./DesktopControls.js";
 
@@ -10,29 +11,6 @@ interface CustomHeaderRow {
   readonly name: string;
   readonly value: string;
 }
-
-const AUTH_PRESET_OPTIONS = [
-  {
-    value: "interactive",
-    label: "Interactive sign-in (Browser / SSO)",
-    meta: "Cloudflare Access, Authelia, Authentik, OAuth2-Proxy, WAF",
-  },
-  {
-    value: "cf_service_token",
-    label: "Cloudflare Access Service Token",
-    meta: "CF-Access-Client-Id + CF-Access-Client-Secret",
-  },
-  {
-    value: "basic",
-    label: "HTTP Basic Auth",
-    meta: "Nginx auth_basic, Caddy basic_auth, Traefik BasicAuth",
-  },
-  {
-    value: "custom",
-    label: "Custom HTTP Headers",
-    meta: "Arbitrary gateway headers scoped to this Hub origin",
-  },
-] as const;
 
 function detectInitialPreset(hub: DesktopHubEntry): ProxyAuthPreset {
   const names = (hub.proxyHeaderNames ?? []).map((n) => n.toLowerCase());
@@ -75,6 +53,7 @@ export function HubTransportDrawer({
   onClearSession,
   onClose,
 }: HubTransportDrawerProps) {
+  const { t, rich } = useT();
   const [preset, setPreset] = useState<ProxyAuthPreset>(() => detectInitialPreset(hub));
   const [cfClientId, setCfClientId] = useState("");
   const [cfClientSecret, setCfClientSecret] = useState("");
@@ -88,6 +67,33 @@ export function HubTransportDrawer({
     readonly tone: "ok" | "warn" | "error";
     readonly text: string;
   } | null>(null);
+
+  const authPresetOptions = useMemo(
+    () =>
+      [
+        {
+          value: "interactive",
+          label: t("desktop.transport.preset.interactive.label"),
+          meta: t("desktop.transport.preset.interactive.meta"),
+        },
+        {
+          value: "cf_service_token",
+          label: t("desktop.transport.preset.cfServiceToken.label"),
+          meta: t("desktop.transport.preset.cfServiceToken.meta"),
+        },
+        {
+          value: "basic",
+          label: t("desktop.transport.preset.basic.label"),
+          meta: t("desktop.transport.preset.basic.meta"),
+        },
+        {
+          value: "custom",
+          label: t("desktop.transport.preset.custom.label"),
+          meta: t("desktop.transport.preset.custom.meta"),
+        },
+      ] as const,
+    [t],
+  );
 
   const handleSave = async () => {
     setBusy(true);
@@ -104,7 +110,7 @@ export function HubTransportDrawer({
           if (!id || !secret) {
             setStatusNote({
               tone: "error",
-              text: "Enter both CF-Access-Client-Id and CF-Access-Client-Secret.",
+              text: t("desktop.transport.error.cfTokenIncomplete"),
             });
             return;
           }
@@ -119,7 +125,7 @@ export function HubTransportDrawer({
           if (!user || !basicPass) {
             setStatusNote({
               tone: "error",
-              text: "Enter both username and password for HTTP Basic Auth.",
+              text: t("desktop.transport.error.basicAuthIncomplete"),
             });
             return;
           }
@@ -154,17 +160,27 @@ export function HubTransportDrawer({
       if (probe?.reachable) {
         setStatusNote({
           tone: "ok",
-          text: `Saved and verified (${probe.latencyMs ?? 0}ms${probe.appVersion ? ` · v${probe.appVersion}` : ""}).`,
+          text: probe.appVersion
+            ? t("desktop.transport.status.savedVerifiedWithVersion", {
+                latencyMs: probe.latencyMs ?? 0,
+                version: probe.appVersion,
+              })
+            : t("desktop.transport.status.savedVerified", {
+                latencyMs: probe.latencyMs ?? 0,
+              }),
         });
       } else if (probe?.authRequired) {
         setStatusNote({
           tone: "warn",
-          text: probe.error ?? "Saved, but Hub still requires authentication.",
+          text: probe.error ?? t("desktop.transport.status.savedAuthRequired"),
         });
       } else if (probe?.error) {
-        setStatusNote({ tone: "error", text: `Saved, but probe reported: ${probe.error}` });
+        setStatusNote({
+          tone: "error",
+          text: t("desktop.transport.status.savedProbeError", { error: probe.error }),
+        });
       } else {
-        setStatusNote({ tone: "ok", text: "Transport settings saved." });
+        setStatusNote({ tone: "ok", text: t("desktop.transport.status.saved") });
       }
     } catch (err) {
       setStatusNote({
@@ -182,7 +198,7 @@ export function HubTransportDrawer({
     try {
       await onSave({ nodeUrl: nodeUrlInput.trim() || null, proxyHeaders: null });
       setPreset("interactive");
-      setStatusNote({ tone: "ok", text: "Removed stored proxy headers from OS Keychain." });
+      setStatusNote({ tone: "ok", text: t("desktop.transport.status.headersRemoved") });
     } catch (err) {
       setStatusNote({
         tone: "error",
@@ -200,7 +216,7 @@ export function HubTransportDrawer({
       await onClearSession();
       setStatusNote({
         tone: "ok",
-        text: "Cleared isolated browser cookies and storage for this Hub.",
+        text: t("desktop.transport.status.sessionCleared"),
       });
     } catch (err) {
       setStatusNote({
@@ -219,17 +235,23 @@ export function HubTransportDrawer({
       <div className="row-between">
         <span className="transport-drawer-title">
           <Shield size={13} />
-          Proxy Auth &amp; Node Transport
+          {t("desktop.transport.title")}
         </span>
         <span className="mono transport-scope-hint">
-          Scoped to {hub.url}/* · {keychainAvailable ? "OS Keychain" : "Keychain unavailable"}
+          {keychainAvailable
+            ? t("desktop.transport.scopeKeychainReady", { url: hub.url })
+            : t("desktop.transport.scopeKeychainUnavailable", { url: hub.url })}
         </span>
       </div>
 
       {storedNames.length > 0 && (
         <div className="notice row-between" data-tone="ok">
           <span>
-            Active Keychain headers: <span className="mono">{storedNames.join(", ")}</span>
+            {rich(
+              "desktop.transport.activeHeaders",
+              { headers: storedNames.join(", ") },
+              { mono: (children) => <span className="mono">{children}</span> },
+            )}
           </span>
           <button
             type="button"
@@ -237,18 +259,18 @@ export function HubTransportDrawer({
             disabled={busy}
             onClick={() => void handleClearHeaders()}
           >
-            Clear headers
+            {t("desktop.transport.clearHeaders")}
           </button>
         </div>
       )}
 
       <div className="transport-field">
-        <span className="transport-label">Gateway authentication mode</span>
+        <span className="transport-label">{t("desktop.transport.authModeLabel")}</span>
         <DesktopSelect
-          ariaLabel="Gateway authentication mode"
+          ariaLabel={t("desktop.transport.authModeLabel")}
           placement="bottom"
           value={preset}
-          options={AUTH_PRESET_OPTIONS}
+          options={authPresetOptions}
           onChange={(next) => setPreset(next as ProxyAuthPreset)}
           disabled={busy}
           className="v-select-grow"
@@ -256,11 +278,7 @@ export function HubTransportDrawer({
       </div>
 
       {preset === "interactive" && (
-        <div className="muted">
-          Panel opens an isolated sign-in window (zero preload, zero IPC) sharing this Hub&apos;s
-          dedicated session. Works with Cloudflare Access, Authelia, Authentik, OAuth2-Proxy, and
-          WAF challenges.
-        </div>
+        <div className="muted">{t("desktop.transport.interactiveHint")}</div>
       )}
 
       {preset === "cf_service_token" && (
@@ -286,7 +304,7 @@ export function HubTransportDrawer({
               id={`cf-secret-${hub.id}`}
               className="input mono"
               type="password"
-              placeholder="Encrypted in OS Keychain"
+              placeholder={t("desktop.transport.keychainEncryptedPlaceholder")}
               value={cfClientSecret}
               onChange={(e) => setCfClientSecret(e.target.value)}
             />
@@ -298,7 +316,7 @@ export function HubTransportDrawer({
         <div className="transport-grid">
           <div className="transport-field">
             <label className="transport-label" htmlFor={`basic-user-${hub.id}`}>
-              Username
+              {t("desktop.transport.basic.username")}
             </label>
             <input
               id={`basic-user-${hub.id}`}
@@ -311,13 +329,13 @@ export function HubTransportDrawer({
           </div>
           <div className="transport-field">
             <label className="transport-label" htmlFor={`basic-pass-${hub.id}`}>
-              Password
+              {t("desktop.transport.basic.password")}
             </label>
             <input
               id={`basic-pass-${hub.id}`}
               className="input"
               type="password"
-              placeholder="Encrypted in OS Keychain"
+              placeholder={t("desktop.transport.keychainEncryptedPlaceholder")}
               value={basicPass}
               onChange={(e) => setBasicPass(e.target.value)}
             />
@@ -332,7 +350,7 @@ export function HubTransportDrawer({
               <input
                 className="input mono"
                 type="text"
-                placeholder="Header name (e.g. X-Proxy-Secret)"
+                placeholder={t("desktop.transport.custom.headerNamePlaceholder")}
                 value={row.name}
                 onChange={(e) =>
                   setCustomRows((prev) =>
@@ -343,7 +361,7 @@ export function HubTransportDrawer({
               <input
                 className="input mono"
                 type="password"
-                placeholder="Header value"
+                placeholder={t("desktop.transport.custom.headerValuePlaceholder")}
                 value={row.value}
                 onChange={(e) =>
                   setCustomRows((prev) =>
@@ -355,7 +373,7 @@ export function HubTransportDrawer({
                 <button
                   type="button"
                   className="btn btn-icon btn-danger"
-                  aria-label="Remove header row"
+                  aria-label={t("desktop.transport.custom.removeRowAria")}
                   onClick={() => setCustomRows((prev) => prev.filter((r) => r.id !== row.id))}
                 >
                   <Trash2 size={13} />
@@ -373,7 +391,7 @@ export function HubTransportDrawer({
               }}
             >
               <Plus size={12} />
-              Add header
+              {t("desktop.transport.custom.addHeader")}
             </button>
           </div>
         </div>
@@ -381,13 +399,13 @@ export function HubTransportDrawer({
 
       <div className="transport-field">
         <label className="transport-label" htmlFor={`node-url-${hub.id}`}>
-          Optional direct Node endpoint URL (for Mount as Node, e.g. Tailscale / LAN)
+          {t("desktop.transport.nodeUrl.label")}
         </label>
         <input
           id={`node-url-${hub.id}`}
           className="input mono"
           type="text"
-          placeholder={`Defaults to ${hub.url} — or e.g. http://100.x.y.z:7420`}
+          placeholder={t("desktop.transport.nodeUrl.placeholder", { url: hub.url })}
           value={nodeUrlInput}
           onChange={(e) => setNodeUrlInput(e.target.value)}
         />
@@ -408,7 +426,7 @@ export function HubTransportDrawer({
             onClick={() => void onAuthenticate()}
           >
             <LogIn size={12} />
-            Sign-in window
+            {t("desktop.transport.actions.signInWindow")}
           </button>
           <button
             type="button"
@@ -417,12 +435,12 @@ export function HubTransportDrawer({
             onClick={() => void handleClearBrowserSession()}
           >
             <LogOut size={12} />
-            Clear session
+            {t("desktop.transport.actions.clearSession")}
           </button>
         </div>
         <div className="row">
           <button type="button" className="btn" disabled={busy} onClick={onClose}>
-            Close
+            {t("common.actions.close")}
           </button>
           <button
             type="button"
@@ -430,7 +448,9 @@ export function HubTransportDrawer({
             disabled={busy}
             onClick={() => void handleSave()}
           >
-            {busy ? "Verifying…" : "Save & Test"}
+            {busy
+              ? t("desktop.transport.actions.verifying")
+              : t("desktop.transport.actions.saveAndTest")}
           </button>
         </div>
       </div>

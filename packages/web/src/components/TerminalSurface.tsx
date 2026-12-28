@@ -1,4 +1,5 @@
 import "@wterm/dom/src/terminal.css";
+import { useT } from "@vael/i18n/react";
 import type { WTerm } from "@wterm/dom";
 import { GhosttyCore } from "@wterm/ghostty";
 import ghosttyWasmUrl from "@wterm/ghostty/ghostty-vt.wasm?url";
@@ -21,20 +22,37 @@ interface TerminalSurfaceProps {
  * Backend PTY lifecycle and 256 KB VT replay live in vael-node, so re-mounting or toggling
  * dock position reattaches cleanly without interrupting running processes.
  */
-const MOBILE_TERMINAL_KEYS: ReadonlyArray<{ label: string; seq: string; title: string }> = [
-  { label: "Esc", seq: "\x1b", title: "Escape" },
-  { label: "Tab", seq: "\t", title: "Tab" },
-  { label: "Ctrl+C", seq: "\x03", title: "Interrupt (Ctrl+C)" },
-  { label: "Ctrl+D", seq: "\x04", title: "EOF (Ctrl+D)" },
-  { label: "↑", seq: "\x1b[A", title: "Arrow Up" },
-  { label: "↓", seq: "\x1b[B", title: "Arrow Down" },
-  { label: "←", seq: "\x1b[D", title: "Arrow Left" },
-  { label: "→", seq: "\x1b[C", title: "Arrow Right" },
-  { label: "/", seq: "/", title: "Slash" },
-  { label: "|", seq: "|", title: "Pipe" },
+type MobileTerminalKeyTitle =
+  | "inspector.terminal.key.escape"
+  | "inspector.terminal.key.tab"
+  | "inspector.terminal.key.interrupt"
+  | "inspector.terminal.key.eof"
+  | "inspector.terminal.key.arrowUp"
+  | "inspector.terminal.key.arrowDown"
+  | "inspector.terminal.key.arrowLeft"
+  | "inspector.terminal.key.arrowRight"
+  | "inspector.terminal.key.slash"
+  | "inspector.terminal.key.pipe";
+
+const MOBILE_TERMINAL_KEYS: ReadonlyArray<{
+  label: string;
+  seq: string;
+  titleKey: MobileTerminalKeyTitle;
+}> = [
+  { label: "Esc", seq: "\x1b", titleKey: "inspector.terminal.key.escape" },
+  { label: "Tab", seq: "\t", titleKey: "inspector.terminal.key.tab" },
+  { label: "Ctrl+C", seq: "\x03", titleKey: "inspector.terminal.key.interrupt" },
+  { label: "Ctrl+D", seq: "\x04", titleKey: "inspector.terminal.key.eof" },
+  { label: "↑", seq: "\x1b[A", titleKey: "inspector.terminal.key.arrowUp" },
+  { label: "↓", seq: "\x1b[B", titleKey: "inspector.terminal.key.arrowDown" },
+  { label: "←", seq: "\x1b[D", titleKey: "inspector.terminal.key.arrowLeft" },
+  { label: "→", seq: "\x1b[C", titleKey: "inspector.terminal.key.arrowRight" },
+  { label: "/", seq: "/", titleKey: "inspector.terminal.key.slash" },
+  { label: "|", seq: "|", titleKey: "inspector.terminal.key.pipe" },
 ];
 
 export function TerminalSurface({ taskId, sessionId, active, onExit }: TerminalSurfaceProps) {
+  const { t } = useT();
   const termRef = useRef<TerminalHandle | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const wtRef = useRef<WTerm | null>(null);
@@ -283,7 +301,7 @@ export function TerminalSurface({ taskId, sessionId, active, onExit }: TerminalS
       <div className={styles.surfaceHost}>
         <div className={styles.overlayStatus}>
           <span style={{ color: "var(--status-failed)", fontWeight: 500 }}>
-            Terminal unavailable
+            {t("inspector.terminal.unavailable")}
           </span>
           <span style={{ maxWidth: 360, opacity: 0.85 }}>{initError}</span>
         </div>
@@ -295,7 +313,7 @@ export function TerminalSurface({ taskId, sessionId, active, onExit }: TerminalS
     <div className={styles.surfaceHost}>
       <div className={styles.surfaceCanvas}>
         {connState === "reconnecting" && (
-          <span className={styles.connectingPill}>Reconnecting…</span>
+          <span className={styles.connectingPill}>{t("common.status.reconnecting")}</span>
         )}
         {core ? (
           <Terminal
@@ -323,25 +341,32 @@ export function TerminalSurface({ taskId, sessionId, active, onExit }: TerminalS
             onError={handleSurfaceError}
           />
         ) : (
-          <div className={styles.overlayStatus}>Initializing terminal…</div>
+          <div className={styles.overlayStatus}>{t("inspector.terminal.initializing")}</div>
         )}
       </div>
 
       {core && (
-        <div className={styles.mobileKeyBar} role="toolbar" aria-label="Terminal shortcut keys">
-          {MOBILE_TERMINAL_KEYS.map((k) => (
-            <button
-              key={k.label}
-              type="button"
-              className={styles.mobileKeyBtn}
-              title={k.title}
-              aria-label={k.title}
-              onPointerDown={(e) => e.preventDefault()}
-              onClick={() => sendVirtualKey(k.seq)}
-            >
-              {k.label}
-            </button>
-          ))}
+        <div
+          className={styles.mobileKeyBar}
+          role="toolbar"
+          aria-label={t("inspector.terminal.shortcutKeysAria")}
+        >
+          {MOBILE_TERMINAL_KEYS.map((k) => {
+            const keyTitle = t(k.titleKey);
+            return (
+              <button
+                key={k.label}
+                type="button"
+                className={styles.mobileKeyBtn}
+                title={keyTitle}
+                aria-label={keyTitle}
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={() => sendVirtualKey(k.seq)}
+              >
+                {k.label}
+              </button>
+            );
+          })}
         </div>
       )}
     </div>

@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import type { ForkTaskMountStrategy, TaskForkSummaryResult } from "@vael/shared";
 import { GitFork, RefreshCw, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -22,6 +23,7 @@ export interface ForkTaskDialogProps {
 }
 
 export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTaskDialogProps) {
+  const { t } = useT();
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const selectTask = useVaelStore((s) => s.selectTask);
 
@@ -45,25 +47,25 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
       setSummaryMd(summary.summaryMd);
       setMountStrategy(summary.mountedRepos.length > 0 ? "fresh_branch" : "none");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not summarize this conversation.");
+      setError(err instanceof Error ? err.message : t("tasks.fork.errorSummarize"));
     } finally {
       setLoading(false);
     }
-  }, [taskId]);
+  }, [taskId, t]);
 
   useEffect(() => {
     if (!open) return;
     setPreview(null);
-    setTitle(`${taskTitle} (cont.)`);
+    setTitle(t("tasks.fork.contSuffix", { title: taskTitle }));
     setSummaryMd("");
     setArchiveSource(false);
     void loadPreview();
-  }, [open, taskTitle, loadPreview]);
+  }, [open, taskTitle, loadPreview, t]);
 
   async function handleConfirmFork() {
     const trimmedTitle = title.trim();
     if (!trimmedTitle) {
-      setError("Enter a title for the new task.");
+      setError(t("tasks.fork.errorEmptyTitle"));
       return;
     }
     setSubmitting(true);
@@ -80,13 +82,16 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
       selectTask(res.task.id);
       if (res.skippedRepos.length > 0) {
         toast.info(
-          `Continued in "${res.task.title}" (${res.skippedRepos.length} repository mount skipped)`,
+          t("tasks.fork.toastWithSkipped", {
+            title: res.task.title,
+            count: res.skippedRepos.length,
+          }),
         );
       } else {
-        toast.success(`Continued in "${res.task.title}"`);
+        toast.success(t("tasks.fork.toastSuccess", { title: res.task.title }));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not create the new task.");
+      setError(err instanceof Error ? err.message : t("tasks.fork.errorCreate"));
     } finally {
       setSubmitting(false);
     }
@@ -100,8 +105,8 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
       onOpenChange={(next) => {
         if (!submitting) onOpenChange(next);
       }}
-      title="Continue in new task"
-      description="Carry forward a concise handoff brief into a fresh thread with a clean context window."
+      title={t("tasks.fork.title")}
+      description={t("tasks.fork.desc")}
       maxWidth={640}
       footer={
         <div className={styles.footer}>
@@ -113,7 +118,7 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
             onClick={() => void loadPreview()}
           >
             <RefreshCw size={13} />
-            <span>Regenerate brief</span>
+            <span>{t("tasks.fork.regenerate")}</span>
           </Button>
           <div className={styles.footerRight}>
             <Button
@@ -123,7 +128,7 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
               disabled={submitting}
               onClick={() => onOpenChange(false)}
             >
-              Cancel
+              {t("common.actions.cancel")}
             </Button>
             <Button
               type="submit"
@@ -134,7 +139,7 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
               disabled={loading || !title.trim()}
             >
               <GitFork size={13} />
-              <span>Continue in new task</span>
+              <span>{t("tasks.fork.confirm")}</span>
             </Button>
           </div>
         </div>
@@ -157,24 +162,24 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
         )}
 
         <div className={styles.field}>
-          <span className={styles.label}>Title</span>
+          <span className={styles.label}>{t("tasks.fork.titleLabel")}</span>
           <Input
             value={title}
             disabled={loading || submitting}
             onChange={(e) => setTitle(e.target.value)}
-            placeholder="Concise title for the new task"
+            placeholder={t("tasks.fork.titlePlaceholder")}
           />
         </div>
 
         <div className={styles.field}>
           <div className={styles.fieldHead}>
-            <span className={styles.label}>Handoff brief</span>
+            <span className={styles.label}>{t("tasks.fork.briefLabel")}</span>
             {preview && (
               <span className={styles.meta}>
                 <Sparkles size={11} />
                 {preview.usedUtilityModel
-                  ? `Distilled from ${preview.sourceRunCount} turn${preview.sourceRunCount === 1 ? "" : "s"}`
-                  : `Structured from ${preview.sourceRunCount} turn${preview.sourceRunCount === 1 ? "" : "s"}`}
+                  ? t("tasks.fork.distilledFrom", { count: preview.sourceRunCount })
+                  : t("tasks.fork.structuredFrom", { count: preview.sourceRunCount })}
               </span>
             )}
           </div>
@@ -183,16 +188,14 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
               className={styles.skeletonBox}
               role="status"
               aria-busy="true"
-              aria-label="Summarizing thread"
+              aria-label={t("tasks.fork.skeletonAria")}
             >
               <div className={styles.skeletonLine} style={{ width: "42%" }} />
               <div className={styles.skeletonLine} style={{ width: "92%" }} />
               <div className={styles.skeletonLine} style={{ width: "86%" }} />
               <div className={styles.skeletonLine} style={{ width: "64%" }} />
               <div className={styles.skeletonLine} style={{ width: "78%" }} />
-              <span className={styles.skeletonCaption}>
-                Summarizing decisions, changes, and next steps…
-              </span>
+              <span className={styles.skeletonCaption}>{t("tasks.fork.skeletonCaption")}</span>
             </div>
           ) : (
             <Textarea
@@ -206,7 +209,7 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
                   void handleConfirmFork();
                 }
               }}
-              placeholder="Goal, completed work, key files, and next steps…"
+              placeholder={t("tasks.fork.briefPlaceholder")}
             />
           )}
         </div>
@@ -214,23 +217,25 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
         {hasMountedRepos && (
           <div className={styles.field}>
             <span className={styles.label}>
-              Repositories ({preview?.mountedRepos.map((r) => r.repoSlug).join(", ")})
+              {t("tasks.fork.reposLabel", {
+                repos: preview?.mountedRepos.map((r) => r.repoSlug).join(", ") ?? "",
+              })}
             </span>
             <SegmentedControl
               value={mountStrategy}
               onChange={(val) => setMountStrategy(val as ForkTaskMountStrategy)}
               options={[
-                { value: "fresh_branch", label: "Fresh branch" },
-                { value: "reuse_branch", label: "Continue current branch" },
-                { value: "none", label: "None" },
+                { value: "fresh_branch", label: t("tasks.fork.branchStrategy.fresh") },
+                { value: "reuse_branch", label: t("tasks.fork.branchStrategy.reuse") },
+                { value: "none", label: t("tasks.fork.branchStrategy.none") },
               ]}
             />
           </div>
         )}
 
         <SwitchRow
-          label="Archive original task"
-          description="Close the current thread and release its worktrees once the new task is ready."
+          label={t("tasks.fork.archiveOriginalLabel")}
+          description={t("tasks.fork.archiveOriginalDesc")}
           checked={archiveSource}
           disabled={loading || submitting}
           onCheckedChange={setArchiveSource}

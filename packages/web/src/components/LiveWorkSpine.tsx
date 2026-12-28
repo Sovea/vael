@@ -1,3 +1,5 @@
+import type { Translator, VaelMessageCatalog } from "@vael/i18n";
+import { useT } from "@vael/i18n/react";
 import type { RunRecord, RunToolCallRecord, RunTranscriptBlock, VaelEvent } from "@vael/shared";
 import { ArrowDown, ChevronRight, CornerDownRight, FileCode2, PanelRightOpen } from "lucide-react";
 import * as m from "motion/react-m";
@@ -51,6 +53,7 @@ export function LiveElapsedClock({
   paused?: boolean;
   showDot?: boolean;
 }) {
+  const { t } = useT();
   const anchor = startedAt ?? createdAt;
   const [now, setNow] = useState(() => Date.now());
 
@@ -69,7 +72,7 @@ export function LiveElapsedClock({
     <span className={styles.liveClock} data-state={paused ? "paused" : "live"}>
       {showDot && <span className={styles.liveClockDot} aria-hidden="true" />}
       <span>
-        {paused ? "Paused · " : ""}
+        {paused ? t("tasks.liveSpine.pausedPrefix") : ""}
         {formatElapsedClock(elapsedMs)}
       </span>
     </span>
@@ -128,6 +131,7 @@ export function LiveFrontierPill({
   paused: boolean;
   onClick: () => void;
 }) {
+  const { t } = useT();
   return (
     <div className={styles.frontierPillAnchor}>
       <m.button
@@ -135,8 +139,8 @@ export function LiveFrontierPill({
         className={styles.frontierPill}
         data-tone={tone}
         data-blocked-kind={tone === "blocked" ? (blockedReason ?? undefined) : undefined}
-        aria-label={`Jump to live progress: ${label}`}
-        title="Jump to latest live activity"
+        aria-label={t("tasks.liveSpine.jumpToLiveAria", { label })}
+        title={t("tasks.liveSpine.jumpToLiveTitle")}
         initial={{ opacity: 0, y: 14, scale: 0.94 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         exit={{ opacity: 0, y: 10, scale: 0.95 }}
@@ -177,6 +181,7 @@ function SettledToolRow({
     outputText: string | null;
   }) => void;
 }) {
+  const { t } = useT();
   const [expanded, setExpanded] = useState(false);
   const [hydratedTool, setHydratedTool] = useState<RunToolCallRecord | null>(null);
   const [loadingFull, setLoadingFull] = useState(false);
@@ -250,7 +255,7 @@ function SettledToolRow({
             <button
               type="button"
               className={styles.stepFileChip}
-              title={`Open ${filePath} in side panel`}
+              title={t("tasks.liveSpine.openFileInSidePanel", { path: filePath })}
               onClick={() => onOpenFile({ path: filePath })}
             >
               <FileCode2 size={10} style={{ flexShrink: 0 }} />
@@ -281,8 +286,8 @@ function SettledToolRow({
             <button
               type="button"
               className={styles.ledgerInspectBtn}
-              title="Inspect tool output in side panel"
-              aria-label="Inspect tool output in side panel"
+              title={t("tasks.liveSpine.inspectToolOutput")}
+              aria-label={t("tasks.liveSpine.inspectToolOutput")}
               onClick={() =>
                 onOpenToolOutput({
                   runId,
@@ -302,7 +307,11 @@ function SettledToolRow({
             <button
               type="button"
               className={styles.ledgerInspectBtn}
-              aria-label={expanded ? "Collapse tool details" : "Expand tool details"}
+              aria-label={
+                expanded
+                  ? t("tasks.liveSpine.collapseToolDetails")
+                  : t("tasks.liveSpine.expandToolDetails")
+              }
               aria-expanded={expanded}
               onClick={() => setExpanded((v) => !v)}
             >
@@ -326,7 +335,7 @@ function SettledToolRow({
           )}
           {loadingFull && (
             <div style={{ fontSize: 11, color: "var(--text-muted)", paddingTop: 2 }}>
-              Loading full tool output…
+              {t("tasks.liveSpine.loadingToolOutput")}
             </div>
           )}
         </div>
@@ -335,7 +344,10 @@ function SettledToolRow({
   );
 }
 
-function summarizeHiddenSegments(segments: readonly TurnTimelineSegment[]): string {
+function summarizeHiddenSegments(
+  segments: readonly TurnTimelineSegment[],
+  t: Translator<VaelMessageCatalog>["t"],
+): string {
   let stepCount = 0;
   let proseCount = 0;
   let thoughtCount = 0;
@@ -349,15 +361,15 @@ function summarizeHiddenSegments(segments: readonly TurnTimelineSegment[]): stri
   }
   const parts: string[] = [];
   if (stepCount > 0) {
-    parts.push(`${stepCount} earlier step${stepCount === 1 ? "" : "s"}`);
+    parts.push(t("tasks.liveSpine.earlierSteps", { count: stepCount }));
   }
   if (proseCount > 0) {
-    parts.push(`${proseCount} earlier update${proseCount === 1 ? "" : "s"}`);
+    parts.push(t("tasks.liveSpine.earlierUpdates", { count: proseCount }));
   }
   if (parts.length === 0 && thoughtCount > 0) {
-    parts.push(`${thoughtCount} earlier reasoning note${thoughtCount === 1 ? "" : "s"}`);
+    parts.push(t("tasks.liveSpine.earlierNotes", { count: thoughtCount }));
   }
-  return parts.length > 0 ? parts.join(" · ") : "Earlier activity";
+  return parts.length > 0 ? parts.join(" · ") : t("tasks.liveSpine.earlierActivity");
 }
 
 function ProgressiveLedgerList({
@@ -369,6 +381,7 @@ function ProgressiveLedgerList({
   renderEntry: (entry: LedgerStepEntry) => ReactNode;
   showSpineNode?: boolean;
 }) {
+  const { t } = useT();
   const [visibleLimit, setVisibleLimit] = useState(LEDGER_PAGE_SIZE);
   const slice = useMemo(
     () => computeLedgerWindow(entries, visibleLimit, LEDGER_PAGE_SIZE),
@@ -389,7 +402,10 @@ function ProgressiveLedgerList({
           >
             <ChevronRight size={11} className={styles.earlierChevron} />
             <span>
-              Show earlier {slice.nextPageCount} of {slice.hiddenCount}
+              {t("tasks.liveSpine.showEarlierPage", {
+                next: slice.nextPageCount,
+                total: slice.hiddenCount,
+              })}
             </span>
           </button>
           {slice.hiddenCount > slice.nextPageCount && (
@@ -398,7 +414,7 @@ function ProgressiveLedgerList({
               className={styles.ledgerPagerAllBtn}
               onClick={() => setVisibleLimit(entries.length)}
             >
-              Show all
+              {t("tasks.liveSpine.showAll")}
             </button>
           )}
         </div>
@@ -499,6 +515,7 @@ export function LiveWorkSpine({
   knownFileRefs,
   mountedSlugs,
 }: LiveWorkSpineProps) {
+  const { t } = useT();
   // User expand preference for the settled Work Receipt; null follows lifecycle & live intent.
   const [userReceiptPref, setUserReceiptPref] = useState<boolean | null>(null);
   // Bidirectional per-work-group expand keys preserved across tools -> streaming -> settled.
@@ -701,8 +718,8 @@ export function LiveWorkSpine({
               <ChevronRight size={12} className={styles.receiptChevron} />
               <span className={styles.receiptLabel}>
                 {earlierPhasesExpanded
-                  ? "Hide earlier phases"
-                  : summarizeHiddenSegments(hiddenHistoricalSegments)}
+                  ? t("tasks.liveSpine.hideEarlierPhases")
+                  : summarizeHiddenSegments(hiddenHistoricalSegments, t)}
               </span>
             </button>
           )}
@@ -752,8 +769,8 @@ export function LiveWorkSpine({
                       <ChevronRight size={11} className={styles.earlierChevron} />
                       <span>
                         {activeTailExpanded
-                          ? "Hide earlier steps"
-                          : `${activeTailHiddenCount} earlier step${activeTailHiddenCount === 1 ? "" : "s"}`}
+                          ? t("tasks.liveSpine.hideEarlierSteps")
+                          : t("tasks.liveSpine.earlierSteps", { count: activeTailHiddenCount })}
                       </span>
                     </button>
                   )}
@@ -800,7 +817,7 @@ export function LiveWorkSpine({
                   <>
                     <div className={styles.frontierHead}>
                       <div className={styles.frontierPrimary}>
-                        <span className={styles.frontierVerb}>Thinking</span>
+                        <span className={styles.frontierVerb}>{t("tasks.liveSpine.thinking")}</span>
                         {live.thoughtFocus && (
                           <span className={styles.frontierContext}>{live.thoughtFocus}</span>
                         )}
@@ -834,7 +851,9 @@ export function LiveWorkSpine({
                           </div>
                         </CollapsibleMotion>
                         <span className={styles.thoughtWhisperHint}>
-                          {whisperExpanded ? "Collapse reasoning" : "Inspect reasoning"}
+                          {whisperExpanded
+                            ? t("tasks.liveSpine.collapseReasoning")
+                            : t("tasks.liveSpine.inspectReasoning")}
                         </span>
                       </button>
                     )}
@@ -855,7 +874,9 @@ export function LiveWorkSpine({
                                 <button
                                   type="button"
                                   className={styles.frontierTarget}
-                                  title={`Open ${toolFilePath} in side panel`}
+                                  title={t("tasks.liveSpine.openFileInSidePanel", {
+                                    path: toolFilePath,
+                                  })}
                                   onClick={() => onOpenFile({ path: toolFilePath })}
                                 >
                                   <FileCode2 size={11} style={{ flexShrink: 0 }} />
@@ -891,8 +912,8 @@ export function LiveWorkSpine({
                     <div className={styles.frontierPrimary}>
                       <span className={styles.frontierVerb}>
                         {live.blockedReason === "permission"
-                          ? "Waiting for your approval"
-                          : "Waiting for your decision"}
+                          ? t("tasks.liveSpine.blockedPermission")
+                          : t("tasks.liveSpine.blockedDecision")}
                       </span>
                     </div>
                   </div>
@@ -990,7 +1011,7 @@ export function LiveWorkSpine({
             <div className={styles.receiptRow}>
               <div className={styles.stoppedNote}>
                 <span className={styles.stoppedSquare} aria-hidden="true" />
-                <span>Stopped</span>
+                <span>{t("tasks.liveSpine.stopped")}</span>
               </div>
               {stoppedActions}
             </div>

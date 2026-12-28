@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import type { NodeRecord, RepoWithLocations } from "@vael/shared";
 import {
   Check,
@@ -29,6 +30,7 @@ import { RepoTopologyCanvas } from "./RepoTopologyCanvas.js";
 type ReposSubTab = "repos" | "map";
 
 export function ReposView() {
+  const { t, rich } = useT();
   const repos = useVaelStore((s) => s.repos);
   const nodes = useVaelStore((s) => s.nodes);
   const refreshRepos = useVaelStore((s) => s.refreshRepos);
@@ -71,6 +73,19 @@ export function ReposView() {
     [repos, selectedMachineId, nodes],
   );
 
+  function formatNodeStatus(status: NodeRecord["status"]): string {
+    switch (status) {
+      case "online":
+        return t("common.status.online");
+      case "draining":
+        return t("fleet.nodes.statusDraining");
+      case "incompatible":
+        return t("fleet.nodes.statusIncompatible");
+      default:
+        return t("common.status.offline");
+    }
+  }
+
   function beginEdit(repo: RepoWithLocations) {
     setEditingId(repo.id);
     setEditBranch(repo.defaultBranch);
@@ -94,7 +109,7 @@ export function ReposView() {
       });
       await refreshRepos();
       setEditingId(null);
-      setStatusMsg("Repository settings updated.");
+      setStatusMsg(t("fleet.repos.settingsUpdated"));
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -109,7 +124,7 @@ export function ReposView() {
       await vaelApi.deleteRepo(repo.id);
       await refreshRepos();
       if (editingId === repo.id) setEditingId(null);
-      setStatusMsg(`Removed ${repo.slug}.`);
+      setStatusMsg(t("fleet.repos.removedRepo", { slug: repo.slug }));
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -123,10 +138,10 @@ export function ReposView() {
         <div className={ui.rowBetween}>
           <div>
             <h2 style={{ margin: 0, fontSize: 18, fontWeight: 650, letterSpacing: "-0.02em" }}>
-              Repositories & Topology
+              {t("fleet.repos.title")}
             </h2>
             <p style={{ margin: "4px 0 0", color: "var(--text-secondary)", fontSize: 13 }}>
-              Manage your repository pool and see which repositories change together across tasks.
+              {t("fleet.repos.subtitle")}
             </p>
           </div>
           <button
@@ -136,8 +151,8 @@ export function ReposView() {
           >
             <Plus size={14} />
             {selectedMachine && selectedMachine.status === "online"
-              ? `Add repo on ${selectedMachine.name}`
-              : "Add repository"}
+              ? t("fleet.repos.addRepoOnMachine", { machine: selectedMachine.name })
+              : t("fleet.repos.addRepo")}
           </button>
         </div>
 
@@ -148,7 +163,7 @@ export function ReposView() {
             data-active={subTab === "repos" ? "true" : "false"}
             onClick={() => setSubTab("repos")}
           >
-            <span>Repositories</span>
+            <span>{t("fleet.repos.tabRepos")}</span>
             <span className={ui.countPill}>{repos.length}</span>
           </button>
           <button
@@ -158,7 +173,7 @@ export function ReposView() {
             onClick={() => setSubTab("map")}
           >
             <Network size={13} />
-            <span>Map</span>
+            <span>{t("fleet.repos.tabMap")}</span>
           </button>
         </div>
 
@@ -186,7 +201,10 @@ export function ReposView() {
         {subTab === "repos" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {hasMultipleMachines && (
-              <fieldset className={ws.machineFilterBar} aria-label="Filter by machine">
+              <fieldset
+                className={ws.machineFilterBar}
+                aria-label={t("fleet.repos.filterByMachineAria")}
+              >
                 <button
                   type="button"
                   className={ws.machineFilterPill}
@@ -194,7 +212,7 @@ export function ReposView() {
                   data-active={selectedMachineId === null ? "true" : "false"}
                   onClick={() => setSelectedMachineId(null)}
                 >
-                  <span>All machines</span>
+                  <span>{t("fleet.repos.allMachines")}</span>
                   <span className={ui.countPill}>{repos.length}</span>
                 </button>
                 {sortedNodes.map((node) => {
@@ -223,16 +241,13 @@ export function ReposView() {
 
             {repos.length === 0 ? (
               <div className={ui.emptyState}>
-                <span>
-                  No repositories registered yet. Add a local Git repository, clone a Git URL, or
-                  create a new repository.
-                </span>
+                <span>{t("fleet.repos.emptyAll")}</span>
                 <button
                   type="button"
                   className={`${ui.btn} ${ui.btnPrimary}`}
                   onClick={() => setAddDialogOpen(true)}
                 >
-                  <Plus size={14} /> Add repository
+                  <Plus size={14} /> {t("fleet.repos.addRepo")}
                 </button>
               </div>
             ) : selectedMachine && groupedForSelectedMachine ? (
@@ -240,12 +255,16 @@ export function ReposView() {
                 {groupedForSelectedMachine.local.length === 0 ? (
                   <div className={ui.emptyState}>
                     <span>
-                      No local repositories on <strong>{selectedMachine.name}</strong> yet.
+                      {rich(
+                        "fleet.repos.emptyOnMachine",
+                        { machine: selectedMachine.name },
+                        { strong: (children) => <strong>{children}</strong> },
+                      )}
                       {groupedForSelectedMachine.remoteClone.length > 0
-                        ? ` ${groupedForSelectedMachine.remoteClone.length} registered repositor${groupedForSelectedMachine.remoteClone.length === 1 ? "y" : "ies"} can still be cloned on demand from remote.`
+                        ? ` ${t("fleet.repos.emptyOnMachineCloneableHint", { count: groupedForSelectedMachine.remoteClone.length })}`
                         : ""}
                       {selectedMachine.status !== "online"
-                        ? ` ${selectedMachine.name} is currently ${selectedMachine.status} — reconnect it in Machines to add local folders.`
+                        ? ` ${t("fleet.repos.emptyOnMachineOfflineHint", { machine: selectedMachine.name, status: formatNodeStatus(selectedMachine.status) })}`
                         : ""}
                     </span>
                     {selectedMachine.status === "online" && (
@@ -254,7 +273,8 @@ export function ReposView() {
                         className={`${ui.btn} ${ui.btnPrimary}`}
                         onClick={() => setAddDialogOpen(true)}
                       >
-                        <Plus size={14} /> Add repo on {selectedMachine.name}
+                        <Plus size={14} />{" "}
+                        {t("fleet.repos.addRepoOnMachine", { machine: selectedMachine.name })}
                       </button>
                     )}
                   </div>
@@ -267,7 +287,9 @@ export function ReposView() {
                 {groupedForSelectedMachine.remoteClone.length > 0 && (
                   <div style={{ display: "flex", flexDirection: "column" }}>
                     <div className={ws.repoGroupHeading}>
-                      <span>Cloneable from remote on {selectedMachine.name}</span>
+                      <span>
+                        {t("fleet.repos.cloneableGroupHeading", { machine: selectedMachine.name })}
+                      </span>
                       <span className={ui.countPill}>
                         {groupedForSelectedMachine.remoteClone.length}
                       </span>
@@ -355,10 +377,10 @@ export function ReposView() {
               <span
                 className={ui.badge}
                 data-tone="closed"
-                title={`Can be cloned on any machine from ${r.remoteUrl}`}
+                title={t("fleet.repos.remoteCloneableTitle", { url: r.remoteUrl })}
                 style={{ fontSize: 11 }}
               >
-                <Globe size={10} /> Remote cloneable
+                <Globe size={10} /> {t("fleet.repos.remoteCloneableBadge")}
               </span>
             )}
           </div>
@@ -378,7 +400,7 @@ export function ReposView() {
                   }}
                 >
                   <FolderPlus size={12} />
-                  Link local folder
+                  {t("fleet.repos.linkLocalFolder")}
                 </button>
               )}
             <button
@@ -389,7 +411,7 @@ export function ReposView() {
               onClick={() => (isEditing ? setEditingId(null) : beginEdit(r))}
             >
               {isEditing ? <X size={12} /> : <Pencil size={12} />}
-              {isEditing ? "Cancel" : "Edit"}
+              {isEditing ? t("common.actions.cancel") : t("common.actions.edit")}
             </button>
             <button
               type="button"
@@ -400,7 +422,8 @@ export function ReposView() {
                 color: "var(--status-failed)",
               }}
               disabled={busy}
-              title="Remove repository from index"
+              title={t("fleet.repos.removeRepoTitle")}
+              aria-label={t("fleet.repos.removeRepoTitle")}
               onClick={() => void handleDeleteRepo(r)}
             >
               <Trash2 size={12} />
@@ -424,7 +447,7 @@ export function ReposView() {
           >
             <div style={{ display: "grid", gridTemplateColumns: "180px 1fr", gap: 10 }}>
               <div className={ui.field}>
-                <span className={ui.fieldLabel}>Default branch</span>
+                <span className={ui.fieldLabel}>{t("fleet.repos.fieldDefaultBranch")}</span>
                 <input
                   className={ui.input}
                   style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}
@@ -433,9 +456,7 @@ export function ReposView() {
                 />
               </div>
               <div className={ui.field}>
-                <span className={ui.fieldLabel}>
-                  Env files to copy into worktrees (comma-separated)
-                </span>
+                <span className={ui.fieldLabel}>{t("fleet.repos.fieldEnvPatterns")}</span>
                 <input
                   className={ui.input}
                   style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}
@@ -446,11 +467,11 @@ export function ReposView() {
               </div>
             </div>
             <div className={ui.field}>
-              <span className={ui.fieldLabel}>Summary</span>
+              <span className={ui.fieldLabel}>{t("fleet.repos.fieldSummary")}</span>
               <input
                 className={ui.input}
                 style={{ fontSize: 12.5 }}
-                placeholder="Brief description for repo-less task discovery..."
+                placeholder={t("fleet.repos.fieldSummaryPlaceholder")}
                 value={editSummary}
                 onChange={(e) => setEditSummary(e.target.value)}
               />
@@ -462,7 +483,7 @@ export function ReposView() {
                 style={{ fontSize: 12, padding: "5px 10px" }}
                 disabled={busy}
               >
-                <Check size={12} /> Save
+                <Check size={12} /> {t("common.actions.save")}
               </button>
             </div>
           </form>
@@ -502,9 +523,13 @@ export function ReposView() {
                         <span>{ownerNode?.name ?? loc.nodeId}</span>
                       </span>
                     )}
-                    <span className="mono">{loc.localPath ?? loc.barePath ?? "remote"}</span>
+                    <span className="mono">
+                      {loc.localPath ?? loc.barePath ?? t("fleet.repos.remoteLocation")}
+                    </span>
                     {isBareOnly && (
-                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>(bare cache)</span>
+                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("fleet.repos.bareCacheTag")}
+                      </span>
                     )}
                   </div>
                 );

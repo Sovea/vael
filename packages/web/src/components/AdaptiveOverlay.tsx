@@ -1,5 +1,6 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
+import { useT } from "@vael/i18n/react";
 import { X } from "lucide-react";
 import {
   type ComponentPropsWithoutRef,
@@ -124,6 +125,7 @@ function AdaptiveOverlayContent({
   children,
   ...rest
 }: AdaptiveOverlayContentProps) {
+  const { t } = useT();
   const { isCompact, open, setOpen } = useAdaptiveOverlayContext();
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const [dragY, setDragY] = useState(0);
@@ -243,7 +245,10 @@ function AdaptiveOverlayContent({
                 )}
                 <div className={styles.sheetHeaderRight}>
                   {headerRight}
-                  <Dialog.Close className={styles.sheetCloseBtn} aria-label="Close">
+                  <Dialog.Close
+                    className={styles.sheetCloseBtn}
+                    aria-label={t("common.actions.close")}
+                  >
                     <X size={15} />
                   </Dialog.Close>
                 </div>

@@ -1,4 +1,5 @@
 import { File as PierreFile } from "@pierre/diffs/react";
+import { useT } from "@vael/i18n/react";
 import type { NodeReadTaskFileResult, TaskDetail, TaskRepoDiff } from "@vael/shared";
 import {
   Check,
@@ -44,12 +45,6 @@ function formatFullToolText(val: unknown): string | null {
   } catch {
     return String(val);
   }
-}
-
-function formatByteSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 type RichPreviewKind = "markdown" | "html";
@@ -108,6 +103,7 @@ export function FilePreviewPane({
   taskDiffs: TaskRepoDiff[];
   onOpenFile?: (ref: { path: string; startLine?: number; endLine?: number }) => void;
 }) {
+  const { t, format } = useT();
   const theme = useVaelStore((s) => s.theme);
   const openDiffForFile = useVaelStore((s) => s.openDiffForFile);
   const nodes = useVaelStore((s) => s.nodes);
@@ -327,12 +323,15 @@ export function FilePreviewPane({
       });
       setDownloadedRecently(true);
       toast.success(
-        `Downloaded ${result.filename}`,
-        result.sizeBytes !== null ? formatByteSize(result.sizeBytes) : undefined,
+        t("inspector.files.downloadedToast", { filename: result.filename }),
+        result.sizeBytes !== null ? format.bytes(result.sizeBytes) : undefined,
       );
       window.setTimeout(() => setDownloadedRecently(false), 1600);
     } catch (err) {
-      toast.error("Failed to download file", err instanceof Error ? err.message : String(err));
+      toast.error(
+        t("inspector.files.downloadFailed"),
+        err instanceof Error ? err.message : String(err),
+      );
     } finally {
       setDownloading(false);
     }
@@ -397,11 +396,18 @@ export function FilePreviewPane({
         ? hydratedToolOutput.outputText
         : payload.outputText;
     const combinedCopy = [
-      resolvedToolInput ? `Input:\n${resolvedToolInput}` : null,
-      resolvedToolOutput ? `Output:\n${resolvedToolOutput}` : null,
+      resolvedToolInput ? `${t("inspector.preview.toolInput")}:\n${resolvedToolInput}` : null,
+      resolvedToolOutput ? `${t("inspector.preview.toolOutput")}:\n${resolvedToolOutput}` : null,
     ]
       .filter(Boolean)
       .join("\n\n");
+
+    const toolStatusLabel =
+      payload.status === "completed"
+        ? t("inspector.preview.toolStatus.completed")
+        : payload.status === "failed"
+          ? t("inspector.preview.toolStatus.failed")
+          : t("inspector.preview.toolStatus.running");
 
     return (
       <div className={styles.pane}>
@@ -419,7 +425,7 @@ export function FilePreviewPane({
                     : "active"
               }
             >
-              {payload.status}
+              {toolStatusLabel}
             </span>
           </div>
           <div className={styles.headerActions}>
@@ -431,7 +437,7 @@ export function FilePreviewPane({
                 onClick={() => void handleCopyText(combinedCopy)}
               >
                 {copied ? <Check size={12} /> : <Copy size={12} />}
-                {copied ? "Copied" : "Copy"}
+                {copied ? t("common.actions.copied") : t("common.actions.copy")}
               </button>
             )}
           </div>
@@ -440,13 +446,13 @@ export function FilePreviewPane({
           <div className={styles.toolSection}>
             {loadingFullTool && (
               <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                Loading full tool payload…
+                {t("inspector.preview.loadingFullTool")}
               </div>
             )}
             {resolvedToolInput && (
               <div className={styles.toolBlock}>
                 <div className={styles.toolBlockHeader}>
-                  <span>Input</span>
+                  <span>{t("inspector.preview.toolInput")}</span>
                 </div>
                 <pre className={styles.toolPre}>{resolvedToolInput}</pre>
               </div>
@@ -454,13 +460,13 @@ export function FilePreviewPane({
             {resolvedToolOutput && (
               <div className={styles.toolBlock}>
                 <div className={styles.toolBlockHeader}>
-                  <span>Output</span>
+                  <span>{t("inspector.preview.toolOutput")}</span>
                 </div>
                 <pre className={styles.toolPre}>{resolvedToolOutput}</pre>
               </div>
             )}
             {!resolvedToolInput && !resolvedToolOutput && !loadingFullTool && (
-              <div className={ui.emptyState}>No input or output recorded for this tool call.</div>
+              <div className={ui.emptyState}>{t("inspector.preview.noToolPayload")}</div>
             )}
           </div>
         </div>
@@ -520,7 +526,7 @@ export function FilePreviewPane({
                 openDiffForFile(task.id, matchingDiff.filePath, matchingDiff.mountSlug)
               }
             >
-              <FileDiff size={12} /> View diff
+              <FileDiff size={12} /> {t("inspector.preview.viewDiff")}
             </button>
           )}
 
@@ -532,7 +538,7 @@ export function FilePreviewPane({
                 data-active={viewMode === "preview" ? "true" : "false"}
                 onClick={() => setViewMode("preview")}
               >
-                Preview
+                {t("inspector.preview.modePreview")}
               </button>
               <button
                 type="button"
@@ -540,7 +546,7 @@ export function FilePreviewPane({
                 data-active={viewMode === "source" ? "true" : "false"}
                 onClick={() => setViewMode("source")}
               >
-                Source
+                {t("inspector.preview.modeSource")}
               </button>
             </div>
           )}
@@ -552,14 +558,22 @@ export function FilePreviewPane({
                 expanded ? `${ui.btn} ${styles.exitFullscreenBtn}` : `${ui.btn} ${ui.btnGhost}`
               }
               style={expanded ? undefined : { padding: "4px 6px" }}
-              title={expanded ? "Exit full screen (Esc)" : "Expand preview"}
-              aria-label={expanded ? "Exit full screen" : "Expand preview"}
+              title={
+                expanded
+                  ? t("inspector.preview.exitFullscreenTitle")
+                  : t("inspector.preview.expandPreview")
+              }
+              aria-label={
+                expanded
+                  ? t("inspector.preview.exitFullscreenAria")
+                  : t("inspector.preview.expandPreview")
+              }
               onClick={() => setExpanded((prev) => !prev)}
             >
               {expanded ? (
                 <>
                   <Minimize2 size={12} />
-                  <span>Exit</span>
+                  <span>{t("inspector.preview.exit")}</span>
                 </>
               ) : (
                 <Maximize2 size={12} />
@@ -572,7 +586,8 @@ export function FilePreviewPane({
               type="button"
               className={`${ui.btn} ${ui.btnGhost}`}
               style={{ padding: "4px 6px", fontSize: 11.5 }}
-              title="Copy file contents"
+              title={t("inspector.preview.copyFileContents")}
+              aria-label={t("inspector.preview.copyFileContents")}
               onClick={() => void handleCopyText(fileData.content ?? "")}
             >
               {copied ? <Check size={12} /> : <Copy size={12} />}
@@ -586,8 +601,8 @@ export function FilePreviewPane({
                   type="button"
                   className={`${ui.btn} ${ui.btnGhost}`}
                   style={{ padding: "4px 6px" }}
-                  title="Open in external editor"
-                  aria-label="Open in external editor"
+                  title={t("inspector.preview.openInEditor")}
+                  aria-label={t("inspector.preview.openInEditor")}
                   onClick={() => {
                     void host
                       .openInEditor?.({
@@ -596,7 +611,7 @@ export function FilePreviewPane({
                       })
                       .catch((err: unknown) => {
                         toast.error(
-                          "Unable to open editor",
+                          t("inspector.preview.openEditorError"),
                           err instanceof Error ? err.message : String(err),
                         );
                       });
@@ -612,14 +627,14 @@ export function FilePreviewPane({
                   style={{ padding: "4px 6px" }}
                   title={
                     host.capabilities.platform === "macos"
-                      ? "Reveal in Finder"
-                      : "Reveal in File Explorer"
+                      ? t("inspector.preview.revealInFinder")
+                      : t("inspector.preview.revealInExplorer")
                   }
-                  aria-label="Reveal in file manager"
+                  aria-label={t("inspector.preview.revealInFileManagerAria")}
                   onClick={() => {
                     void host.revealInFileManager?.(fileData.absolutePath).catch((err: unknown) => {
                       toast.error(
-                        "Unable to reveal file",
+                        t("inspector.preview.revealFileError"),
                         err instanceof Error ? err.message : String(err),
                       );
                     });
@@ -633,12 +648,12 @@ export function FilePreviewPane({
                   type="button"
                   className={`${ui.btn} ${ui.btnGhost}`}
                   style={{ padding: "4px 6px" }}
-                  title="Open folder in terminal"
-                  aria-label="Open folder in terminal"
+                  title={t("inspector.preview.openInTerminal")}
+                  aria-label={t("inspector.preview.openInTerminal")}
                   onClick={() => {
                     void host.openInTerminal?.(fileData.absolutePath).catch((err: unknown) => {
                       toast.error(
-                        "Unable to open terminal",
+                        t("inspector.preview.openTerminalError"),
                         err instanceof Error ? err.message : String(err),
                       );
                     });
@@ -655,8 +670,8 @@ export function FilePreviewPane({
               type="button"
               className={`${ui.btn} ${ui.btnGhost} ${downloadedRecently ? styles.downloadDoneBtn : ""}`}
               style={{ padding: "4px 6px" }}
-              title="Download file"
-              aria-label="Download file"
+              title={t("inspector.preview.downloadFile")}
+              aria-label={t("inspector.preview.downloadFile")}
               disabled={downloading}
               onClick={() => void handleDownloadFile()}
             >
@@ -668,7 +683,8 @@ export function FilePreviewPane({
             type="button"
             className={`${ui.btn} ${ui.btnGhost}`}
             style={{ padding: "4px 6px" }}
-            title="Reload file"
+            title={t("inspector.preview.reloadFile")}
+            aria-label={t("inspector.preview.reloadFile")}
             disabled={loading}
             onClick={() => {
               if (filePayload) {
@@ -691,8 +707,7 @@ export function FilePreviewPane({
 
       {fileData?.truncated && (
         <div className={styles.noticeBanner}>
-          File exceeds preview limit ({formatByteSize(fileData.sizeBytes)}). Showing the first slice
-          only.
+          {t("inspector.preview.truncatedBanner", { size: format.bytes(fileData.sizeBytes) })}
         </div>
       )}
 
@@ -702,13 +717,13 @@ export function FilePreviewPane({
         data-fill={isHtmlPreviewActive ? "true" : undefined}
       >
         {loading && !fileData ? (
-          <div className={ui.emptyState}>Loading file...</div>
+          <div className={ui.emptyState}>{t("inspector.preview.loadingFile")}</div>
         ) : error ? (
           <div className={ui.emptyState} style={{ color: "var(--status-failed)" }}>
             <span>{error}</span>
           </div>
         ) : !fileData ? (
-          <div className={ui.emptyState}>Select a file to preview.</div>
+          <div className={ui.emptyState}>{t("inspector.preview.empty")}</div>
         ) : fileData.kind === "image" && fileData.content ? (
           <div className={styles.imageFrame}>
             <img
@@ -718,7 +733,7 @@ export function FilePreviewPane({
               className={styles.imageCanvas}
             />
             <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              {fileData.mimeType} · {formatByteSize(fileData.sizeBytes)}
+              {fileData.mimeType} · {format.bytes(fileData.sizeBytes)}
             </span>
           </div>
         ) : fileData.kind === "binary" ? (
@@ -734,17 +749,17 @@ export function FilePreviewPane({
                 </div>
               </div>
               <div className={styles.specimenLedger}>
-                <span className={styles.specimenKey}>Format</span>
+                <span className={styles.specimenKey}>{t("inspector.preview.binaryFormat")}</span>
                 <span className={`${styles.specimenVal} mono`}>{fileData.mimeType}</span>
-                <span className={styles.specimenKey}>Size</span>
+                <span className={styles.specimenKey}>{t("inspector.preview.binarySize")}</span>
                 <span className={`${styles.specimenVal} mono`}>
-                  {formatByteSize(fileData.sizeBytes)}
+                  {format.bytes(fileData.sizeBytes)}
                 </span>
-                <span className={styles.specimenKey}>Preview</span>
+                <span className={styles.specimenKey}>{t("inspector.preview.binaryPreview")}</span>
                 <span className={styles.specimenVal}>
                   {fileData.truncated
-                    ? "Exceeds inline preview limit"
-                    : "Binary file cannot be rendered inline"}
+                    ? t("inspector.preview.binaryTooLarge")
+                    : t("inspector.preview.binaryNotRenderable")}
                 </span>
               </div>
               <div className={styles.specimenActions}>
@@ -756,20 +771,23 @@ export function FilePreviewPane({
                 >
                   {downloadedRecently ? <Check size={13} /> : <Download size={13} />}
                   {downloading
-                    ? "Downloading…"
+                    ? t("inspector.files.downloading")
                     : downloadedRecently
-                      ? "Downloaded"
-                      : "Download file"}
+                      ? t("inspector.preview.downloaded")
+                      : t("inspector.preview.downloadFile")}
                 </button>
                 <button
                   type="button"
                   className={ui.btn}
                   onClick={() =>
-                    void handleCopyText(fileData.displayPath, `Copied ${fileData.displayPath}`)
+                    void handleCopyText(
+                      fileData.displayPath,
+                      t("inspector.files.copiedPathToast", { path: fileData.displayPath }),
+                    )
                   }
                 >
                   <Copy size={13} />
-                  Copy path
+                  {t("inspector.files.copyPath")}
                 </button>
               </div>
             </div>
@@ -787,7 +805,7 @@ export function FilePreviewPane({
           <div className={styles.htmlFrame}>
             <iframe
               key={fileData.displayPath}
-              title={`Preview: ${fileData.displayPath}`}
+              title={t("inspector.preview.iframeTitle", { path: fileData.displayPath })}
               className={styles.htmlIframe}
               sandbox="allow-scripts allow-forms"
               srcDoc={fileData.content ?? ""}
