@@ -120,10 +120,12 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
         : undefined;
     const includeRunIndex = c.req.query("includeRunIndex") === "true" || runLimit !== undefined;
     const targetRunId = (c.req.query("targetRunId") ?? "").trim() || undefined;
+    const compactTools = c.req.query("fullTools") !== "true" && c.req.query("fullTools") !== "1";
     const task = ctx.controlPlane.getTask(c.req.param("id"), {
       runLimit,
       includeRunIndex,
       targetRunId,
+      compactTools,
     });
     return c.json({ task });
   });
@@ -140,7 +142,9 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
   });
 
   app.get("/api/tasks/:id/diff", async (c) => {
-    const diffs = await ctx.controlPlane.getTaskDiff(c.req.param("id"));
+    const rawIncludePatches = c.req.query("includePatches");
+    const includePatches = rawIncludePatches !== "false" && rawIncludePatches !== "0";
+    const diffs = await ctx.controlPlane.getTaskDiff(c.req.param("id"), { includePatches });
     return c.json({ diffs });
   });
 
@@ -297,16 +301,18 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
     const beforeRunId = c.req.query("beforeRunId");
     const upToRunId = c.req.query("upToRunId");
     const rawLimit = c.req.query("limit");
+    const compactTools = c.req.query("fullTools") !== "true" && c.req.query("fullTools") !== "1";
     if (beforeRunId || upToRunId || rawLimit !== undefined) {
       const parsedLimit = rawLimit !== undefined ? Number(rawLimit) : undefined;
       const page = ctx.controlPlane.listRunsPage(c.req.param("id"), {
         beforeRunId: beforeRunId || undefined,
         upToRunId: upToRunId || undefined,
         limit: parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+        compactTools,
       });
       return c.json(page);
     }
-    return c.json({ runs: ctx.controlPlane.listRuns(c.req.param("id")) });
+    return c.json({ runs: ctx.controlPlane.listRuns(c.req.param("id"), { compactTools }) });
   });
 
   app.post("/api/tasks/:id/runs", async (c) => {
@@ -402,6 +408,11 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
 
   app.get("/api/runs/:runId", (c) => {
     return c.json({ run: ctx.controlPlane.getRun(c.req.param("runId")) });
+  });
+
+  app.get("/api/runs/:runId/tools/:toolId", (c) => {
+    const tool = ctx.controlPlane.getRunToolCall(c.req.param("runId"), c.req.param("toolId"));
+    return c.json({ tool });
   });
 
   app.get("/api/runs/:runId/live", async (c) => {

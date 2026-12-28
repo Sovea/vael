@@ -72,10 +72,12 @@ import {
   groupReposForMachine,
   nodeHasCapability,
 } from "../lib/machines.js";
+import { describeDirectDisabledReason, resolveRepoMountPolicy } from "../lib/mount-policy.js";
 import type { PromptReferenceCatalog } from "../lib/prompt-tokens.js";
 import { resolveEffectiveDefaultBaseRef, useRepoRefs } from "../lib/repo-refs-cache.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { reviewNeedsDecision } from "../lib/reviews.js";
+import { useTaskDiffSummary } from "../lib/task-diff-cache.js";
 import {
   buildStableTimelineChunks,
   findChunkIdForItemKey,
@@ -109,7 +111,7 @@ import layout from "../styles/layout.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
-import { AlertDialog, Checkbox, toast, VAEL_SPRING_SNAPPY } from "../ui/index.js";
+import { AlertDialog, Checkbox, SegmentedControl, toast, VAEL_SPRING_SNAPPY } from "../ui/index.js";
 import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import {
   BranchFetchSwitch,
@@ -189,6 +191,7 @@ export function TaskDetailView({
   const profiles = useVaelStore((s) => s.profiles);
   const events = useVaelStore((s) => s.events);
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
+  const selectTask = useVaelStore((s) => s.selectTask);
   const upsertTaskDetail = useVaelStore((s) => s.upsertTaskDetail);
   const addOptimisticRun = useVaelStore((s) => s.addOptimisticRun);
   const confirmOptimisticRun = useVaelStore((s) => s.confirmOptimisticRun);
@@ -270,6 +273,7 @@ export function TaskDetailView({
   const [mountFetchRemote, setMountFetchRemote] = useState(settings.fetchRemoteOnMount);
   const [mountDialogPickerOpen, setMountDialogPickerOpen] = useState(false);
   const [mountDialogError, setMountDialogError] = useState<string | null>(null);
+  const [releasingDialogDirect, setReleasingDialogDirect] = useState(false);
   const [mountBusy, setMountBusy] = useState(false);
   const [mountingSlug, setMountingSlug] = useState<string | null>(null);
   const [unmountingSlug, setUnmountingSlug] = useState<string | null>(null);
@@ -425,10 +429,6 @@ export function TaskDetailView({
 
   const activeMounts = task.mounts.filter((m) => m.status === "mounted");
   const activeMountSlugs = useMemo(() => activeMounts.map((m) => m.mountSlug), [activeMounts]);
-  const [diffKnownPaths, setDiffKnownPaths] = useState<string[]>([]);
-  const [diffStatsBySlug, setDiffStatsBySlug] = useState<Map<string, AmbientRepoDiffStats>>(
-    () => new Map(),
-  );
   const [ambientPopoverOpen, setAmbientPopoverOpen] = useState(false);
 
   const runningWorkerBySlug = useMemo(() => {
@@ -445,42 +445,27 @@ export function TaskDetailView({
     return map;
   }, [task.runs]);
 
-  useEffect(() => {
-    if (activeMounts.length === 0 || task.updatedAt < 0) {
-      setDiffKnownPaths([]);
-      setDiffStatsBySlug(new Map());
-      return;
-    }
-    let active = true;
-    void vaelApi
-      .getTaskDiff(task.id)
-      .then((res) => {
-        if (!active) return;
-        const paths: string[] = [];
-        const stats = new Map<string, AmbientRepoDiffStats>();
-        for (const repo of res.diffs) {
-          stats.set(repo.mountSlug, {
-            additions: repo.totalAdditions,
-            deletions: repo.totalDeletions,
-            filesCount: repo.files.length,
-          });
-          for (const f of repo.files) {
-            paths.push(f.path, `repos/${repo.mountSlug}/${f.path}`);
-          }
-        }
-        setDiffKnownPaths(paths);
-        setDiffStatsBySlug(stats);
-      })
-      .catch(() => {
-        if (active) {
-          setDiffKnownPaths([]);
-          setDiffStatsBySlug(new Map());
-        }
+  const diffSummaries = useTaskDiffSummary(
+    task.id,
+    task.updatedAt,
+    activeMounts.length > 0 && task.updatedAt >= 0,
+  );
+
+  const { diffKnownPaths, diffStatsBySlug } = useMemo(() => {
+    const paths: string[] = [];
+    const stats = new Map<string, AmbientRepoDiffStats>();
+    for (const repo of diffSummaries) {
+      stats.set(repo.mountSlug, {
+        additions: repo.totalAdditions,
+        deletions: repo.totalDeletions,
+        filesCount: repo.files.length,
       });
-    return () => {
-      active = false;
-    };
-  }, [task.id, task.updatedAt, activeMounts.length]);
+      for (const f of repo.files) {
+        paths.push(f.path, `repos/${repo.mountSlug}/${f.path}`);
+      }
+    }
+    return { diffKnownPaths: paths, diffStatsBySlug: stats };
+  }, [diffSummaries]);
 
   const skillPathByNamespacedName = useMemo(() => {
     const map = new Map<string, string>();
@@ -528,6 +513,9 @@ export function TaskDetailView({
 
   const handleOpenToolOutputPreview = useCallback(
     (payload: {
+      runId?: string;
+      toolId?: string;
+      truncated?: boolean;
       toolName: string;
       status: "running" | "completed" | "failed";
       inputText: string | null;
@@ -598,22 +586,59 @@ export function TaskDetailView({
     ],
   );
   const isDialogRemoteUrl = /^(https?:\/\/|git@|ssh:\/\/|git:\/\/|file:\/\/)/i.test(repoRef.trim());
-  const dialogDirectSupported = nodeHasCapability(primaryNode, "mounts.direct.v1");
-  const canUseDirectInDialog = Boolean(
-    dialogDirectSupported &&
-      !isDialogRemoteUrl &&
-      (!matchedDialogClassification || matchedDialogClassification.availability === "local"),
+  const dialogMountPolicy = useMemo(
+    () =>
+      resolveRepoMountPolicy({
+        repo: matchedDialogRepo,
+        targetNode: primaryNode,
+        targetNodeId: primaryNodeId,
+        nodes,
+        tasks,
+        defaultMountMode: settings.defaultMountMode,
+        excludeTaskId: task.id,
+        isRemoteUrlInput: isDialogRemoteUrl,
+      }),
+    [
+      matchedDialogRepo,
+      primaryNode,
+      primaryNodeId,
+      nodes,
+      tasks,
+      settings.defaultMountMode,
+      task.id,
+      isDialogRemoteUrl,
+    ],
+  );
+  const canUseDirectInDialog = dialogMountPolicy.canUseDirect;
+  const dialogDirectDisabledExplanation = describeDirectDisabledReason(
+    dialogMountPolicy,
+    primaryNode?.name,
   );
   const isDialogRepoOtherLocalOnly = Boolean(
-    nodes.length >= 2 &&
-      primaryNode &&
-      matchedDialogClassification?.availability === "other_local_only",
+    nodes.length >= 2 && primaryNode && dialogMountPolicy.placement === "other_machine_only",
   );
   useEffect(() => {
     if (!canUseDirectInDialog && mountMode === "direct") {
       setMountMode("worktree");
     }
   }, [canUseDirectInDialog, mountMode]);
+
+  async function handleReleaseDialogDirectAndUseLocal() {
+    const occupying = dialogMountPolicy.occupyingDirect;
+    if (!occupying || releasingDialogDirect) return;
+    setReleasingDialogDirect(true);
+    setMountDialogError(null);
+    try {
+      await vaelApi.unmountRepo(occupying.task.id, occupying.mount.mountSlug);
+      await refreshTasks();
+      setMountMode("direct");
+      setMountDialogPickerOpen(false);
+    } catch (err) {
+      setMountDialogError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReleasingDialogDirect(false);
+    }
+  }
   const mountEvents = useMemo(
     () =>
       events.filter(
@@ -4580,7 +4605,9 @@ export function TaskDetailView({
         onOpenChange={(open) => {
           setMountOpen(open);
           if (open) {
-            setMountMode(dialogDirectSupported ? settings.defaultMountMode : "worktree");
+            setMountMode(
+              dialogMountPolicy.nodeSupportsDirect ? settings.defaultMountMode : "worktree",
+            );
             setMountFetchRemote(settings.fetchRemoteOnMount);
             setMountDialogError(null);
           } else {
@@ -4645,43 +4672,101 @@ export function TaskDetailView({
 
               <div className={ui.field}>
                 <span className={ui.fieldLabel}>Mount mode</span>
-                <div className={ui.row} style={{ gap: 6 }}>
-                  <button
-                    type="button"
-                    className={mountMode === "direct" ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
-                    disabled={!canUseDirectInDialog}
-                    title={
-                      !dialogDirectSupported
-                        ? `${primaryNode?.name ?? "This machine"} does not support direct local directory mounts`
-                        : isDialogRemoteUrl
-                          ? "Remote Git URLs must be mounted as an isolated worktree"
-                          : matchedDialogClassification &&
-                              matchedDialogClassification.availability !== "local"
-                            ? `No local checkout on ${primaryNode?.name ?? "this machine"}`
-                            : undefined
-                    }
-                    onClick={() => {
-                      setMountMode("direct");
+                <SegmentedControl<MountMode>
+                  value={mountMode}
+                  fullWidth
+                  onChange={(nextMode) => {
+                    setMountMode(nextMode);
+                    if (nextMode === "direct") {
                       setMountDialogPickerOpen(false);
-                    }}
+                    }
+                  }}
+                  options={[
+                    {
+                      value: "direct",
+                      label: "Local folder",
+                      icon: <FolderOpen size={13} />,
+                      disabled: !canUseDirectInDialog,
+                      title:
+                        dialogDirectDisabledExplanation ?? "Edit directly inside your local folder",
+                    },
+                    {
+                      value: "worktree",
+                      label: "Worktree",
+                      icon: <GitBranch size={13} />,
+                      disabled: isDialogRepoOtherLocalOnly,
+                      title: "Create an isolated Git worktree and task branch",
+                    },
+                  ]}
+                />
+                {mountMode === "direct" ? (
+                  <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.4 }}>
+                    Edits your local folder directly on its active branch. Closing or killing the
+                    task never deletes local files or branches.
+                  </span>
+                ) : !canUseDirectInDialog && dialogDirectDisabledExplanation ? (
+                  <div
+                    className={ws.mountModeCalloutCard}
+                    data-tone={
+                      dialogMountPolicy.directDisabledReason === "occupied_by_task"
+                        ? "lock"
+                        : isDialogRepoOtherLocalOnly
+                          ? "error"
+                          : "default"
+                    }
                   >
-                    <FolderOpen size={13} /> Local directory
-                  </button>
-                  <button
-                    type="button"
-                    className={mountMode === "worktree" ? `${ui.btn} ${ui.btnPrimary}` : ui.btn}
-                    onClick={() => setMountMode("worktree")}
-                  >
-                    <GitBranch size={13} /> Isolated worktree
-                  </button>
-                </div>
-                <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.4 }}>
-                  {mountMode === "direct"
-                    ? "Edits happen directly inside your local checkout on its current branch. Closing or killing the task never deletes local files or branches."
-                    : matchedDialogClassification?.availability === "remote_clone" && primaryNode
-                      ? `No local checkout on ${primaryNode.name} — will clone from remote into an isolated Git worktree.`
-                      : "Creates an isolated Git worktree and task branch so parallel tasks never collide."}
-                </span>
+                    <span>{dialogDirectDisabledExplanation}</span>
+                    {dialogMountPolicy.directDisabledReason === "occupied_by_task" &&
+                      dialogMountPolicy.occupyingDirect && (
+                        <>
+                          <div className={ws.directLockTaskRow}>
+                            <span className={ws.directLockTaskName}>
+                              {dialogMountPolicy.occupyingDirect.task.title}
+                            </span>
+                            <span
+                              className={ws.directLockTaskState}
+                              data-running={
+                                dialogMountPolicy.occupyingDirect.isRunning ? "true" : "false"
+                              }
+                            >
+                              {dialogMountPolicy.occupyingDirect.isRunning ? "Running" : "Idle"}
+                            </span>
+                          </div>
+                          <div className={ws.mountModeActions}>
+                            <button
+                              type="button"
+                              className={ui.btn}
+                              style={{ padding: "4px 9px", fontSize: 11.5 }}
+                              onClick={() => {
+                                setMountOpen(false);
+                                if (dialogMountPolicy.occupyingDirect) {
+                                  selectTask(dialogMountPolicy.occupyingDirect.task.id);
+                                }
+                              }}
+                            >
+                              Open task
+                            </button>
+                            {!dialogMountPolicy.occupyingDirect.isRunning && (
+                              <button
+                                type="button"
+                                className={`${ui.btn} ${ui.btnPrimary}`}
+                                style={{ padding: "4px 9px", fontSize: 11.5 }}
+                                disabled={releasingDialogDirect}
+                                onClick={() => void handleReleaseDialogDirectAndUseLocal()}
+                              >
+                                {releasingDialogDirect ? "Releasing…" : "Release & use local"}
+                              </button>
+                            )}
+                          </div>
+                        </>
+                      )}
+                  </div>
+                ) : (
+                  <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.4 }}>
+                    Creates an isolated Git worktree and task branch so parallel tasks never
+                    collide.
+                  </span>
+                )}
               </div>
 
               {mountMode === "worktree" && !isDialogRepoOtherLocalOnly && (

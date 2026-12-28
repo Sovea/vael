@@ -66,6 +66,7 @@ import type {
   RunLiveSnapshot,
   RunRecord,
   RunRewindPreview,
+  RunToolCallRecord,
   SeekCounselInput,
   StartAgentAuthInput,
   SteerTaskInput,
@@ -1029,6 +1030,7 @@ export const vaelApi = {
   browseDirectory: (input?: { nodeId?: string; path?: string; showHidden?: boolean }) =>
     apiFetch<BrowseDirectoryResult>("POST", "/api/fs/browse", input ?? {}),
   registerRepo: (input: {
+    repoId?: string;
     localPath?: string;
     remoteUrl?: string;
     slug?: string;
@@ -1078,7 +1080,12 @@ export const vaelApi = {
     ),
   getTask: (
     taskId: string,
-    options?: { runLimit?: number; includeRunIndex?: boolean; targetRunId?: string },
+    options?: {
+      runLimit?: number;
+      includeRunIndex?: boolean;
+      targetRunId?: string;
+      signal?: AbortSignal;
+    },
   ) => {
     const params = new URLSearchParams();
     if (options?.runLimit !== undefined) params.set("runLimit", String(options.runLimit));
@@ -1088,6 +1095,8 @@ export const vaelApi = {
     return apiFetch<{ task: TaskDetail }>(
       "GET",
       `/api/tasks/${encodeURIComponent(taskId)}${qs ? `?${qs}` : ""}`,
+      undefined,
+      options?.signal ? { signal: options.signal } : undefined,
     );
   },
   listTaskRunsPage: (
@@ -1104,8 +1113,19 @@ export const vaelApi = {
       `/api/tasks/${encodeURIComponent(taskId)}/runs${qs ? `?${qs}` : ""}`,
     );
   },
-  getTaskDiff: (taskId: string) =>
-    apiFetch<{ diffs: TaskRepoDiff[] }>("GET", `/api/tasks/${encodeURIComponent(taskId)}/diff`),
+  getTaskDiff: (taskId: string, options?: { includePatches?: boolean; signal?: AbortSignal }) => {
+    const params = new URLSearchParams();
+    if (options?.includePatches === false) {
+      params.set("includePatches", "false");
+    }
+    const qs = params.toString();
+    return apiFetch<{ diffs: TaskRepoDiff[] }>(
+      "GET",
+      `/api/tasks/${encodeURIComponent(taskId)}/diff${qs ? `?${qs}` : ""}`,
+      undefined,
+      options?.signal ? { signal: options.signal } : undefined,
+    );
+  },
   listTaskFiles: (
     taskId: string,
     input?: { relativeDir?: string; showHidden?: boolean; nodeId?: string },
@@ -1145,10 +1165,12 @@ export const vaelApi = {
       "DELETE",
       `/api/tasks/${encodeURIComponent(taskId)}/terminals/${encodeURIComponent(sessionId)}`,
     ),
-  getTaskGitStatus: (taskId: string) =>
+  getTaskGitStatus: (taskId: string, options?: { signal?: AbortSignal }) =>
     apiFetch<{ statuses: MountGitStatus[] }>(
       "GET",
       `/api/tasks/${encodeURIComponent(taskId)}/git-status`,
+      undefined,
+      options?.signal ? { signal: options.signal } : undefined,
     ),
   listPendingPermissions: (taskId?: string) =>
     apiFetch<{ permissions: PendingPermissionRequest[] }>(
@@ -1473,6 +1495,13 @@ export const vaelApi = {
 
   getRun: (runId: string) =>
     apiFetch<{ run: RunRecord }>("GET", `/api/runs/${encodeURIComponent(runId)}`),
+  getRunToolCall: (runId: string, toolId: string, options?: { signal?: AbortSignal }) =>
+    apiFetch<{ tool: RunToolCallRecord }>(
+      "GET",
+      `/api/runs/${encodeURIComponent(runId)}/tools/${encodeURIComponent(toolId)}`,
+      undefined,
+      options?.signal ? { signal: options.signal } : undefined,
+    ),
   getRunLiveSnapshot: (runId: string) =>
     apiFetch<{ snapshot: RunLiveSnapshot }>("GET", `/api/runs/${encodeURIComponent(runId)}/live`),
 
@@ -1480,13 +1509,18 @@ export const vaelApi = {
     sinceSeq = 0,
     taskId?: string,
     limit = 1000,
-    opts?: { runId?: string; tail?: boolean },
+    opts?: { runId?: string; tail?: boolean; signal?: AbortSignal },
   ) => {
     const params = new URLSearchParams({ sinceSeq: String(sinceSeq), limit: String(limit) });
     if (taskId) params.set("taskId", taskId);
     if (opts?.runId) params.set("runId", opts.runId);
     if (opts?.tail) params.set("tail", "true");
-    return apiFetch<{ events: VaelEvent[] }>("GET", `/api/events?${params.toString()}`);
+    return apiFetch<{ events: VaelEvent[] }>(
+      "GET",
+      `/api/events?${params.toString()}`,
+      undefined,
+      opts?.signal ? { signal: opts.signal } : undefined,
+    );
   },
 
   // --- Hub Migration & Seamless Handoff ---

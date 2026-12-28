@@ -437,6 +437,9 @@ export function RunTranscriptTimeline({
   baseDir?: string;
   onOpenFile?: (ref: ParsedFileReference) => void;
   onOpenToolOutput?: (payload: {
+    runId?: string;
+    toolId?: string;
+    truncated?: boolean;
     toolName: string;
     status: "running" | "completed" | "failed";
     inputText: string | null;
@@ -576,6 +579,9 @@ export const RunTurn = memo(function RunTurn({
   onUndoRewind: (rewindId: string) => Promise<void>;
   onOpenFile: (ref: ParsedFileReference) => void;
   onOpenToolOutput: (payload: {
+    runId?: string;
+    toolId?: string;
+    truncated?: boolean;
     toolName: string;
     status: "running" | "completed" | "failed";
     inputText: string | null;

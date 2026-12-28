@@ -439,13 +439,15 @@ export class BotService extends ControlPlaneService {
         SELECT t.id, t.client_id AS clientId, t.actor_id AS actorId,
                original.prompt, original.created_at AS createdAt, latest.status,
                latest.ended_at AS endedAt,
-               CASE WHEN latest.status = 'completed' THEN latest.transcript_json END AS transcript
+               CASE WHEN latest.status = 'completed'
+                    THEN COALESCE(stored.transcript_json, latest.transcript_json) END AS transcript
         FROM leads
         JOIN integration_turns t ON t.id = leads.turn_id AND t.task_id = @taskId
         JOIN events started ON started.seq = leads.first_seq AND started.run_id = t.first_run_id
         JOIN runs original ON original.id = started.run_id AND original.trigger_kind = 'user'
         JOIN events last ON last.seq = leads.last_seq
         JOIN runs latest ON latest.id = last.run_id
+        LEFT JOIN run_transcripts stored ON stored.run_id = latest.id
         ORDER BY leads.first_seq
       `)
       .iterate({ taskId });

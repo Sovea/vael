@@ -132,6 +132,9 @@ export type InspectorPreviewPayload =
   | {
       kind: "tool_output";
       taskId: string;
+      runId?: string;
+      toolId?: string;
+      truncated?: boolean;
       toolName: string;
       status: "running" | "completed" | "failed";
       inputText: string | null;
@@ -508,8 +511,24 @@ const TASK_TAIL_EVENTS_LIMIT = 500;
 const RUN_EVENTS_PAGE_SIZE = 2000;
 const RUN_EVENTS_MAX_PAGES = 5;
 
+interface InFlightTaskHydration {
+  taskId: string;
+  key: string;
+  priority: "navigation" | "prefetch";
+  controller: AbortController;
+  promise: Promise<void>;
+}
+
 const inFlightRunEventLoads = new Set<string>();
-const inFlightTaskHydrations = new Map<string, Promise<void>>();
+const inFlightTaskHydrations = new Map<string, InFlightTaskHydration>();
+
+function abortHydrations(predicate: (entry: InFlightTaskHydration) => boolean): void {
+  for (const [key, entry] of inFlightTaskHydrations.entries()) {
+    if (!predicate(entry)) continue;
+    inFlightTaskHydrations.delete(key);
+    entry.controller.abort();
+  }
+}
 
 const RUN_SETTLED_EVENT_TYPES = new Set([
   "run.completed",
@@ -693,9 +712,14 @@ interface VaelStoreState {
   signOutHub: () => void;
   hydrateTask: (
     taskId: string,
-    options?: { force?: boolean; targetRunId?: string | null },
+    options?: {
+      force?: boolean;
+      targetRunId?: string | null;
+      priority?: "navigation" | "prefetch";
+    },
   ) => Promise<void>;
   prefetchTask: (taskId: string) => void;
+  cancelPrefetch: (taskId: string) => void;
   loadTaskDetail: (
     taskId: string,
     options?: { force?: boolean; targetRunId?: string | null },
@@ -1392,10 +1416,11 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
       // Critical path: minimal lightweight payload for instant first paint (no 1MB global event dump),
       // including fast SQLite layout metadata so header/counsel/profile labels never shift after paint.
+      // `listAgents(false)` is hydrated in the background so cold-start registry fetches never stall first paint.
       const bootstrapFetchStartedAt = Date.now();
+      const agentsHydrationPromise = vaelApi.listAgents(false).catch(() => null);
       const [
         tasksRes,
-        agentsRes,
         nodesRes,
         settingsRes,
         reposRes,
@@ -1405,7 +1430,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         preloadedEventsRes,
       ] = await Promise.all([
         vaelApi.listTasks({ summary: true }),
-        vaelApi.listAgents(false),
         vaelApi.listNodes(),
         vaelApi.getSettings().catch(() => null),
         vaelApi.listRepos().catch(() => null),
@@ -1511,9 +1535,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       );
 
       const defaultOnlineNodeId = resolveDefaultOnlineNodeId(nodesRes.nodes);
-      const initialAgentsByNode: Record<string, AgentCatalogEntry[]> = defaultOnlineNodeId
-        ? { [defaultOnlineNodeId]: agentsRes.agents }
-        : {};
 
       const prevState = get();
       const mergedInitialEvents = preloadedEvents
@@ -1529,8 +1550,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       set({
         tasks: hydratedTasks,
         hasBotConnections: !!tasksRes.hasBotConnections,
-        agents: agentsRes.agents,
-        agentsByNode: initialAgentsByNode,
         nodes: nodesRes.nodes,
         settings: settingsRes?.settings ?? prevState.settings,
         repos: reposRes?.repos ?? prevState.repos,
@@ -1548,6 +1567,17 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         errorBanner: null,
       });
       syncAppBadge(hydratedTasks);
+
+      // Hydrate default-node agent catalog non-blockingly so slow registry refreshes never stall first paint.
+      void agentsHydrationPromise.then((agentsRes) => {
+        if (!agentsRes) return;
+        set((s) => ({
+          agents: agentsRes.agents,
+          agentsByNode: defaultOnlineNodeId
+            ? { ...s.agentsByNode, [defaultOnlineNodeId]: agentsRes.agents }
+            : s.agentsByNode,
+        }));
+      });
 
       // Silently hydrate per-node agent catalogs for other online machines so Draft switching is instant
       for (const n of nodesRes.nodes) {
@@ -1667,6 +1697,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   async hydrateTask(taskId, options) {
     if (isOptimisticTaskId(taskId)) return;
+    const priority = options?.priority ?? "navigation";
     const targetRunId = options?.targetRunId?.trim() || undefined;
     const state = get();
     const existing = state.tasks.find((t) => t.id === taskId);
@@ -1678,8 +1709,28 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     if (!needDetail && !needEvents) return;
 
     const inflightKey = `${taskId}::${targetRunId ?? ""}`;
-    const existingInflight = !options?.force ? inFlightTaskHydrations.get(inflightKey) : undefined;
-    if (existingInflight) return existingInflight;
+    const existingInflight = inFlightTaskHydrations.get(inflightKey);
+
+    if (priority === "navigation") {
+      // High-priority navigation aborts speculative prefetches and superseded navigations for
+      // other tasks immediately so the active task never stalls behind background traffic.
+      abortHydrations((entry) => entry.taskId !== taskId);
+      if (existingInflight && !options?.force) {
+        // Promote an in-flight prefetch for the clicked task instead of aborting and restarting it.
+        existingInflight.priority = "navigation";
+        return existingInflight.promise;
+      }
+      if (existingInflight && options?.force) {
+        inFlightTaskHydrations.delete(inflightKey);
+        existingInflight.controller.abort();
+      }
+    } else {
+      // Speculative prefetch: allow at most 1 in-flight prefetch at a time and never preempt navigation.
+      if (existingInflight) {
+        return existingInflight.promise;
+      }
+      abortHydrations((entry) => entry.priority === "prefetch" && entry.taskId !== taskId);
+    }
 
     if (options?.force && state.taskDetailErrors[taskId]) {
       set((s) => {
@@ -1690,6 +1741,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       });
     }
 
+    const controller = new AbortController();
     const job = (async () => {
       const latestState = get();
       const currentTask = latestState.tasks.find((t) => t.id === taskId);
@@ -1708,17 +1760,32 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                 runLimit,
                 includeRunIndex: true,
                 ...(targetRunId ? { targetRunId } : {}),
+                signal: controller.signal,
               })
               .then((res) => ({ ok: true as const, task: res.task }))
-              .catch((err: unknown) => ({
-                ok: false as const,
-                error: err instanceof Error ? err.message : String(err),
-              }))
+              .catch((err: unknown) => {
+                if (controller.signal.aborted) {
+                  return null;
+                }
+                return {
+                  ok: false as const,
+                  error: err instanceof Error ? err.message : String(err),
+                };
+              })
           : Promise.resolve(null),
         needEvents
-          ? vaelApi.listEvents(0, taskId, TASK_TAIL_EVENTS_LIMIT, { tail: true }).catch(() => null)
+          ? vaelApi
+              .listEvents(0, taskId, TASK_TAIL_EVENTS_LIMIT, {
+                tail: true,
+                signal: controller.signal,
+              })
+              .catch(() => null)
           : Promise.resolve(null),
       ]);
+
+      if (controller.signal.aborted) {
+        return;
+      }
 
       // Commit detail and tail events in a single atomic state update so the timeline
       // never flashes summary-only runs or intermediate event-less renders.
@@ -1786,11 +1853,18 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       }
     })();
 
-    inFlightTaskHydrations.set(inflightKey, job);
+    const entry: InFlightTaskHydration = {
+      taskId,
+      key: inflightKey,
+      priority,
+      controller,
+      promise: job,
+    };
+    inFlightTaskHydrations.set(inflightKey, entry);
     try {
       await job;
     } finally {
-      if (inFlightTaskHydrations.get(inflightKey) === job) {
+      if (inFlightTaskHydrations.get(inflightKey) === entry) {
         inFlightTaskHydrations.delete(inflightKey);
       }
     }
@@ -1802,7 +1876,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     if (state.loadedTaskDetails[taskId] === true && state.loadedTaskEvents[taskId] === true) {
       return;
     }
-    void state.hydrateTask(taskId);
+    void state.hydrateTask(taskId, { priority: "prefetch" });
+  },
+
+  cancelPrefetch(taskId) {
+    if (!taskId) return;
+    abortHydrations((entry) => entry.taskId === taskId && entry.priority === "prefetch");
   },
 
   async loadTaskDetail(taskId, options) {

@@ -70,6 +70,43 @@ const MAX_ASSISTANT_CHARS = 200_000;
 const MAX_THOUGHT_CHARS = 100_000;
 const MAX_TOOLS = 200;
 const MAX_BLOCKS = 400;
+/** Hard defensive ceiling per tool input/output persisted in SQLite to prevent runaway stdout OOMs. */
+const MAX_STORED_TOOL_PAYLOAD_CHARS = 512_000;
+/** Default inline preview cap for tool inputs/outputs in multi-run task detail responses. */
+export const DEFAULT_COMPACT_TOOL_PAYLOAD_CHARS = 4_000;
+
+function capToolPayloadValue(
+  value: unknown,
+  maxChars: number,
+): { value: unknown; truncated: boolean; totalChars?: number } {
+  if (value === undefined || value === null) {
+    return { value, truncated: false };
+  }
+  if (typeof value === "string") {
+    if (value.length <= maxChars) {
+      return { value, truncated: false };
+    }
+    return {
+      value: value.slice(0, maxChars),
+      truncated: true,
+      totalChars: value.length,
+    };
+  }
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(value);
+  } catch {
+    return { value, truncated: false };
+  }
+  if (serialized.length <= maxChars) {
+    return { value, truncated: false };
+  }
+  return {
+    value: serialized.slice(0, maxChars),
+    truncated: true,
+    totalChars: serialized.length,
+  };
+}
 
 /**
  * Incrementally reduces a chronological run event stream into ordered transcript blocks
@@ -162,12 +199,19 @@ export class TranscriptAccumulator {
     input?: unknown,
     meta?: { toolKind?: string; ts?: number },
   ): void {
+    const normalizedInput = capToolPayloadValue(input, MAX_STORED_TOOL_PAYLOAD_CHARS);
     const id = toolCallId || `tool_${this.toolMap.size + 1}`;
     const existing = this.toolMap.get(id);
     if (existing) {
       if (name) existing.name = name;
       if (meta?.toolKind) existing.kind = meta.toolKind;
-      if (input !== undefined) existing.input = input;
+      if (input !== undefined) {
+        existing.input = normalizedInput.value;
+        if (normalizedInput.truncated) {
+          existing.inputTruncated = true;
+          existing.inputTotalChars = normalizedInput.totalChars;
+        }
+      }
       if (existing.startedAt === undefined && typeof meta?.ts === "number") {
         existing.startedAt = meta.ts;
       }
@@ -182,7 +226,10 @@ export class TranscriptAccumulator {
       name: name || id,
       status: "running",
       ...(meta?.toolKind ? { kind: meta.toolKind } : {}),
-      input,
+      input: normalizedInput.value,
+      ...(normalizedInput.truncated
+        ? { inputTruncated: true, inputTotalChars: normalizedInput.totalChars }
+        : {}),
       ...(typeof meta?.ts === "number" ? { startedAt: meta.ts } : {}),
     };
     this.toolMap.set(id, tool);
@@ -197,10 +244,15 @@ export class TranscriptAccumulator {
     meta?: { ts?: number },
   ): void {
     if (!toolCallId) return;
+    const normalizedOutput = capToolPayloadValue(output, MAX_STORED_TOOL_PAYLOAD_CHARS);
     const existing = this.toolMap.get(toolCallId);
     if (existing) {
       existing.status = status;
-      existing.output = output;
+      existing.output = normalizedOutput.value;
+      if (normalizedOutput.truncated) {
+        existing.outputTruncated = true;
+        existing.outputTotalChars = normalizedOutput.totalChars;
+      }
       this.lastToolBoundary = this.blocks.length;
       if (typeof meta?.ts === "number") existing.endedAt = meta.ts;
       return;
@@ -209,7 +261,10 @@ export class TranscriptAccumulator {
       id: toolCallId,
       name: toolCallId,
       status,
-      output,
+      output: normalizedOutput.value,
+      ...(normalizedOutput.truncated
+        ? { outputTruncated: true, outputTotalChars: normalizedOutput.totalChars }
+        : {}),
       ...(typeof meta?.ts === "number" ? { endedAt: meta.ts } : {}),
     };
     this.toolMap.set(toolCallId, tool);
@@ -378,4 +433,147 @@ export function getTranscriptBlocks(
     fallback.push({ kind: "text", text });
   }
   return fallback;
+}
+
+/**
+ * Returns the canonical list of tool calls in a transcript, falling back to tool blocks if
+ * `transcript.tools` is empty.
+ */
+export function getTranscriptTools(
+  transcript: RunTranscript | null | undefined,
+): RunToolCallRecord[] {
+  if (!transcript) return [];
+  if (Array.isArray(transcript.tools) && transcript.tools.length > 0) {
+    return transcript.tools;
+  }
+  const fromBlocks: RunToolCallRecord[] = [];
+  for (const block of transcript.blocks ?? []) {
+    if (block.kind === "tool") {
+      fromBlocks.push(block.tool);
+    }
+  }
+  return fromBlocks;
+}
+
+/**
+ * Serializes a `RunTranscript` for SQLite storage using the single canonical `RunTranscript`
+ * schema with `blocks` as the source of truth, omitting the redundant flat `tools` array
+ * (which is derived directly from `blocks` on read).
+ */
+export function serializeTranscriptForStorage(transcript: RunTranscript): string {
+  const blocks = getTranscriptBlocks(transcript);
+  return JSON.stringify({
+    assistantText: transcript.assistantText ?? "",
+    thoughtText: transcript.thoughtText ?? "",
+    ...(blocks.length > 0 ? { blocks } : {}),
+    lastToolBoundary: transcript.lastToolBoundary,
+    integrationReply: transcript.integrationReply,
+  });
+}
+
+/**
+ * Parses persisted `RunTranscript` JSON and populates `tools` in memory by referencing the
+ * tool objects inside `blocks` (zero object duplication, single canonical schema).
+ */
+export function parseStoredTranscript(raw: string | null | undefined): RunTranscript | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const rec = parsed as Partial<RunTranscript>;
+
+  const assistantText = typeof rec.assistantText === "string" ? rec.assistantText : "";
+  const thoughtText = typeof rec.thoughtText === "string" ? rec.thoughtText : "";
+  const blocks = getTranscriptBlocks(rec as RunTranscript);
+
+  // Derive `tools` directly from `blocks` (preserving object references in memory);
+  // fall back to any explicit `tools` entries only if `blocks` had none.
+  const toolsFromBlocks: RunToolCallRecord[] = [];
+  for (const block of blocks) {
+    if (block.kind === "tool") {
+      toolsFromBlocks.push(block.tool);
+    }
+  }
+  const tools =
+    toolsFromBlocks.length > 0
+      ? toolsFromBlocks
+      : Array.isArray(rec.tools)
+        ? rec.tools.filter(
+            (t): t is RunToolCallRecord =>
+              Boolean(t) && typeof t === "object" && typeof t.id === "string",
+          )
+        : [];
+
+  return {
+    assistantText,
+    thoughtText,
+    tools,
+    ...(blocks.length > 0 ? { blocks } : rec.blocks ? { blocks: [] } : {}),
+    // Tool completion can update a block in place, and a reply can exceed the block window.
+    ...(typeof rec.lastToolBoundary === "number" &&
+      Number.isSafeInteger(rec.lastToolBoundary) &&
+      rec.lastToolBoundary >= 0 && { lastToolBoundary: rec.lastToolBoundary }),
+    ...(typeof rec.integrationReply === "string" && { integrationReply: rec.integrationReply }),
+  };
+}
+
+function compactToolRecord(tool: RunToolCallRecord, maxToolChars: number): RunToolCallRecord {
+  const inputCapped = capToolPayloadValue(tool.input, maxToolChars);
+  const outputCapped = capToolPayloadValue(tool.output, maxToolChars);
+  if (!inputCapped.truncated && !outputCapped.truncated) {
+    return tool;
+  }
+  return {
+    ...tool,
+    input: inputCapped.value,
+    output: outputCapped.value,
+    ...(inputCapped.truncated
+      ? {
+          inputTruncated: true,
+          inputTotalChars: tool.inputTotalChars ?? inputCapped.totalChars,
+        }
+      : {}),
+    ...(outputCapped.truncated
+      ? {
+          outputTruncated: true,
+          outputTotalChars: tool.outputTotalChars ?? outputCapped.totalChars,
+        }
+      : {}),
+  };
+}
+
+/**
+ * Returns a wire-lightweight projection of a `RunTranscript` for task detail/list responses by
+ * truncating oversized tool inputs/outputs to `maxToolChars` while marking `inputTruncated` /
+ * `outputTruncated` so clients can lazy-load full payloads on demand.
+ */
+export function compactTranscriptForResponse(
+  transcript: RunTranscript,
+  maxToolChars = DEFAULT_COMPACT_TOOL_PAYLOAD_CHARS,
+): RunTranscript {
+  const compactedById = new Map<string, RunToolCallRecord>();
+  const compactedTools = (transcript.tools ?? []).map((t) => {
+    const compacted = compactToolRecord(t, maxToolChars);
+    compactedById.set(t.id, compacted);
+    return compacted;
+  });
+
+  const compactedBlocks = transcript.blocks?.map((block): RunTranscriptBlock => {
+    if (block.kind !== "tool") return block;
+    const cached = compactedById.get(block.tool.id);
+    if (cached) return { kind: "tool", tool: cached };
+    const compacted = compactToolRecord(block.tool, maxToolChars);
+    compactedById.set(block.tool.id, compacted);
+    return { kind: "tool", tool: compacted };
+  });
+
+  return {
+    ...transcript,
+    tools: compactedTools,
+    ...(compactedBlocks ? { blocks: compactedBlocks } : {}),
+  };
 }

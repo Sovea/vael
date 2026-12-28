@@ -1,4 +1,4 @@
-import { mcpToolName, type TaskDetail, type TaskRepoDiff } from "@vael/shared";
+import { mcpToolName, type TaskDetail } from "@vael/shared";
 import {
   Activity,
   ArrowLeft,
@@ -24,6 +24,7 @@ import {
   shouldCloseInspectorAfterTabClose,
 } from "../lib/inspector-tabs.js";
 import { getMachineBeaconState } from "../lib/machines.js";
+import { useTaskDiffSummary } from "../lib/task-diff-cache.js";
 import { useViewport } from "../lib/viewport.js";
 import {
   type InspectorPreviewPayload,
@@ -124,23 +125,12 @@ export function TaskInspectorDrawer({
   const tabIndicatorId = useId();
   const [unmountingSlug, setUnmountingSlug] = useState<string | null>(null);
   const [unmountError, setUnmountError] = useState<string | null>(null);
-  const [taskDiffs, setTaskDiffs] = useState<TaskRepoDiff[]>([]);
-
-  useEffect(() => {
-    if (task.updatedAt < 0) return;
-    let active = true;
-    void vaelApi
-      .getTaskDiff(task.id)
-      .then((res) => {
-        if (active) setTaskDiffs(res.diffs);
-      })
-      .catch(() => {
-        if (active) setTaskDiffs([]);
-      });
-    return () => {
-      active = false;
-    };
-  }, [task.id, task.updatedAt]);
+  const activeMounts = task.mounts.filter((m) => m.status === "mounted");
+  const taskDiffs = useTaskDiffSummary(
+    task.id,
+    task.updatedAt,
+    activeMounts.length > 0 && task.updatedAt >= 0,
+  );
 
   function openFileInPreview(
     ref: { path: string; startLine?: number; endLine?: number },
@@ -200,7 +190,6 @@ export function TaskInspectorDrawer({
   }
 
   const isClosed = task.status === "completed" || task.status === "killed";
-  const activeMounts = task.mounts.filter((m) => m.status === "mounted");
   const taskEvents = events
     .filter((e) => e.taskId === task.id && e.type !== "run.delta")
     .slice(-80)

@@ -26,6 +26,7 @@ import {
   IntegrationReceiptSchema,
   type TaskDetail,
   TaskDetailSchema,
+  TranscriptAccumulator,
 } from "@vael/shared";
 import { botActor, botInstallation } from "@vael/shared/bot-identity";
 import Database from "better-sqlite3";
@@ -478,6 +479,34 @@ describe("Managed bot connections", () => {
     }
     expect((await act({ action: "disconnect" })).status).toBe(200);
     expect(cp.getTask(historical.taskId).botOrigin).toEqual(expected);
+  });
+
+  it("keeps the same final reply before and after moving a legacy transcript out of the run row", async () => {
+    registerMock();
+    await paired();
+    const { taskId, run } = await submit("Check logs");
+    const legacy = new TranscriptAccumulator();
+    legacy.pushToolUse("logs", "read");
+    legacy.pushDelta("assistant", "Still checking");
+    legacy.pushToolResult("logs", "completed", "private logs");
+    legacy.pushDelta("assistant", "All clear");
+    cp.sqlite.prepare("DELETE FROM run_transcripts WHERE run_id = ?").run(run.id);
+    cp.sqlite
+      .prepare("UPDATE runs SET transcript_json = ? WHERE id = ?")
+      .run(JSON.stringify(legacy.toTranscript()), run.id);
+    const expected = { turns: [{ prompt: "Check logs", reply: "All clear" }] };
+    expect(await (await request(turnsUrl(taskId))).json()).toMatchObject(expected);
+
+    cp.sqlite.exec(`
+      DROP TABLE run_transcripts;
+      DELETE FROM _vael_migrations WHERE id = '202612280530_add_run_transcripts_table';
+    `);
+    cp.stop();
+    start();
+    expect(cp.sqlite.prepare("SELECT transcript_json FROM runs WHERE id = ?").get(run.id)).toEqual({
+      transcript_json: null,
+    });
+    expect(await (await request(turnsUrl(taskId))).json()).toMatchObject(expected);
   });
 
   it("projects only original prompts and final lead replies for this task across decision resumes", async () => {

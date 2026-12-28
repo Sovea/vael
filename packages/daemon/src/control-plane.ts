@@ -689,6 +689,7 @@ export class VaelControlPlane {
       includeRunIndex?: boolean;
       summary?: boolean;
       targetRunId?: string;
+      compactTools?: boolean;
     },
   ): TaskDetail {
     return this.services.tasks.getTask(taskId, options);
@@ -795,8 +796,8 @@ export class VaelControlPlane {
     return this.services.tasks.retargetTaskMount(taskId, mountSlug, input);
   }
 
-  getTaskDiff(taskId: string): Promise<TaskRepoDiff[]> {
-    return this.services.tasks.getTaskDiff(taskId);
+  getTaskDiff(taskId: string, options?: { includePatches?: boolean }): Promise<TaskRepoDiff[]> {
+    return this.services.tasks.getTaskDiff(taskId, options);
   }
 
   getTaskGitStatus(taskId: string): Promise<MountGitStatus[]> {
@@ -1087,6 +1088,10 @@ export class VaelControlPlane {
     return this.services.runs.getRun(runId);
   }
 
+  getRunToolCall(runId: string, toolId: string) {
+    return this.services.runs.getRunToolCall(runId, toolId);
+  }
+
   getRunLiveSnapshot(runId: string): Promise<RunLiveSnapshot> {
     return this.services.runs.getRunLiveSnapshot(runId);
   }
@@ -1112,8 +1117,8 @@ export class VaelControlPlane {
     return snapshot.task || snapshot.run ? snapshot : undefined;
   }
 
-  listRuns(taskId: string): RunRecord[] {
-    return this.services.runs.listRuns(taskId);
+  listRuns(taskId: string, options?: { compactTools?: boolean }): RunRecord[] {
+    return this.services.runs.listRuns(taskId, options);
   }
 
   listRunsPage(
@@ -1122,6 +1127,7 @@ export class VaelControlPlane {
       beforeRunId?: string;
       upToRunId?: string;
       limit?: number;
+      compactTools?: boolean;
     },
   ): {
     runs: RunRecord[];

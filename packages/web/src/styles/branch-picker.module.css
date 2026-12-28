@@ -3,6 +3,8 @@
 .panel {
   width: 344px;
   max-width: min(380px, calc(100vw - 24px));
+  min-height: 0;
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   background: var(--bg-surface);

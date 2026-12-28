@@ -2,13 +2,14 @@ import type { NodeExecutor, RunStatus, TaskStatus, VaelEvent } from "@vael/share
 import { BRAND, readBrandEnv, VaelError } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
 import type Database from "better-sqlite3";
-import { and, asc, desc, eq, gt } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray } from "drizzle-orm";
 import pino, { type Logger } from "pino";
 import {
   events,
   openVaelDatabase,
   runJournal,
   runs,
+  runTranscripts,
   tasks,
   type VaelDatabaseHandle,
   type VaelDrizzleDb,
@@ -134,6 +135,54 @@ export class ControlPlaneContext {
   }
 
   /**
+   * Reads a single run's persisted transcript JSON from the cold `run_transcripts` table,
+   * falling back to legacy inline `runs.transcript_json` for backward compatibility.
+   */
+  getRunTranscriptJson(runId: string, legacyInline?: string | null): string | null {
+    const row = this.db
+      .select({ transcriptJson: runTranscripts.transcriptJson })
+      .from(runTranscripts)
+      .where(eq(runTranscripts.runId, runId))
+      .get();
+    return row?.transcriptJson ?? legacyInline ?? null;
+  }
+
+  /**
+   * Batch-loads persisted transcript JSON for a page of runs in a single `IN (...)` query,
+   * falling back to legacy inline `runs.transcript_json` when present.
+   */
+  getRunTranscriptJsonMap(
+    runRows: ReadonlyArray<{ id: string; transcriptJson?: string | null }>,
+  ): Map<string, string> {
+    const result = new Map<string, string>();
+    if (runRows.length === 0) return result;
+
+    const ids = [...new Set(runRows.map((r) => r.id))];
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + CHUNK_SIZE);
+      const found = this.db
+        .select({
+          runId: runTranscripts.runId,
+          transcriptJson: runTranscripts.transcriptJson,
+        })
+        .from(runTranscripts)
+        .where(inArray(runTranscripts.runId, chunk))
+        .all();
+      for (const row of found) {
+        result.set(row.runId, row.transcriptJson);
+      }
+    }
+
+    for (const r of runRows) {
+      if (!result.has(r.id) && r.transcriptJson) {
+        result.set(r.id, r.transcriptJson);
+      }
+    }
+    return result;
+  }
+
+  /**
    * The only way to change `runs.status`: enforces the run state machine and compare-and-sets on
    * the status the caller observed, so a concurrent transition can never be silently overwritten.
    */
@@ -143,9 +192,15 @@ export class ControlPlaneContext {
     patch: Partial<typeof runs.$inferInsert> = {},
   ): void {
     assertRunTransition(run.id, run.status, to);
+    const { transcriptJson, ...runPatch } = patch;
+    const updateSet: Partial<typeof runs.$inferInsert> = {
+      ...runPatch,
+      status: to,
+      ...(transcriptJson !== undefined ? { transcriptJson: null } : {}),
+    };
     const res = this.db
       .update(runs)
-      .set({ ...patch, status: to })
+      .set(updateSet)
       .where(and(eq(runs.id, run.id), eq(runs.status, run.status)))
       .run();
     if (res.changes !== 1) {
@@ -155,6 +210,24 @@ export class ControlPlaneContext {
         { runId: run.id, expected: run.status, to },
       );
     }
+    if (transcriptJson !== undefined) {
+      if (transcriptJson !== null) {
+        this.db
+          .insert(runTranscripts)
+          .values({
+            runId: run.id,
+            transcriptJson,
+            updatedAt: Date.now(),
+          })
+          .onConflictDoUpdate({
+            target: runTranscripts.runId,
+            set: { transcriptJson, updatedAt: Date.now() },
+          })
+          .run();
+      } else {
+        this.db.delete(runTranscripts).where(eq(runTranscripts.runId, run.id)).run();
+      }
+    }
     if (!isLiveRunStatus(to)) {
       // The run's transcript is persisted with its settle/suspend patch: the journal is obsolete,
       // and so are `run.delta` events (only runs from before the run stream still have them).
@@ -162,9 +235,12 @@ export class ControlPlaneContext {
       this.sqlite
         .prepare(
           `DELETE FROM events WHERE run_id = ? AND type = 'run.delta'
-             AND EXISTS (SELECT 1 FROM runs WHERE id = ? AND transcript_json IS NOT NULL)`,
+             AND (
+               EXISTS (SELECT 1 FROM run_transcripts WHERE run_id = ?)
+               OR EXISTS (SELECT 1 FROM runs WHERE id = ? AND transcript_json IS NOT NULL)
+             )`,
         )
-        .run(run.id, run.id);
+        .run(run.id, run.id, run.id);
     }
   }
 

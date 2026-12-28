@@ -139,6 +139,7 @@ export const CreateRepoInputSchema = z.object({
 export type CreateRepoInput = z.infer<typeof CreateRepoInputSchema>;
 
 export const RegisterRepoInputSchema = z.object({
+  repoId: z.string().min(1).optional(),
   name: z.string().min(1).optional(),
   slug: z.string().min(1).optional(),
   localPath: z.string().min(1).optional(),
@@ -859,6 +860,11 @@ export const NodeGetRepoDiffRequestSchema = z.object({
    * commits instead of diffing the working tree against `baseRef`.
    */
   headRef: z.string().optional(),
+  /**
+   * When `false`, returns changed file metadata and aggregate line counts without generating or
+   * transferring per-file unified diff patches or commit logs. Defaults to `true`.
+   */
+  includePatches: z.boolean().optional(),
 });
 export type NodeGetRepoDiffRequest = z.infer<typeof NodeGetRepoDiffRequestSchema>;
 

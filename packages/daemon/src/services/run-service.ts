@@ -18,6 +18,7 @@ import type {
   RunStatus,
   RunStreamMessage,
   RunStreamOp,
+  RunToolCallRecord,
   RunTranscript,
   RunTriggerKind,
   StartRunInput,
@@ -28,12 +29,16 @@ import type {
 import {
   appendDeltaOp,
   BRAND,
+  compactTranscriptForResponse,
   createPrefixedId,
   formatAcpOptionError,
+  getTranscriptTools,
   isSideRunTrigger,
+  parseStoredTranscript,
   portRangeForSlot,
   reconcileAcpConfigOptions,
   sanitizeStoredAcpOptions,
+  serializeTranscriptForStorage,
   slugify,
   stripMarkdownToPlainText,
   TranscriptAccumulator,
@@ -372,14 +377,8 @@ export class RunService extends ControlPlaneService {
           transcript: ctx ? ctx.transcript.toTranscript() : null,
         };
       }
-      let transcript: RunTranscript | null = null;
-      if (row.transcriptJson) {
-        try {
-          transcript = JSON.parse(row.transcriptJson) as RunTranscript;
-        } catch {
-          transcript = null;
-        }
-      }
+      const persistedTranscriptJson = this.ctx.getRunTranscriptJson(row.id, row.transcriptJson);
+      const transcript = parseStoredTranscript(persistedTranscriptJson);
       return { runId, live: false, streamSeq: this.streamSeq, transcript };
     });
   }
@@ -1672,14 +1671,15 @@ export class RunService extends ControlPlaneService {
 
   /** Recover live output before a cancellation or interruption deletes the run journal. */
   transcriptForSettlement(row: typeof runs.$inferSelect): string | null {
-    if (row.status !== "running" && row.status !== "starting") return row.transcriptJson;
-    if (row.transcriptJson && !this.runContexts.has(row.id)) return row.transcriptJson;
+    const existingTranscript = this.ctx.getRunTranscriptJson(row.id, row.transcriptJson);
+    if (row.status !== "running" && row.status !== "starting") return existingTranscript;
+    if (existingTranscript && !this.runContexts.has(row.id)) return existingTranscript;
     // Older runs without a dispatch id can still be rebuilt from their event history.
     return this.buildTranscriptJson(this.getOrRehydrateRunContext(row));
   }
 
   private buildTranscriptJson(ctx: RunIngestionContext, fallbackSummary?: string): string {
-    return JSON.stringify(ctx.transcript.toTranscript(fallbackSummary));
+    return serializeTranscriptForStorage(ctx.transcript.toTranscript(fallbackSummary));
   }
 
   private resolveRunWaiters(runId: string): void {
@@ -2029,7 +2029,7 @@ export class RunService extends ControlPlaneService {
         const summary = ev.summary ?? ctx.transcript.getFallbackSummary();
         // A provider summary is not a user-facing answer.
         const transcriptJson = ctx.reply
-          ? JSON.stringify(ctx.reply.finalize(ctx.transcript))
+          ? serializeTranscriptForStorage(ctx.reply.finalize(ctx.transcript))
           : this.buildTranscriptJson(ctx, summary);
         this.ctx.uow.run((tx) => {
           const fresh = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
@@ -2503,7 +2503,24 @@ export class RunService extends ControlPlaneService {
     return this.mapRunRow(row, true, attMap.get(row.id) ?? []);
   }
 
-  listRuns(taskId: string): RunRecord[] {
+  /** Returns the full, untruncated tool call payload for on-demand expansion in the UI. */
+  getRunToolCall(runId: string, toolId: string): RunToolCallRecord {
+    const row = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!row) {
+      throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
+    }
+    const liveCtx = this.runContexts.get(runId);
+    const transcript = liveCtx
+      ? liveCtx.transcript.toTranscript()
+      : parseStoredTranscript(this.ctx.getRunTranscriptJson(row.id, row.transcriptJson));
+    const tool = getTranscriptTools(transcript).find((t) => t.id === toolId);
+    if (!tool) {
+      throw new VaelError("NOT_FOUND", `Tool call '${toolId}' not found on run '${runId}'`);
+    }
+    return tool;
+  }
+
+  listRuns(taskId: string, options?: { compactTools?: boolean }): RunRecord[] {
     const rows = this.ctx.db
       .select()
       .from(runs)
@@ -2511,12 +2528,21 @@ export class RunService extends ControlPlaneService {
       .orderBy(asc(runs.createdAt), asc(runs.id))
       .all();
     const attMap = this.services.attachments.getAttachmentsByRunIds(rows.map((r) => r.id));
-    return rows.map((r) => this.mapRunRow(r, true, attMap.get(r.id) ?? []));
+    const transcriptMap = this.ctx.getRunTranscriptJsonMap(rows);
+    return rows.map((r) =>
+      this.mapRunRow(
+        r,
+        true,
+        attMap.get(r.id) ?? [],
+        transcriptMap.get(r.id) ?? null,
+        options?.compactTools ? { compactTools: true } : undefined,
+      ),
+    );
   }
 
   listRunsPage(
     taskId: string,
-    options: { beforeRunId?: string; upToRunId?: string; limit?: number },
+    options: { beforeRunId?: string; upToRunId?: string; limit?: number; compactTools?: boolean },
   ): { runs: RunRecord[]; hasMore: boolean; totalRuns: number } {
     const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
     if (!task) {
@@ -2553,7 +2579,16 @@ export class RunService extends ControlPlaneService {
     const sliceAttMap = this.services.attachments.getAttachmentsByRunIds(
       sliceRows.map((r) => r.id),
     );
-    const slice = sliceRows.map((r) => this.mapRunRow(r, true, sliceAttMap.get(r.id) ?? []));
+    const sliceTranscriptMap = this.ctx.getRunTranscriptJsonMap(sliceRows);
+    const slice = sliceRows.map((r) =>
+      this.mapRunRow(
+        r,
+        true,
+        sliceAttMap.get(r.id) ?? [],
+        sliceTranscriptMap.get(r.id) ?? null,
+        options.compactTools ? { compactTools: true } : undefined,
+      ),
+    );
     return {
       runs: slice,
       hasMore: startIdx > 0,
@@ -2713,16 +2748,20 @@ export class RunService extends ControlPlaneService {
     }
   }
 
-  mapRunIndexRow(row: typeof runs.$inferSelect, hasDecision: boolean): RunIndexItem {
+  mapRunIndexRow(
+    row: typeof runs.$inferSelect,
+    hasDecision: boolean,
+    transcriptJsonOverride?: string | null,
+  ): RunIndexItem {
     let replyRaw = row.summary ?? "";
-    if (!replyRaw && row.transcriptJson) {
-      try {
-        const parsed = JSON.parse(row.transcriptJson) as Partial<RunTranscript>;
-        if (typeof parsed.assistantText === "string") {
-          replyRaw = parsed.assistantText;
-        }
-      } catch {
-        // ignore malformed transcript
+    if (!replyRaw) {
+      const rawTranscript =
+        transcriptJsonOverride !== undefined
+          ? transcriptJsonOverride
+          : this.ctx.getRunTranscriptJson(row.id, row.transcriptJson);
+      const parsed = parseStoredTranscript(rawTranscript);
+      if (parsed?.assistantText) {
+        replyRaw = parsed.assistantText;
       }
     }
     const promptPreview = row.prompt.replace(/\s+/g, " ").trim().slice(0, 180);
@@ -2752,14 +2791,17 @@ export class RunService extends ControlPlaneService {
     row: typeof runs.$inferSelect,
     includeTranscript = true,
     runAttachments: AttachmentRecord[] = [],
+    transcriptJsonOverride?: string | null,
+    options?: { compactTools?: boolean },
   ): RunRecord {
     let transcript: RunTranscript | null = null;
-    if (includeTranscript && row.transcriptJson) {
-      try {
-        transcript = JSON.parse(row.transcriptJson) as RunTranscript;
-      } catch {
-        transcript = null;
-      }
+    if (includeTranscript) {
+      const rawTranscript =
+        transcriptJsonOverride !== undefined
+          ? transcriptJsonOverride
+          : this.ctx.getRunTranscriptJson(row.id, row.transcriptJson);
+      const parsed = parseStoredTranscript(rawTranscript);
+      transcript = parsed && options?.compactTools ? compactTranscriptForResponse(parsed) : parsed;
     }
     return {
       id: row.id,

@@ -1,7 +1,12 @@
 import crypto from "node:crypto";
 import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
-import { BRAND, readBrandEnv } from "@vael/shared";
+import {
+  BRAND,
+  parseStoredTranscript,
+  readBrandEnv,
+  serializeTranscriptForStorage,
+} from "@vael/shared";
 import type Database from "better-sqlite3";
 import { backfillBotOrigins } from "../bot-origin.js";
 
@@ -1012,6 +1017,17 @@ ALTER TABLE decisions ADD COLUMN superseded_reason TEXT;
 ALTER TABLE decisions ADD COLUMN superseded_at INTEGER;
 `,
   },
+  {
+    id: "202612280530_add_run_transcripts_table",
+    kind: "additive",
+    sql: `
+CREATE TABLE IF NOT EXISTS run_transcripts (
+  run_id          TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  transcript_json TEXT NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;
@@ -1518,6 +1534,46 @@ export function runMigrations(
       occupiedLegacyVersions.add(versionToStore);
     }
     appliedIds.push(migration.id);
+  }
+
+  // Safely backfill and deduplicate existing inline `runs.transcript_json` rows into
+  // `run_transcripts` (canonical `blocks`-only storage) whenever the new table was just created.
+  if (appliedIds.includes("202612280530_add_run_transcripts_table")) {
+    const runCols = new Set(
+      (sqlite.prepare("PRAGMA table_info(runs)").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (runCols.has("transcript_json")) {
+      const tsExpr =
+        runCols.has("ended_at") && runCols.has("started_at")
+          ? "COALESCE(ended_at, started_at, created_at)"
+          : "created_at";
+      const rowsToMigrate = sqlite
+        .prepare(
+          `SELECT id, transcript_json, ${tsExpr} AS updated_at
+           FROM runs
+           WHERE transcript_json IS NOT NULL`,
+        )
+        .all() as Array<{ id: string; transcript_json: string; updated_at: number }>;
+
+      if (rowsToMigrate.length > 0) {
+        const insertStmt = sqlite.prepare(
+          "INSERT OR REPLACE INTO run_transcripts (run_id, transcript_json, updated_at) VALUES (?, ?, ?)",
+        );
+        const clearStmt = sqlite.prepare(
+          "UPDATE runs SET transcript_json = NULL WHERE transcript_json IS NOT NULL",
+        );
+        sqlite.transaction(() => {
+          for (const row of rowsToMigrate) {
+            const parsed = parseStoredTranscript(row.transcript_json);
+            const normalized = parsed ? serializeTranscriptForStorage(parsed) : row.transcript_json;
+            insertStmt.run(row.id, normalized, row.updated_at);
+          }
+          clearStmt.run();
+        })();
+      }
+    }
   }
 
   return { appliedCount: appliedIds.length, appliedIds, backupPath };

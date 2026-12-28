@@ -1,7 +1,10 @@
 import {
   appendDeltaOp,
+  compactTranscriptForResponse,
+  parseStoredTranscript,
   type RunStreamOp,
   RunTranscriptSchema,
+  serializeTranscriptForStorage,
   TranscriptAccumulator,
 } from "@vael/shared";
 import { describe, expect, it } from "vitest";
@@ -81,6 +84,10 @@ describe("Integration reply projection", () => {
     expect(saved.blocks).toHaveLength(400);
     expect(integrationReply(saved)).toBe(run.preview().text);
     expect(integrationReply(saved)).toMatch(/^0\n\n1\n/);
+    const restored = RunTranscriptSchema.parse(
+      parseStoredTranscript(serializeTranscriptForStorage(saved)),
+    );
+    expect(integrationReply(compactTranscriptForResponse(restored))).toBe(run.preview().text);
   });
 
   it("bounds only the preview and never splits a Unicode code point", () => {

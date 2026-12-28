@@ -160,4 +160,52 @@ describe("Repository registration identity & collision-free slug allocation", ()
     expect(orgA.slug).toBe("api");
     expect(orgB.slug).toBe("org-b-api");
   });
+
+  it("explicitly binds a local checkout on another node to an existing repoId without duplicating", () => {
+    const remoteNode = new LocalInProcessNode({
+      nodeId: "node_macbook",
+      name: "MacBook",
+      dataDir: path.join(tmpRoot, "mac-link-data"),
+      registryUrl: "http://127.0.0.1:1/unreachable",
+    });
+    cp.registerNodeExecutor(remoteNode);
+
+    const existing = cp.registerRepo({
+      nodeId: cp.localNodeId,
+      localPath: "/home/ubuntu/dev/vael",
+      remoteUrl: "git@github.com:Sovea/Vael.git",
+      summary: "Primary repo",
+    });
+
+    // Even if the local checkout on MacBook has a fork remote or no remoteUrl, passing repoId binds to `existing`.
+    const linked = cp.registerRepo({
+      repoId: existing.id,
+      nodeId: "node_macbook",
+      localPath: "/Users/dev/vael-fork",
+      remoteUrl: "https://github.com/fork/vael.git",
+    });
+
+    expect(linked.id).toBe(existing.id);
+    expect(linked.slug).toBe(existing.slug);
+    expect(linked.summary).toBe("Primary repo");
+    expect(linked.remoteUrl).toBe(existing.remoteUrl);
+    expect(linked.locations).toHaveLength(2);
+    expect(linked.locations.find((l) => l.nodeId === "node_macbook")?.localPath).toBe(
+      "/Users/dev/vael-fork",
+    );
+
+    // Rejects binding a local path that is already linked to a different repo on the same node.
+    const other = cp.registerRepo({
+      nodeId: "node_macbook",
+      localPath: "/Users/dev/other-app",
+    });
+    expect(() =>
+      cp.registerRepo({
+        repoId: existing.id,
+        nodeId: "node_macbook",
+        localPath: "/Users/dev/other-app",
+      }),
+    ).toThrow(/already linked to repository/);
+    expect(cp.getRepo(other.id).locations[0]?.localPath).toBe("/Users/dev/other-app");
+  });
 });

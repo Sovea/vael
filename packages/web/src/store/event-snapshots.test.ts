@@ -442,7 +442,10 @@ describe("atomic SWR task hydration", () => {
       expect(getTask).toHaveBeenCalledTimes(1);
       // Only the tail events query should fire; never a spurious per-run loadRunEvents on the summary stub.
       expect(listEvents).toHaveBeenCalledTimes(1);
-      expect(listEvents).toHaveBeenCalledWith(0, "tsk_hist", 500, { tail: true });
+      expect(listEvents).toHaveBeenCalledWith(0, "tsk_hist", 500, {
+        tail: true,
+        signal: expect.any(AbortSignal),
+      });
 
       // Both detail and events land in one single atomic store update.
       expect(snapshots).toEqual([{ detailLoaded: true, eventsLoaded: true, runCount: 2 }]);

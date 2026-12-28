@@ -2,6 +2,7 @@ import type { RunRecord, RunToolCallRecord, RunTranscriptBlock, VaelEvent } from
 import { ArrowDown, ChevronRight, CornerDownRight, FileCode2, PanelRightOpen } from "lucide-react";
 import * as m from "motion/react-m";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { vaelApi } from "../api/client.js";
 import {
   ACTIVE_COMPRESS_THRESHOLD,
   ACTIVE_RECENT_STEPS_WINDOW,
@@ -24,13 +25,15 @@ import { MarkdownView, type ParsedFileReference } from "./MarkdownView.js";
 
 const LONG_TOOL_THRESHOLD_MS = 12_000;
 
-function formatToolPayload(val: unknown): string {
+function formatToolPayload(val: unknown, maxChars = 4000): string {
   if (val === undefined || val === null) return "";
-  if (typeof val === "string") return val.slice(0, 4000);
+  if (typeof val === "string") return maxChars > 0 ? val.slice(0, maxChars) : val;
   try {
-    return JSON.stringify(val, null, 2).slice(0, 4000);
+    const serialized = JSON.stringify(val, null, 2);
+    return maxChars > 0 ? serialized.slice(0, maxChars) : serialized;
   } catch {
-    return String(val).slice(0, 4000);
+    const str = String(val);
+    return maxChars > 0 ? str.slice(0, maxChars) : str;
   }
 }
 
@@ -156,13 +159,18 @@ export function LiveFrontierPill({
 }
 
 function SettledToolRow({
+  runId,
   tool,
   onOpenFile,
   onOpenToolOutput,
 }: {
+  runId?: string;
   tool: RunToolCallRecord;
   onOpenFile?: (ref: ParsedFileReference) => void;
   onOpenToolOutput?: (payload: {
+    runId?: string;
+    toolId?: string;
+    truncated?: boolean;
     toolName: string;
     status: "running" | "completed" | "failed";
     inputText: string | null;
@@ -170,11 +178,46 @@ function SettledToolRow({
   }) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const desc = useMemo(() => describeToolActivity(tool), [tool]);
-  const inputText = useMemo(() => formatToolPayload(tool.input), [tool.input]);
-  const outputText = useMemo(() => formatToolPayload(tool.output), [tool.output]);
-  const hasDetails = Boolean(inputText || outputText);
-  const isFailed = tool.status === "failed";
+  const [hydratedTool, setHydratedTool] = useState<RunToolCallRecord | null>(null);
+  const [loadingFull, setLoadingFull] = useState(false);
+  const effectiveTool = hydratedTool ?? tool;
+  const isTruncated = Boolean(!hydratedTool && (tool.inputTruncated || tool.outputTruncated));
+
+  useEffect(() => {
+    if (!expanded || !isTruncated || !runId) return;
+    const controller = new AbortController();
+    setLoadingFull(true);
+    void vaelApi
+      .getRunToolCall(runId, tool.id, { signal: controller.signal })
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setHydratedTool(res.tool);
+        }
+      })
+      .catch(() => {
+        // Keep truncated inline preview on network/abort errors
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoadingFull(false);
+        }
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [expanded, isTruncated, runId, tool.id]);
+
+  const desc = useMemo(() => describeToolActivity(effectiveTool), [effectiveTool]);
+  const inputText = useMemo(
+    () => formatToolPayload(effectiveTool.input, hydratedTool ? 16_000 : 4000),
+    [effectiveTool.input, hydratedTool],
+  );
+  const outputText = useMemo(
+    () => formatToolPayload(effectiveTool.output, hydratedTool ? 16_000 : 4000),
+    [effectiveTool.output, hydratedTool],
+  );
+  const hasDetails = Boolean(inputText || outputText || isTruncated);
+  const isFailed = effectiveTool.status === "failed";
   const verb = isFailed ? desc.failedVerb : desc.doneVerb;
   const filePath = desc.filePath;
 
@@ -242,10 +285,13 @@ function SettledToolRow({
               aria-label="Inspect tool output in side panel"
               onClick={() =>
                 onOpenToolOutput({
-                  toolName: tool.name,
-                  status: tool.status,
-                  inputText: inputText || null,
-                  outputText: outputText || null,
+                  runId,
+                  toolId: tool.id,
+                  truncated: isTruncated,
+                  toolName: effectiveTool.name,
+                  status: effectiveTool.status,
+                  inputText: formatToolPayload(effectiveTool.input, 0) || null,
+                  outputText: formatToolPayload(effectiveTool.output, 0) || null,
                 })
               }
             >
@@ -277,6 +323,11 @@ function SettledToolRow({
             <pre className={styles.ledgerIOPre} data-channel="output">
               {outputText}
             </pre>
+          )}
+          {loadingFull && (
+            <div style={{ fontSize: 11, color: "var(--text-muted)", paddingTop: 2 }}>
+              Loading full tool output…
+            </div>
           )}
         </div>
       </CollapsibleMotion>
@@ -414,6 +465,9 @@ export interface LiveWorkSpineProps {
   baseDir?: string;
   onOpenFile?: (ref: ParsedFileReference) => void;
   onOpenToolOutput?: (payload: {
+    runId?: string;
+    toolId?: string;
+    truncated?: boolean;
     toolName: string;
     status: "running" | "completed" | "failed";
     inputText: string | null;
@@ -581,6 +635,7 @@ export function LiveWorkSpine({
       return (
         <SettledToolRow
           key={entry.key}
+          runId={run.id}
           tool={entry.tool}
           onOpenFile={onOpenFile}
           onOpenToolOutput={onOpenToolOutput}

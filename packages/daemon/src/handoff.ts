@@ -1,8 +1,9 @@
 import {
+  getTranscriptTools,
   isSideRunTrigger,
   mcpToolName,
+  parseStoredTranscript,
   type RunToolCallRecord,
-  type RunTranscript,
   type VaelEvent,
 } from "@vael/shared";
 
@@ -100,21 +101,15 @@ export function parseRunTranscript(
 ): { assistantText: string; tools: RunToolCallRecord[] } {
   let assistantText = fallbackSummary?.trim() ?? "";
   let tools: RunToolCallRecord[] = [];
-  if (transcriptJson) {
-    try {
-      const parsed = JSON.parse(transcriptJson) as Partial<RunTranscript>;
-      if (typeof parsed.assistantText === "string" && parsed.assistantText.trim().length > 0) {
-        assistantText = parsed.assistantText.trim();
-      }
-      if (Array.isArray(parsed.tools)) {
-        tools = parsed.tools.filter(
-          (t): t is RunToolCallRecord =>
-            Boolean(t) && typeof t === "object" && typeof t.name === "string",
-        );
-      }
-    } catch {
-      // Keep summary fallback if transcript JSON cannot be parsed
+  const parsed = parseStoredTranscript(transcriptJson);
+  if (parsed) {
+    if (parsed.assistantText.trim().length > 0) {
+      assistantText = parsed.assistantText.trim();
     }
+    tools = getTranscriptTools(parsed).filter(
+      (t): t is RunToolCallRecord =>
+        Boolean(t) && typeof t === "object" && typeof t.name === "string",
+    );
   }
   return { assistantText, tools };
 }

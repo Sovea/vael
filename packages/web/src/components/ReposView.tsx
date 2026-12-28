@@ -1,5 +1,15 @@
 import type { NodeRecord, RepoWithLocations } from "@vael/shared";
-import { Check, GitBranch, Globe, Network, Pencil, Plus, Trash2, X } from "lucide-react";
+import {
+  Check,
+  FolderPlus,
+  GitBranch,
+  Globe,
+  Network,
+  Pencil,
+  Plus,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import {
@@ -27,6 +37,7 @@ export function ReposView() {
   const [subTab, setSubTab] = useState<ReposSubTab>("repos");
   const [selectedMachineId, setSelectedMachineId] = useState<string | null>(null);
   const [addDialogOpen, setAddDialogOpen] = useState(false);
+  const [linkTargetRepo, setLinkTargetRepo] = useState<RepoWithLocations | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -261,7 +272,9 @@ export function ReposView() {
                         {groupedForSelectedMachine.remoteClone.length}
                       </span>
                     </div>
-                    {groupedForSelectedMachine.remoteClone.map((r) => renderRepoRow(r))}
+                    {groupedForSelectedMachine.remoteClone.map((r) =>
+                      renderRepoRow(r, { canLinkOnSelectedMachine: true }),
+                    )}
                   </div>
                 )}
               </div>
@@ -276,14 +289,21 @@ export function ReposView() {
 
       <AddRepoDialog
         open={addDialogOpen}
-        onOpenChange={setAddDialogOpen}
+        onOpenChange={(nextOpen) => {
+          setAddDialogOpen(nextOpen);
+          if (!nextOpen) setLinkTargetRepo(null);
+        }}
         defaultNodeId={selectedMachineId}
-        onAdded={(_repo, message) => setStatusMsg(message)}
+        linkRepo={linkTargetRepo}
+        onAdded={(_repo, message) => {
+          setLinkTargetRepo(null);
+          setStatusMsg(message);
+        }}
       />
     </div>
   );
 
-  function renderRepoRow(r: RepoWithLocations) {
+  function renderRepoRow(r: RepoWithLocations, options?: { canLinkOnSelectedMachine?: boolean }) {
     const isEditing = editingId === r.id;
     return (
       <div
@@ -344,6 +364,23 @@ export function ReposView() {
           </div>
 
           <div className={ui.row} style={{ gap: 6 }}>
+            {options?.canLinkOnSelectedMachine &&
+              selectedMachine &&
+              selectedMachine.status === "online" && (
+                <button
+                  type="button"
+                  className={ui.btn}
+                  style={{ padding: "4px 8px", fontSize: 12 }}
+                  disabled={busy}
+                  onClick={() => {
+                    setLinkTargetRepo(r);
+                    setAddDialogOpen(true);
+                  }}
+                >
+                  <FolderPlus size={12} />
+                  Link local folder
+                </button>
+              )}
             <button
               type="button"
               className={`${ui.btn} ${ui.btnGhost}`}
