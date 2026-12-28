@@ -151,6 +151,64 @@ function getTaskMountSlugs(task: TaskDetail): string[] {
   return out;
 }
 
+function TaskStateGlyph({ tone }: { tone: string }) {
+  if (tone === "active") {
+    return (
+      <svg
+        className={`${layout.taskGlyph} ${layout.taskGlyphSpin}`}
+        viewBox="0 0 14 14"
+        fill="none"
+        aria-hidden="true"
+      >
+        <circle cx="7" cy="7" r="5" stroke="var(--border-strong)" strokeWidth="1.4" />
+        <path
+          d="M7 2 A5 5 0 0 1 12 7"
+          stroke="var(--status-active)"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+  if (tone === "approval" || tone === "decision") {
+    const color = tone === "approval" ? "var(--status-approval)" : "var(--status-decision)";
+    return (
+      <svg className={layout.taskGlyph} viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <circle cx="7" cy="7" r="5.1" stroke={color} strokeWidth="1.35" />
+        <circle cx="7" cy="7" r="2.1" fill={color} />
+      </svg>
+    );
+  }
+  if (tone === "unread") {
+    return (
+      <svg className={layout.taskGlyph} viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <circle cx="7" cy="7" r="5.1" stroke="var(--status-review)" strokeWidth="1.35" />
+        <path
+          d="M4.6 7.2 L6.3 8.9 L9.5 5.4"
+          stroke="var(--status-review)"
+          strokeWidth="1.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+  if (tone === "failed") {
+    return (
+      <svg className={layout.taskGlyph} viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <circle cx="7" cy="7" r="5.1" stroke="var(--status-failed)" strokeWidth="1.35" />
+        <path
+          d="M5.1 5.1 L8.9 8.9 M8.9 5.1 L5.1 8.9"
+          stroke="var(--status-failed)"
+          strokeWidth="1.35"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+  return <span className={layout.taskDot} data-tone={tone} />;
+}
+
 function SidebarTaskRow({
   task,
   selected,
@@ -206,6 +264,7 @@ function SidebarTaskRow({
     showFailedLabel,
   });
   const isArchived = task.status === "completed" || task.status === "killed";
+  const showStatusGlyph = !isArchived && display.tone !== "closed";
   const isOptimistic = isOptimisticTaskId(task.id);
   const showMounts = !hideRepoMeta && activeMounts.length > 0;
   const showMachine = Boolean(machineName);
@@ -310,6 +369,7 @@ function SidebarTaskRow({
       data-selected={selected}
       data-decision={display.tone === "decision" || display.tone === "approval"}
       data-tone={display.tone}
+      data-no-glyph={showStatusGlyph ? undefined : "true"}
       data-menu-open={menuOpen ? "true" : undefined}
     >
       {renaming ? (
@@ -320,9 +380,11 @@ function SidebarTaskRow({
             commitRenameOnce();
           }}
         >
-          <span className={layout.taskDotWrap} aria-hidden="true">
-            <span className={layout.taskDot} data-tone={display.tone} />
-          </span>
+          {showStatusGlyph && (
+            <span className={layout.taskDotWrap} aria-hidden="true">
+              <TaskStateGlyph tone={display.tone} />
+            </span>
+          )}
           <input
             ref={renameInputRef}
             type="text"
@@ -386,9 +448,11 @@ function SidebarTaskRow({
             }}
           >
             <div className={layout.taskRowTop}>
-              <span className={layout.taskDotWrap} aria-hidden="true">
-                <span className={layout.taskDot} data-tone={display.tone} />
-              </span>
+              {showStatusGlyph && (
+                <span className={layout.taskDotWrap} aria-hidden="true">
+                  <TaskStateGlyph tone={display.tone} />
+                </span>
+              )}
               <span className={layout.taskRowTitle}>{task.title}</span>
             </div>
             {display.whyNow && (
