@@ -1,3 +1,5 @@
+import { formatDateTime, type RuntimeLocale } from "@vael/i18n";
+import { useLocale } from "@vael/i18n/react";
 import {
   BRAND,
   defaultHubUrl,
@@ -44,7 +46,7 @@ function strategyLabel(strategy: "npm" | "pnpm" | "manual"): string {
   return "Source / manual";
 }
 
-function formatCheckedAt(ts: number | null): string {
+function formatCheckedAt(ts: number | null, locale: RuntimeLocale): string {
   if (!ts) return "Not checked yet";
   const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
   if (diffSec < 45) return "Just now";
@@ -56,7 +58,7 @@ function formatCheckedAt(ts: number | null): string {
     const hrs = Math.round(diffSec / 3600);
     return `${hrs} hr${hrs === 1 ? "" : "s"} ago`;
   }
-  return new Date(ts).toLocaleString();
+  return formatDateTime(ts, locale, "short");
 }
 
 function isLoopbackHost(): boolean {
@@ -66,6 +68,7 @@ function isLoopbackHost(): boolean {
 }
 
 export function SystemSecuritySettings() {
+  const locale = useLocale();
   const nodes = useVaelStore((s) => s.nodes);
   const openSettings = useVaelStore((s) => s.openSettings);
   const systemUpdate = useVaelStore((s) => s.systemUpdate);
@@ -492,7 +495,7 @@ export function SystemSecuritySettings() {
               <div className={generalStyles.metaCell}>
                 <span className={generalStyles.metaLabel}>Last checked</span>
                 <span className={generalStyles.metaValue}>
-                  {formatCheckedAt(systemUpdate.checkedAt)}
+                  {formatCheckedAt(systemUpdate.checkedAt, locale)}
                 </span>
               </div>
             </div>
@@ -713,8 +716,8 @@ export function SystemSecuritySettings() {
                     <span className={generalStyles.certLabel}>Auto-reload</span>
                     <span className={generalStyles.certVal}>
                       {tlsStatus.watching
-                        ? `Watching (${formatCheckedAt(tlsStatus.reloadedAt)})`
-                        : `Manual (${formatCheckedAt(tlsStatus.reloadedAt)})`}
+                        ? `Watching (${formatCheckedAt(tlsStatus.reloadedAt, locale)})`
+                        : `Manual (${formatCheckedAt(tlsStatus.reloadedAt, locale)})`}
                     </span>
                   </div>
                 </div>

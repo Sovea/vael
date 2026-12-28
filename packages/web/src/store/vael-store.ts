@@ -1,4 +1,14 @@
 import {
+  createTranslator,
+  enMessages,
+  getCachedLocaleCatalog,
+  isLocalePreference,
+  type LocalePreference,
+  loadLocaleCatalog,
+  type MessageCatalog,
+  type RuntimeLocale,
+} from "@vael/i18n";
+import {
   type AgentCatalogEntry,
   type AgentProbeResult,
   type AgentProfile,
@@ -47,6 +57,12 @@ import {
   toSocketLifecycleState,
 } from "../lib/connection-lifecycle.js";
 import type { SendShortcutMode } from "../lib/input-device.js";
+import {
+  applyResolvedLocale,
+  loadLocalePreference,
+  resolveBrowserLocale,
+  saveLocalePreference,
+} from "../lib/locale.js";
 import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
 import {
   applyPaletteToDocument,
@@ -59,6 +75,7 @@ import {
   sanitizeStoredInspectorWidth,
   sanitizeStoredSidebarWidth,
 } from "../lib/pane-sizing.js";
+import { getExistingPushSubscription } from "../lib/pwa.js";
 import { normalizeSettingsTab, type SettingsTab } from "../lib/settings-directory.js";
 import {
   applyResolvedTheme,
@@ -472,8 +489,13 @@ const initialThemePreference = loadThemePreference();
 const initialSystemTheme = getSystemTheme();
 const initialResolvedTheme = resolveTheme(initialThemePreference, initialSystemTheme);
 const initialPalettePreference = loadPalettePreference();
+const initialLocalePreference = loadLocalePreference();
+const initialResolvedLocale = resolveBrowserLocale(initialLocalePreference);
+const initialLocaleMessages: MessageCatalog =
+  getCachedLocaleCatalog(initialResolvedLocale) ?? enMessages;
 applyResolvedTheme(initialResolvedTheme);
 applyPaletteToDocument(initialPalettePreference, initialResolvedTheme);
+applyResolvedLocale(initialResolvedLocale, initialLocaleMessages);
 const initialInspectorState = loadInspectorTabs();
 const initialRoute = loadInitialRoute();
 const INITIAL_RUN_PAGE_SIZE = 20;
@@ -581,6 +603,9 @@ interface VaelStoreState {
   systemTheme: ResolvedTheme;
   theme: ResolvedTheme;
   palettePreference: PalettePreference;
+  localePreference: LocalePreference;
+  locale: RuntimeLocale;
+  localeMessages: MessageCatalog;
   nav: NavSection;
   settingsTab: SettingsTab;
   focusedSettingId: string | null;
@@ -638,6 +663,10 @@ interface VaelStoreState {
   syncThemePreferenceFromStorage: (preference: ThemePreference) => void;
   setPalettePreference: (preference: PalettePreference) => void;
   syncPalettePreferenceFromStorage: (preference: PalettePreference) => void;
+  setLocalePreference: (preference: LocalePreference) => void;
+  syncLocalePreferenceFromExternal: (preference: LocalePreference) => void;
+  syncSystemLocale: () => void;
+  ensureLocaleCatalogLoaded: () => Promise<void>;
   setUiPreferences: (patch: Partial<UiPreferences>) => void;
   openInspectorTab: (tool: InspectorToolId) => void;
   openPreviewTab: (payload: InspectorPreviewPayload, options?: { pinned?: boolean }) => void;
@@ -779,15 +808,23 @@ interface VaelStoreState {
 }
 
 function maybeNotifyUser(ev: VaelEvent): void {
+  const { locale, localeMessages } = useVaelStore.getState();
+  const tr = createTranslator({
+    locale,
+    messages: localeMessages,
+    fallbackMessages: enMessages,
+    brand: BRAND,
+  });
+
   let title: string | null = null;
   let body = "";
 
   if (ev.type === "decision.requested") {
-    title = `${BRAND.name} — Decision Needed`;
-    body = String(ev.payload.title ?? "An agent needs your decision");
+    title = tr.t("push.decisionNeeded.title");
+    body = String(ev.payload.title ?? tr.t("push.decisionNeeded.bodyFallback"));
   } else if (ev.type === "run.failed") {
-    title = `${BRAND.name} — Run Failed`;
-    body = String(ev.payload.error ?? "An agent run encountered an error");
+    title = tr.t("push.runFailed.title");
+    body = String(ev.payload.error ?? tr.t("push.runFailed.bodyFallback"));
   }
   if (!title) return;
 
@@ -845,6 +882,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   systemTheme: initialSystemTheme,
   theme: initialResolvedTheme,
   palettePreference: initialPalettePreference,
+  localePreference: initialLocalePreference,
+  locale: initialResolvedLocale,
+  localeMessages: initialLocaleMessages,
   nav: initialRoute.nav,
   settingsTab: initialRoute.settingsTab,
   focusedSettingId: null,
@@ -947,6 +987,78 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   syncPalettePreferenceFromStorage(preference) {
     applyPaletteToDocument(preference, get().theme);
     set({ palettePreference: preference });
+  },
+
+  setLocalePreference(preference) {
+    if (!isLocalePreference(preference)) return;
+    saveLocalePreference(preference);
+    const resolved = resolveBrowserLocale(preference);
+    const cached = getCachedLocaleCatalog(resolved);
+    if (cached) {
+      applyResolvedLocale(resolved, cached);
+      set({ localePreference: preference, locale: resolved, localeMessages: cached });
+    } else {
+      set({ localePreference: preference, locale: resolved });
+      void loadLocaleCatalog(resolved).then((messages) => {
+        if (get().locale !== resolved) return;
+        applyResolvedLocale(resolved, messages);
+        set({ localeMessages: messages });
+      });
+    }
+    const host = getHostBridge();
+    if (host.setLocale) {
+      void host.setLocale(preference);
+    }
+    void getExistingPushSubscription().then((sub) => {
+      if (sub?.endpoint) {
+        void vaelApi.updatePushLocale(sub.endpoint, resolved).catch(() => undefined);
+      }
+    });
+  },
+
+  syncLocalePreferenceFromExternal(preference) {
+    if (!isLocalePreference(preference)) return;
+    saveLocalePreference(preference);
+    const resolved = resolveBrowserLocale(preference);
+    const cached = getCachedLocaleCatalog(resolved);
+    if (cached) {
+      applyResolvedLocale(resolved, cached);
+      set({ localePreference: preference, locale: resolved, localeMessages: cached });
+      return;
+    }
+    set({ localePreference: preference, locale: resolved });
+    void loadLocaleCatalog(resolved).then((messages) => {
+      if (get().locale !== resolved) return;
+      applyResolvedLocale(resolved, messages);
+      set({ localeMessages: messages });
+    });
+  },
+
+  syncSystemLocale() {
+    const preference = get().localePreference;
+    if (preference !== "system") return;
+    const resolved = resolveBrowserLocale(preference);
+    if (resolved === get().locale) return;
+    const cached = getCachedLocaleCatalog(resolved);
+    if (cached) {
+      applyResolvedLocale(resolved, cached);
+      set({ locale: resolved, localeMessages: cached });
+      return;
+    }
+    set({ locale: resolved });
+    void loadLocaleCatalog(resolved).then((messages) => {
+      if (get().locale !== resolved) return;
+      applyResolvedLocale(resolved, messages);
+      set({ localeMessages: messages });
+    });
+  },
+
+  async ensureLocaleCatalogLoaded() {
+    const resolved = get().locale;
+    const messages = await loadLocaleCatalog(resolved);
+    if (get().locale !== resolved) return;
+    applyResolvedLocale(resolved, messages);
+    set({ localeMessages: messages });
   },
 
   setUiPreferences(patch) {

@@ -1,3 +1,5 @@
+import type { Translator, VaelMessageCatalog } from "@vael/i18n";
+
 export type SettingsTab =
   | "providers"
   | "profiles"
@@ -75,7 +77,8 @@ export const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
     group: "preferences",
     label: "Appearance",
     shortLabel: "Appearance",
-    description: "Theme mode and calibrated OKLCH color palette for this browser.",
+    description:
+      "Display language, theme mode, and calibrated OKLCH color palette for this browser.",
     scope: "browser",
   },
   {
@@ -177,6 +180,14 @@ export const SETTINGS_DIRECTORY: ReadonlyArray<SettingsDirectoryEntry> = [
   },
 
   // Appearance
+  {
+    id: "appearance-language",
+    tab: "appearance",
+    title: "Display language",
+    description: "Switch the UI display language or follow your OS / browser locale.",
+    keywords: ["language", "locale", "i18n", "chinese", "english", "translation"],
+    scope: "browser",
+  },
   {
     id: "appearance-theme",
     tab: "appearance",
@@ -375,6 +386,120 @@ export const SETTINGS_DIRECTORY: ReadonlyArray<SettingsDirectoryEntry> = [
   },
 ];
 
+type SettingsTranslateFn = Translator<VaelMessageCatalog>["t"];
+
+type DirectoryKeyBase =
+  | "fleetProviders"
+  | "fleetOrchestrator"
+  | "fleetRepos"
+  | "fleetNodes"
+  | "appearanceLanguage"
+  | "appearanceTheme"
+  | "appearancePalette"
+  | "interfaceSendShortcut"
+  | "interfaceDiffExpand"
+  | "interfaceDiffLayout"
+  | "interfaceSidePanel"
+  | "interfacePwa"
+  | "interfacePush"
+  | "workspaceMountMode"
+  | "workspaceBaseBranch"
+  | "workspaceFetchRemote"
+  | "workspaceAttachmentSize"
+  | "workspaceAttachmentCount"
+  | "workspaceUtilityModel"
+  | "workspaceAutoResume"
+  | "workspaceCounsel"
+  | "systemUpdates"
+  | "systemHubAuth"
+  | "systemTls"
+  | "storageMaintenance"
+  | "backupHandoff"
+  | "backupSnapshot";
+
+const DIRECTORY_I18N_KEY_BY_ID: Readonly<Record<string, DirectoryKeyBase>> = {
+  "fleet-providers": "fleetProviders",
+  "fleet-orchestrator": "fleetOrchestrator",
+  "fleet-repos": "fleetRepos",
+  "fleet-nodes": "fleetNodes",
+  "appearance-language": "appearanceLanguage",
+  "appearance-theme": "appearanceTheme",
+  "appearance-palette": "appearancePalette",
+  "interface-send-shortcut": "interfaceSendShortcut",
+  "interface-diff-expand": "interfaceDiffExpand",
+  "interface-diff-layout": "interfaceDiffLayout",
+  "interface-side-panel": "interfaceSidePanel",
+  "interface-pwa": "interfacePwa",
+  "interface-push": "interfacePush",
+  "workspace-mount-mode": "workspaceMountMode",
+  "workspace-base-branch": "workspaceBaseBranch",
+  "workspace-fetch-remote": "workspaceFetchRemote",
+  "workspace-attachment-size": "workspaceAttachmentSize",
+  "workspace-attachment-count": "workspaceAttachmentCount",
+  "workspace-utility-model": "workspaceUtilityModel",
+  "workspace-auto-resume": "workspaceAutoResume",
+  "workspace-counsel": "workspaceCounsel",
+  "system-updates": "systemUpdates",
+  "system-hub-auth": "systemHubAuth",
+  "system-tls": "systemTls",
+  "storage-maintenance": "storageMaintenance",
+  "backup-handoff": "backupHandoff",
+  "backup-snapshot": "backupSnapshot",
+};
+
+export function getLocalizedSettingsGroups(
+  t: SettingsTranslateFn,
+): ReadonlyArray<{ id: SettingsGroupId; label: string }> {
+  return [
+    { id: "fleet", label: t("settings.groups.fleet") },
+    { id: "preferences", label: t("settings.groups.preferences") },
+    { id: "hub", label: t("settings.groups.hub") },
+  ];
+}
+
+export function getLocalizedSettingsNavItems(
+  t: SettingsTranslateFn,
+): ReadonlyArray<SettingsNavItem> {
+  return SETTINGS_NAV_ITEMS.map((item) => ({
+    ...item,
+    label: t(`settings.nav.${item.id}.label`),
+    shortLabel: t(`settings.nav.${item.id}.shortLabel`),
+    description: t(`settings.nav.${item.id}.description`),
+  }));
+}
+
+export function getLocalizedSettingsNavById(
+  t: SettingsTranslateFn,
+): Readonly<Record<SettingsTab, SettingsNavItem>> {
+  return getLocalizedSettingsNavItems(t).reduce(
+    (acc, item) => {
+      acc[item.id] = item;
+      return acc;
+    },
+    {} as Record<SettingsTab, SettingsNavItem>,
+  );
+}
+
+export function getLocalizedSettingsDirectory(
+  t: SettingsTranslateFn,
+): ReadonlyArray<SettingsDirectoryEntry> {
+  return SETTINGS_DIRECTORY.map((entry) => {
+    const keyBase = DIRECTORY_I18N_KEY_BY_ID[entry.id];
+    if (!keyBase) return entry;
+    const localizedKeywords = t(`settings.directory.${keyBase}.keywords`)
+      .split(/\s+/)
+      .filter(Boolean);
+    return {
+      ...entry,
+      title: t(`settings.directory.${keyBase}.title`),
+      description: t(`settings.directory.${keyBase}.description`),
+      // Keep BOTH localized and canonical English keywords so technical terms like "tls" or "proxy"
+      // always match regardless of active UI language.
+      keywords: [...new Set([...localizedKeywords, ...entry.keywords])],
+    };
+  });
+}
+
 export interface SettingsSearchMatch {
   entry: SettingsDirectoryEntry;
   score: number;
@@ -382,22 +507,33 @@ export interface SettingsSearchMatch {
 
 /**
  * Scores and ranks settings directory entries for instant settings search.
+ * When `t` is supplied, displays localized copy and matches against BOTH the active locale
+ * and canonical English titles/keywords (bilingual search).
  */
-export function searchSettings(query: string): SettingsSearchMatch[] {
+export function searchSettings(query: string, t?: SettingsTranslateFn): SettingsSearchMatch[] {
   const normalized = query.trim().toLowerCase();
   if (!normalized) return [];
 
   const tokens = normalized.split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return [];
 
+  const directory = t ? getLocalizedSettingsDirectory(t) : SETTINGS_DIRECTORY;
+  const navById = t ? getLocalizedSettingsNavById(t) : SETTINGS_NAV_BY_ID;
+
   const results: SettingsSearchMatch[] = [];
-  for (const entry of SETTINGS_DIRECTORY) {
-    const tabMeta = SETTINGS_NAV_BY_ID[entry.tab];
+  for (let i = 0; i < directory.length; i += 1) {
+    const entry = directory[i];
+    const canonicalEntry = SETTINGS_DIRECTORY[i];
+    if (!entry) continue;
+
+    const tabMeta = navById[entry.tab];
+    const canonicalTabMeta = SETTINGS_NAV_BY_ID[entry.tab];
     const titleLower = entry.title.toLowerCase();
+    const canonicalTitleLower = canonicalEntry?.title.toLowerCase() ?? "";
     const descLower = entry.description.toLowerCase();
-    const tabLower = tabMeta.label.toLowerCase();
+    const tabLower = `${tabMeta.label.toLowerCase()} ${canonicalTabMeta.label.toLowerCase()}`;
     const keywordsJoined = entry.keywords.join(" ").toLowerCase();
-    const haystack = `${titleLower} ${descLower} ${tabLower} ${keywordsJoined}`;
+    const haystack = `${titleLower} ${canonicalTitleLower} ${descLower} ${tabLower} ${keywordsJoined}`;
 
     let matchedAll = true;
     let score = 0;
@@ -407,11 +543,11 @@ export function searchSettings(query: string): SettingsSearchMatch[] {
         matchedAll = false;
         break;
       }
-      if (titleLower === token) {
+      if (titleLower === token || canonicalTitleLower === token) {
         score += 120;
-      } else if (titleLower.startsWith(token)) {
+      } else if (titleLower.startsWith(token) || canonicalTitleLower.startsWith(token)) {
         score += 75;
-      } else if (titleLower.includes(token)) {
+      } else if (titleLower.includes(token) || canonicalTitleLower.includes(token)) {
         score += 50;
       } else if (entry.keywords.some((k) => k.toLowerCase().startsWith(token))) {
         score += 36;

@@ -1,3 +1,5 @@
+import { isLocalePreference, resolveLocale } from "@vael/i18n";
+import { createSyncTranslator } from "@vael/i18n/sync";
 import { BRAND } from "@vael/shared";
 import { app, Menu, nativeImage, Tray } from "electron";
 import type { DesktopStores } from "../stores/index.js";
@@ -34,6 +36,7 @@ export class DesktopTrayManager {
     this.unsubscribers.push(
       this.options.stores.hubsStore.subscribe(() => this.refreshMenu()),
       this.options.stores.runtimeStore.subscribe(() => this.refreshMenu()),
+      this.options.stores.prefsStore.subscribe(() => this.refreshMenu()),
     );
   }
 
@@ -41,32 +44,37 @@ export class DesktopTrayManager {
     if (!this.tray) return;
     const hubsState = this.options.stores.hubsStore.getState();
     const runtimeState = this.options.stores.runtimeStore.getState();
+    const rawLocale = this.options.stores.prefsStore.getState().locale;
+    const resolvedLocale = resolveLocale(isLocalePreference(rawLocale) ? rawLocale : "system", [
+      app.getLocale(),
+    ]);
+    const { t } = createSyncTranslator(resolvedLocale, BRAND);
     const activeHub = hubsState.hubs.find((h) => h.id === hubsState.activeHubId);
 
     const roleLabels = {
-      "all-in-one": "Hub + Local Node",
-      "panel-node": "Panel + Local Node",
-      "panel-server": "Hub Only",
-      "panel-only": "Panel Only",
+      "all-in-one": t("desktop.role.allInOne"),
+      "panel-node": t("desktop.role.panelNode"),
+      "panel-server": t("desktop.role.panelServer"),
+      "panel-only": t("desktop.role.panelOnly"),
     } as const;
     const roleLabel = roleLabels[runtimeState.roleSummary];
 
     const statusLine =
       hubsState.activeWindowMode === "hub" && activeHub
-        ? `${activeHub.label} (${roleLabel})`
+        ? t("desktop.tray.status.activeHub", { label: activeHub.label, role: roleLabel })
         : runtimeState.localHubStatus === "attached" || runtimeState.localHubStatus === "managed"
-          ? `Local Hub ready · ${roleLabel}`
-          : `Launcher · ${roleLabel}`;
+          ? t("desktop.tray.status.localReady", { role: roleLabel })
+          : t("desktop.tray.status.launcher", { role: roleLabel });
 
     const menu = Menu.buildFromTemplate([
       { label: `${BRAND.name} — ${statusLine}`, enabled: false },
       { type: "separator" },
-      { label: `Open ${BRAND.name}`, click: () => this.options.onShowWindow() },
-      { label: "New Window", click: () => this.options.onNewWindow() },
-      { label: "Switch Hub / Launcher…", click: () => this.options.onOpenLauncher() },
-      { label: "Re-check Local Hub", click: () => this.options.onProbeLocal() },
+      { label: t("desktop.tray.openApp"), click: () => this.options.onShowWindow() },
+      { label: t("desktop.menu.file.newWindow"), click: () => this.options.onNewWindow() },
+      { label: t("desktop.menu.file.switchHub"), click: () => this.options.onOpenLauncher() },
+      { label: t("desktop.tray.recheckLocalHub"), click: () => this.options.onProbeLocal() },
       { type: "separator" },
-      { label: `Quit ${BRAND.name}`, click: () => this.options.onQuit() },
+      { label: t("desktop.tray.quitApp"), click: () => this.options.onQuit() },
     ]);
 
     this.tray.setContextMenu(menu);

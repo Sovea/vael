@@ -61,6 +61,14 @@ body {
   text-rendering: optimizeLegibility;
 }
 
+/* CJK scripts read better with relaxed tracking and slightly taller line-height */
+html:lang(zh),
+html:lang(ja),
+html:lang(ko) {
+  line-height: 1.62;
+  letter-spacing: 0;
+}
+
 body[data-vael-resizing="col"] {
   cursor: col-resize;
   user-select: none;

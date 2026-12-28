@@ -23,15 +23,20 @@ import {
 } from "./context.js";
 
 export function registerUpdateCommands(program: Command, ctx: CliCommandContext): void {
-  const { entryModuleUrl, getClient, printOutput, buildDaemonServiceSpec, buildNodeServiceSpec } =
-    ctx;
+  const {
+    entryModuleUrl,
+    getClient,
+    printOutput,
+    buildDaemonServiceSpec,
+    buildNodeServiceSpec,
+    i18n,
+  } = ctx;
+  const { t } = i18n;
 
   // --- update ---
   program
     .command("update")
-    .description(
-      `Check for or install ${BRAND.name} updates via npm/pnpm (respects publishConfig.registry)`,
-    )
+    .description(t("cli.cmd.update.description"))
     .argument("[target]", "Target semver or dist-tag (default: latest)")
     .option("--check", "Only check for available updates without installing", false)
     .option("--target <target>", "Target semver or dist-tag (alias: --version, default: latest)")

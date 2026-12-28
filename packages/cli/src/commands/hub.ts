@@ -8,16 +8,15 @@ import { renderTerminalQr } from "../terminal-qr.js";
 import { type CliCommandContext, DEFAULT_DAEMON_DATA_DIR } from "./context.js";
 
 export function registerHubCommands(program: Command, ctx: CliCommandContext): void {
-  const { getClient, printOutput, buildDaemonServiceSpec } = ctx;
+  const { getClient, printOutput, buildDaemonServiceSpec, i18n } = ctx;
+  const { t } = i18n;
 
   // --- hub (migration / handoff) ---
-  const hubCmd = program
-    .command("hub")
-    .description("Export or import Hub state bundles for machine-to-machine migration");
+  const hubCmd = program.command("hub").description(t("cli.cmd.hub.description"));
 
   hubCmd
     .command("export [outputPath]")
-    .description("Export Hub ledger & attachments into a portable .vael-hub bundle")
+    .description(t("cli.cmd.hub.export.description"))
     .option("--data-dir <dir>", "Hub data directory", DEFAULT_DAEMON_DATA_DIR)
     .option("--allow-active-runs", "Allow export even while runs are active", false)
     .action(
@@ -66,7 +65,7 @@ export function registerHubCommands(program: Command, ctx: CliCommandContext): v
 
   hubCmd
     .command("import <bundlePath>")
-    .description("Import a .vael-hub migration bundle onto this Hub machine")
+    .description(t("cli.cmd.hub.import.description"))
     .option("--data-dir <dir>", "Target Hub data directory", DEFAULT_DAEMON_DATA_DIR)
     .option("--force", "Back up and replace an existing Hub database in --data-dir", false)
     .action(async (bundlePath: string, opts: { dataDir: string; force: boolean }) => {
@@ -116,9 +115,7 @@ export function registerHubCommands(program: Command, ctx: CliCommandContext): v
 
   hubCmd
     .command("receive")
-    .description(
-      "Generate a one-time handoff receive link on this target Hub to accept a live migration push",
-    )
+    .description(t("cli.cmd.hub.receive.description"))
     .option("--ttl <seconds>", "Receive code lifetime in seconds (default 600)")
     .option("--no-qr", "Suppress terminal QR output")
     .action(async (opts: { ttl?: string; qr?: boolean }) => {
@@ -132,7 +129,7 @@ export function registerHubCommands(program: Command, ctx: CliCommandContext): v
         console.log("Hub handoff receive link ready (single-use):");
         console.log(`  ${issued.handoffUri}`);
         console.log(`  Code: ${issued.code}`);
-        console.log(`  Expires: ${new Date(issued.expiresAt).toLocaleTimeString()}`);
+        console.log(`  Expires: ${i18n.format.dateTime(issued.expiresAt, "time")}`);
         if (opts.qr !== false && process.stdout.isTTY) {
           console.log("");
           console.log(renderTerminalQr(issued.handoffUri));
@@ -147,9 +144,7 @@ export function registerHubCommands(program: Command, ctx: CliCommandContext): v
 
   hubCmd
     .command("push <target>")
-    .description(
-      "Push this running Hub directly to a target Hub (accepts vael-handoff://...#CODE or a Hub URL)",
-    )
+    .description(t("cli.cmd.hub.push.description"))
     .option("--code <code>", "One-time handoff receive code issued by the target Hub")
     .option("--target-token <token>", "Bearer auth token for the target Hub (if not using --code)")
     .option("--no-force", "Fail instead of backing up and replacing an existing target DB")
@@ -202,7 +197,7 @@ export function registerHubCommands(program: Command, ctx: CliCommandContext): v
 
   hubCmd
     .command("unlock")
-    .description("Clear the retired/migrated lock on this Hub and resume local writes")
+    .description(t("cli.cmd.hub.unlock.description"))
     .action(async () => {
       const res = await getClient().request<{ ok: true; cleared: boolean }>(
         "POST",

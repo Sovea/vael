@@ -52,16 +52,15 @@ import {
 } from "./context.js";
 
 export function registerNodeCommands(program: Command, ctx: CliCommandContext): void {
-  const { runtimeMeta, getClient, printOutput, buildNodeServiceSpec } = ctx;
+  const { runtimeMeta, getClient, printOutput, buildNodeServiceSpec, i18n } = ctx;
+  const { t } = i18n;
 
   // --- node ---
-  const nodeCmd = program
-    .command("node")
-    .description("Serve, pair, connect, and manage execution nodes");
+  const nodeCmd = program.command("node").description(t("cli.cmd.node.description"));
 
   nodeCmd
     .command("list")
-    .description("List registered execution nodes on the hub")
+    .description(t("cli.cmd.node.list.description"))
     .action(async () => {
       const res = await getClient().request<{ nodes: NodeRecord[] }>("GET", "/api/nodes");
       printOutput(res, () => {
@@ -313,7 +312,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("pair")
-    .description(`Generate a fresh one-time pairing code for the local ${BRAND.nodeBin} server`)
+    .description(t("cli.cmd.node.pair.description"))
     .option("--ttl <seconds>", "Code lifetime in seconds", "600")
     .option("--rebind", `Allow pairing with a different ${BRAND.name} hub`, false)
     .option("--advertise-url <url>", "Override the advertised machine URL")
@@ -406,7 +405,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("remove <nodeId>")
-    .description(`Unpair and remove a remote machine from this ${BRAND.name} hub`)
+    .description(t("cli.cmd.node.remove.description"))
     .action(async (nodeId: string) => {
       const res = await getClient().request<{ removed: boolean; id: string }>(
         "DELETE",
@@ -610,7 +609,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("start")
-    .description(`Start the local execution node from saved ~/${BRAND.nodeDataDirName}/node.json`)
+    .description(t("cli.cmd.node.start.description"))
     .option("--foreground", "Run in foreground instead of background", false)
     .option("--no-autostart", "Do not enable auto-start on login/boot when managed by OS service")
     .option(
@@ -772,7 +771,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("status")
-    .description(`Show local ${BRAND.nodeBin} status, supervisor backend, and saved pairing`)
+    .description(t("cli.cmd.node.status.description"))
     .option(
       "--data-dir <dir>",
       "Local node data directory",
@@ -926,7 +925,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("stop")
-    .description("Stop the local execution node cleanly (handles OS service or background process)")
+    .description(t("cli.cmd.node.stop.description"))
     .option("--drain", "Drain active runs gracefully (SIGUSR1) before exiting", false)
     .option(
       "--data-dir <dir>",
@@ -953,7 +952,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("restart")
-    .description("Restart the local execution node")
+    .description(t("cli.cmd.node.restart.description"))
     .option(
       "--data-dir <dir>",
       "Local node data directory",
@@ -1022,7 +1021,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("logs")
-    .description(`Show or follow local ${BRAND.nodeBin} logs`)
+    .description(t("cli.cmd.node.logs.description"))
     .option("-n, --lines <n>", "Number of trailing lines to print", "80")
     .option("-f, --follow", "Stream log output continuously", false)
     .option(

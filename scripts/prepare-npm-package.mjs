@@ -10,7 +10,7 @@ import { resolveReadmeAssetPlan, rewriteReadmeAssets } from "./readme-assets.mjs
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = path.join(repoRoot, "dist-pkg");
 
-const INTERNAL_PACKAGES = ["shared", "node", "mcp", "daemon", "cli"];
+const INTERNAL_PACKAGES = ["shared", "i18n", "node", "mcp", "daemon", "cli"];
 const NODE_BUILTINS = new Set(builtinModules);
 const DEFAULT_PUBLIC_REGISTRY = "https://registry.npmjs.org/";
 

@@ -7,6 +7,7 @@ import {
   PROTOCOL_VERSION,
   PushSubscribeInputSchema,
   PushUnsubscribeInputSchema,
+  PushUpdateLocaleInputSchema,
   VaelError,
 } from "@vael/shared";
 import type { Hono } from "hono";
@@ -237,6 +238,12 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
     const body = PushUnsubscribeInputSchema.parse(await c.req.json());
     const res = ctx.controlPlane.unsubscribePush(body.endpoint);
     return c.json({ ...res, status: ctx.controlPlane.getPushStatus() });
+  });
+
+  app.patch("/api/push/locale", async (c) => {
+    const body = PushUpdateLocaleInputSchema.parse(await c.req.json());
+    const res = ctx.controlPlane.updatePushLocale(body.endpoint, body.locale);
+    return c.json(res);
   });
 
   app.post("/api/push/test", async (c) => {

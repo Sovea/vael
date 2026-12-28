@@ -122,8 +122,13 @@
   --motion-fast: 110ms;
   --motion-normal: 160ms;
 
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+  --font-sans:
+    "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei UI", "Noto Sans CJK SC", "Hiragino Kaku Gothic ProN", "Meiryo",
+    "Apple SD Gothic Neo", system-ui, sans-serif;
+  --font-mono:
+    "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, "PingFang SC",
+    "Microsoft YaHei UI", monospace;
 
   --code-font-size: 12.5px;
   --code-line-height: 1.65;

@@ -990,6 +990,13 @@ CREATE TABLE IF NOT EXISTS run_tool_blobs (
 );
 `,
   },
+  {
+    id: "202612281815_add_push_subscription_locale",
+    kind: "additive",
+    sql: `
+ALTER TABLE push_subscriptions ADD COLUMN locale TEXT NOT NULL DEFAULT 'en';
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;

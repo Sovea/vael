@@ -1,4 +1,6 @@
 import { Dialog } from "@base-ui/react/dialog";
+import { getLocalizedAttentionLabels, type LocalePreference, SUPPORTED_LOCALES } from "@vael/i18n";
+import { useT } from "@vael/i18n/react";
 import { deriveTaskAttention, TASK_ATTENTION_META } from "@vael/shared";
 import {
   ArrowRightLeft,
@@ -6,6 +8,7 @@ import {
   FolderGit2,
   FolderPlus,
   GitBranch,
+  Globe,
   Layers,
   Monitor,
   Moon,
@@ -33,6 +36,8 @@ interface PaletteItem {
   group: "Actions" | "Tasks";
   title: string;
   hint?: string;
+  /** Additional bilingual search aliases (canonical English + native locale names). */
+  searchText?: string;
   icon: React.ReactNode;
   run: () => void;
 }
@@ -54,13 +59,16 @@ export function CommandPalette({
   onToggleTerminal?: () => void;
   onToggleTerminalDock?: () => void;
 }) {
+  const { t } = useT();
   const tasks = useVaelStore((s) => s.tasks);
   const theme = useVaelStore((s) => s.theme);
   const themePreference = useVaelStore((s) => s.themePreference);
   const systemTheme = useVaelStore((s) => s.systemTheme);
   const palettePreference = useVaelStore((s) => s.palettePreference);
+  const localePreference = useVaelStore((s) => s.localePreference);
   const setThemePreference = useVaelStore((s) => s.setThemePreference);
   const setPalettePreference = useVaelStore((s) => s.setPalettePreference);
+  const setLocalePreference = useVaelStore((s) => s.setLocalePreference);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
   const selectTask = useVaelStore((s) => s.selectTask);
   const openSettings = useVaelStore((s) => s.openSettings);
@@ -79,12 +87,18 @@ export function CommandPalette({
   }, [open]);
 
   const items = useMemo<PaletteItem[]>(() => {
+    const resolvedThemeLabel =
+      systemTheme === "dark"
+        ? t("settings.appearance.theme.dark")
+        : t("settings.appearance.theme.light");
+
     const actions: PaletteItem[] = [
       {
         id: "act:new-task",
         group: "Actions",
-        title: "New task",
+        title: t("fleet.palette.action.newTask"),
         hint: "⌘N",
+        searchText: "new task create",
         icon: <Plus size={14} />,
         run: () => openNewTaskDraft(),
       },
@@ -93,8 +107,9 @@ export function CommandPalette({
             {
               id: "act:toggle-terminal",
               group: "Actions" as const,
-              title: "Toggle terminal",
+              title: t("fleet.palette.action.toggleTerminal"),
               hint: "Ctrl+`",
+              searchText: "toggle terminal shell console",
               icon: <Terminal size={14} />,
               run: () => onToggleTerminal(),
             },
@@ -105,7 +120,8 @@ export function CommandPalette({
             {
               id: "act:toggle-terminal-dock",
               group: "Actions" as const,
-              title: "Switch terminal dock (Right / Bottom)",
+              title: t("fleet.palette.action.switchTerminalDock"),
+              searchText: "switch terminal dock right bottom",
               icon: <PanelBottom size={14} />,
               run: () => onToggleTerminalDock(),
             },
@@ -116,8 +132,11 @@ export function CommandPalette({
             {
               id: "act:toggle-sidebar",
               group: "Actions" as const,
-              title: sidebarCollapsed ? "Show sidebar" : "Hide sidebar",
+              title: sidebarCollapsed
+                ? t("fleet.palette.action.showSidebar")
+                : t("fleet.palette.action.hideSidebar"),
               hint: "⌘B",
+              searchText: "sidebar toggle show hide",
               icon: <PanelLeft size={14} />,
               run: () => onToggleSidebar(),
             },
@@ -128,8 +147,9 @@ export function CommandPalette({
             {
               id: "act:add-repo",
               group: "Actions" as const,
-              title: "Add repository",
-              hint: "Local, clone, or new",
+              title: t("fleet.palette.action.addRepo"),
+              hint: t("fleet.palette.action.addRepoHint"),
+              searchText: "add repository repo git clone",
               icon: <FolderPlus size={14} />,
               run: () => onOpenAddRepo(),
             },
@@ -138,101 +158,155 @@ export function CommandPalette({
       {
         id: "act:providers",
         group: "Actions",
-        title: "Settings: Providers",
-        hint: "Agents & auth",
+        title: t("fleet.palette.action.settingsPrefix", {
+          section: t("settings.nav.providers.label"),
+        }),
+        hint: t("settings.nav.providers.description"),
+        searchText: "settings providers agents auth",
         icon: <Bot size={14} />,
         run: () => openSettings("providers"),
       },
       {
         id: "act:profiles",
         group: "Actions",
-        title: "Settings: Orchestrator & Presets",
-        hint: "Delegation policy & presets",
+        title: t("fleet.palette.action.settingsPrefix", {
+          section: t("settings.nav.profiles.label"),
+        }),
+        hint: t("settings.nav.profiles.description"),
+        searchText: "settings orchestrator profiles presets delegation",
         icon: <Layers size={14} />,
         run: () => openSettings("profiles"),
       },
       {
         id: "act:repos",
         group: "Actions",
-        title: "Settings: Repositories",
-        hint: "Indexed workspaces",
+        title: t("fleet.palette.action.settingsPrefix", {
+          section: t("settings.nav.repos.label"),
+        }),
+        hint: t("settings.nav.repos.description"),
+        searchText: "settings repositories repos",
         icon: <FolderGit2 size={14} />,
         run: () => openSettings("repos"),
       },
       {
         id: "act:nodes",
         group: "Actions",
-        title: "Settings: Machines",
-        hint: "Connected nodes",
+        title: t("fleet.palette.action.settingsPrefix", {
+          section: t("settings.nav.nodes.label"),
+        }),
+        hint: t("settings.nav.nodes.description"),
+        searchText: "settings machines nodes proxy",
         icon: <Server size={14} />,
         run: () => openSettings("nodes"),
       },
       {
         id: "act:appearance",
         group: "Actions",
-        title: "Settings: Appearance",
-        hint: "Theme & color palette",
+        title: t("fleet.palette.action.settingsPrefix", {
+          section: t("settings.nav.appearance.label"),
+        }),
+        hint: t("settings.nav.appearance.description"),
+        searchText: "settings appearance language theme color palette",
         icon: <Palette size={14} />,
         run: () => openSettings("appearance"),
       },
       {
         id: "act:interface",
         group: "Actions",
-        title: "Settings: Interface",
-        hint: "Shortcuts, diffs, app & push",
+        title: t("fleet.palette.action.settingsPrefix", {
+          section: t("settings.nav.interface.label"),
+        }),
+        hint: t("settings.nav.interface.description"),
+        searchText: "settings interface shortcuts diff pwa push",
         icon: <SlidersHorizontal size={14} />,
         run: () => openSettings("interface"),
       },
       {
         id: "act:workspace",
         group: "Actions",
-        title: "Settings: Workspace",
-        hint: "Git worktrees, uploads & AI",
+        title: t("fleet.palette.action.settingsPrefix", {
+          section: t("settings.nav.workspace.label"),
+        }),
+        hint: t("settings.nav.workspace.description"),
+        searchText: "settings workspace git worktree attachments",
         icon: <GitBranch size={14} />,
         run: () => openSettings("workspace"),
       },
       {
         id: "act:system",
         group: "Actions",
-        title: "Settings: System & Security",
-        hint: "Updates, hub token & TLS",
+        title: t("fleet.palette.action.settingsPrefix", {
+          section: t("settings.nav.system.label"),
+        }),
+        hint: t("settings.nav.system.description"),
+        searchText: "settings system security updates token tls https",
         icon: <ShieldCheck size={14} />,
         run: () => openSettings("system"),
       },
       {
         id: "act:backup",
         group: "Actions",
-        title: "Settings: Storage & Backup",
-        hint: "Disk usage, compaction & snapshots",
+        title: t("fleet.palette.action.settingsPrefix", {
+          section: t("settings.nav.backup.label"),
+        }),
+        hint: t("settings.nav.backup.description"),
+        searchText: "settings storage backup snapshot migration",
         icon: <ArrowRightLeft size={14} />,
         run: () => openSettings("backup"),
       },
       {
+        id: "act:lang-system",
+        group: "Actions",
+        title: t("fleet.palette.action.languagePrefix", {
+          language: t("common.language.system"),
+        }),
+        hint: localePreference === "system" ? t("common.status.active") : undefined,
+        searchText: "language locale system auto 语言 跟随系统",
+        icon: <Globe size={14} />,
+        run: () => setLocalePreference("system"),
+      },
+      ...SUPPORTED_LOCALES.map((entry) => ({
+        id: `act:lang-${entry.id}`,
+        group: "Actions" as const,
+        title: t("fleet.palette.action.languagePrefix", { language: entry.nativeName }),
+        hint: localePreference === entry.id ? t("common.status.active") : entry.englishName,
+        searchText: `language locale ${entry.id} ${entry.englishName} ${entry.nativeName} 语言`,
+        icon: <Globe size={14} />,
+        run: () => setLocalePreference(entry.id as LocalePreference),
+      })),
+      {
         id: "act:theme-system",
         group: "Actions",
-        title: "Theme: Follow system",
+        title: t("fleet.palette.action.themeSystem"),
         hint:
           themePreference === "system"
-            ? `Active (${systemTheme === "dark" ? "Dark" : "Light"})`
-            : systemTheme === "dark"
-              ? "Dark"
-              : "Light",
+            ? t("fleet.palette.activeValue", { value: resolvedThemeLabel })
+            : resolvedThemeLabel,
+        searchText: "theme follow system appearance",
         icon: <Monitor size={14} />,
         run: () => setThemePreference("system"),
       },
       {
         id: "act:theme-dark",
         group: "Actions",
-        title: "Theme: Dark",
-        hint: themePreference === "dark" ? "Active" : "Deep Ink",
+        title: t("fleet.palette.action.themeDark"),
+        hint:
+          themePreference === "dark"
+            ? t("common.status.active")
+            : t("settings.appearance.theme.darkSubtitle"),
+        searchText: "theme dark mode",
         icon: <Moon size={14} />,
         run: () => setThemePreference("dark"),
       },
       {
         id: "act:theme-light",
         group: "Actions",
-        title: "Theme: Light",
-        hint: themePreference === "light" ? "Active" : "Crisp Paper",
+        title: t("fleet.palette.action.themeLight"),
+        hint:
+          themePreference === "light"
+            ? t("common.status.active")
+            : t("settings.appearance.theme.lightSubtitle"),
+        searchText: "theme light mode",
         icon: <Sun size={14} />,
         run: () => setThemePreference("light"),
       },
@@ -242,8 +316,9 @@ export function CommandPalette({
         return {
           id: `act:palette-${id}`,
           group: "Actions" as const,
-          title: `Palette: ${preset.fullName}`,
-          hint: palettePreference.id === id ? "Active" : preset.subtitle,
+          title: t("fleet.palette.action.palettePrefix", { name: preset.fullName }),
+          hint: palettePreference.id === id ? t("common.status.active") : preset.subtitle,
+          searchText: `palette color ${preset.fullName} ${preset.subtitle}`,
           icon: (
             <span
               style={{
@@ -261,11 +336,14 @@ export function CommandPalette({
       {
         id: "act:palette-custom",
         group: "Actions",
-        title: "Palette: Customize colors…",
+        title: t("fleet.palette.action.paletteCustom"),
         hint:
           palettePreference.id === "custom"
-            ? `Active (${Math.round(palettePreference.custom.hue)}°)`
-            : "OKLCH customizer",
+            ? t("fleet.palette.activeValue", {
+                value: `${Math.round(palettePreference.custom.hue)}°`,
+              })
+            : t("fleet.palette.action.paletteCustomHint"),
+        searchText: "palette custom colors oklch",
         icon: <Palette size={14} />,
         run: () => {
           if (palettePreference.id !== "custom") {
@@ -277,23 +355,25 @@ export function CommandPalette({
       },
     ];
 
-    const taskItems: PaletteItem[] = tasks.map((t) => {
-      const attention = deriveTaskAttention(t);
+    const taskItems: PaletteItem[] = tasks.map((task) => {
+      const attention = deriveTaskAttention(task);
       const attentionMeta = attention.primaryKind
         ? TASK_ATTENTION_META[attention.primaryKind]
         : null;
-      const hint = attentionMeta ? attentionMeta.paletteHint : t.status.replace(/_/g, " ");
+      const hint = attention.primaryKind
+        ? getLocalizedAttentionLabels(attention.primaryKind, t).paletteHint
+        : task.status.replace(/_/g, " ");
       const dotColor = attentionMeta
         ? attentionMeta.cssColorVar
-        : t.status === "failed"
+        : task.status === "failed"
           ? "var(--status-failed)"
-          : t.status === "active"
+          : task.status === "active"
             ? "var(--status-active)"
             : "var(--status-closed)";
       return {
-        id: `tsk:${t.id}`,
+        id: `tsk:${task.id}`,
         group: "Tasks",
-        title: t.title,
+        title: task.title,
         hint,
         icon: (
           <span
@@ -305,7 +385,7 @@ export function CommandPalette({
             }}
           />
         ),
-        run: () => selectTask(t.id),
+        run: () => selectTask(task.id),
       };
     });
 
@@ -314,19 +394,24 @@ export function CommandPalette({
     if (!q) return all;
     return all.filter(
       (item) =>
-        item.title.toLowerCase().includes(q) || (item.hint?.toLowerCase().includes(q) ?? false),
+        item.title.toLowerCase().includes(q) ||
+        (item.hint?.toLowerCase().includes(q) ?? false) ||
+        (item.searchText?.toLowerCase().includes(q) ?? false),
     );
   }, [
+    t,
     tasks,
     theme,
     themePreference,
     systemTheme,
     palettePreference,
+    localePreference,
     query,
     openNewTaskDraft,
     openSettings,
     setThemePreference,
     setPalettePreference,
+    setLocalePreference,
     selectTask,
     onOpenAddRepo,
     sidebarCollapsed,
@@ -369,7 +454,7 @@ export function CommandPalette({
             <input
               ref={inputRef}
               className={styles.searchInput}
-              placeholder="Jump to a task, setting, or command..."
+              placeholder={t("fleet.palette.placeholder")}
               value={query}
               onChange={(e) => {
                 setQuery(e.target.value);
@@ -390,13 +475,13 @@ export function CommandPalette({
                   color: "var(--text-muted)",
                 }}
               >
-                No matching tasks or commands.
+                {t("fleet.palette.empty")}
               </div>
             ) : (
               <>
                 {actionsGroup.length > 0 && (
                   <>
-                    <div className={styles.groupLabel}>Actions</div>
+                    <div className={styles.groupLabel}>{t("fleet.palette.group.actions")}</div>
                     {actionsGroup.map((item) => {
                       const idx = items.indexOf(item);
                       const isActive = idx === clampedIndex;
@@ -430,7 +515,7 @@ export function CommandPalette({
 
                 {tasksGroup.length > 0 && (
                   <>
-                    <div className={styles.groupLabel}>Tasks</div>
+                    <div className={styles.groupLabel}>{t("fleet.palette.group.tasks")}</div>
                     {tasksGroup.map((item) => {
                       const idx = items.indexOf(item);
                       const isActive = idx === clampedIndex;
@@ -466,8 +551,8 @@ export function CommandPalette({
           </div>
 
           <div className={styles.footer}>
-            <span>Navigate with ↑ ↓ and Enter</span>
-            <span>⌘N for new task</span>
+            <span>{t("fleet.palette.footerNav")}</span>
+            <span>{t("fleet.palette.footerNewTask")}</span>
           </div>
         </Dialog.Popup>
       </Dialog.Portal>

@@ -168,6 +168,48 @@ export function createElectronHostAdapter(injected: HostBridge): HostBridge {
         }
       : {}),
 
+    ...(typeof injected.getLocale === "function"
+      ? {
+          getLocale: () => {
+            try {
+              const raw = injected.getLocale?.();
+              return typeof raw === "string" ? raw : "system";
+            } catch {
+              return "system";
+            }
+          },
+        }
+      : {}),
+
+    ...(typeof injected.setLocale === "function"
+      ? {
+          setLocale: async (preference: string) => {
+            try {
+              await injected.setLocale?.(preference);
+            } catch {
+              // Non-fatal desktop locale sync failure
+            }
+          },
+        }
+      : {}),
+
+    ...(typeof injected.subscribeLocale === "function"
+      ? {
+          subscribeLocale: (listener: (preference: string) => void): (() => void) => {
+            try {
+              const unsub = injected.subscribeLocale?.((pref) => {
+                if (typeof pref === "string" && pref.length > 0) {
+                  listener(pref);
+                }
+              });
+              return typeof unsub === "function" ? unsub : () => {};
+            } catch {
+              return () => {};
+            }
+          },
+        }
+      : {}),
+
     ...(typeof injected.subscribeLifecycle === "function"
       ? {
           subscribeLifecycle: (listener: (event: HostLifecycleEvent) => void): (() => void) => {

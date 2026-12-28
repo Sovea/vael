@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import { mcpToolName, type TaskDetail } from "@vael/shared";
 import {
   Activity,
@@ -105,6 +106,7 @@ export function TaskInspectorDrawer({
   onToggleTerminalDock: () => void;
   onOpenTerminalInScope: (cwdScope: string, title?: string) => void;
 }) {
+  const { format } = useT();
   const { isCompact } = useViewport();
   const events = useVaelStore((s) => s.events);
   const nodes = useVaelStore((s) => s.nodes);
@@ -770,7 +772,7 @@ export function TaskInspectorDrawer({
                     <strong className="mono">{ev.type}</strong>
                   </div>
                   <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                    {new Date(ev.createdAt).toLocaleTimeString()}
+                    {format.dateTime(ev.createdAt, "timeSeconds")}
                   </span>
                 </div>
               ))

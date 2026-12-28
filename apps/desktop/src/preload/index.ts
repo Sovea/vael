@@ -85,9 +85,12 @@ if (isLauncherPage()) {
     insetRight: hostPlatform === "windows" ? 138 : 0,
   };
 
+  let latestLocalePreference = "system";
+
   const chromeListeners = new Set<(state: HostWindowChromeState) => void>();
   const navigationListeners = new Set<(event: HostNavigationEvent) => void>();
   const lifecycleListeners = new Set<(event: HostLifecycleEvent) => void>();
+  const localeListeners = new Set<(preference: string) => void>();
 
   ipc.on("chromeChanged", (_ctx, state) => {
     latestChromeState = state;
@@ -122,6 +125,35 @@ if (isLauncherPage()) {
       }
     }
   });
+
+  ipc.on("localeChanged", (_ctx, preference) => {
+    if (typeof preference !== "string" || !preference) return;
+    latestLocalePreference = preference;
+    for (const listener of localeListeners) {
+      try {
+        listener(preference);
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+  });
+
+  void ipc
+    .invoke("host:getLocale")
+    .then((preference) => {
+      if (typeof preference !== "string" || !preference) return;
+      latestLocalePreference = preference;
+      for (const listener of localeListeners) {
+        try {
+          listener(preference);
+        } catch {
+          // Isolate subscriber errors
+        }
+      }
+    })
+    .catch(() => {
+      // Ignore on untrusted origins where Main rejects the IPC call
+    });
 
   void ipc
     .invoke("host:getChromeState")
@@ -184,6 +216,17 @@ if (isLauncherPage()) {
     openInTerminal: (absolutePath) => ipc.invoke("host:openInTerminal", absolutePath),
     reauthenticate: () => ipc.invoke("host:reauthenticate"),
     setTitleBarTheme: (input) => ipc.invoke("host:setTitleBarTheme", input),
+    getLocale: () => latestLocalePreference,
+    setLocale: (preference) => {
+      latestLocalePreference = preference;
+      return ipc.invoke("host:setLocale", preference);
+    },
+    subscribeLocale: (listener) => {
+      localeListeners.add(listener);
+      return () => {
+        localeListeners.delete(listener);
+      };
+    },
     subscribeLifecycle: (listener) => {
       lifecycleListeners.add(listener);
       return () => {

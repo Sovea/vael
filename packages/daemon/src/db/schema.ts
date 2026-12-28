@@ -420,6 +420,7 @@ export const pushSubscriptions = sqliteTable("push_subscriptions", {
   auth: text("auth").notNull(),
   deviceLabel: text("device_label").notNull().default(""),
   userAgent: text("user_agent").notNull().default(""),
+  locale: text("locale").notNull().default("en"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
   lastSentAt: integer("last_sent_at"),

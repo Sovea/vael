@@ -1,3 +1,5 @@
+import { formatDateTime, type RuntimeLocale } from "@vael/i18n";
+import { useLocale } from "@vael/i18n/react";
 import {
   BRAND,
   buildNodeReattachCommand,
@@ -32,9 +34,9 @@ import { QrScannerPanel, supportsLiveCameraQrScan } from "./QrScannerPanel.js";
 
 type HandoffMode = "push" | "receive";
 
-function formatExpiry(ts: number): string {
+function formatExpiry(ts: number, locale: RuntimeLocale): string {
   try {
-    return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    return formatDateTime(ts, locale, "time");
   } catch {
     return "";
   }
@@ -45,6 +47,7 @@ export function HubMigrationSection({
 }: {
   highlightedId?: string | null;
 } = {}) {
+  const locale = useLocale();
   const hubMigrated = useVaelStore((s) => s.hubMigrated);
   const setHubMigrated = useVaelStore((s) => s.setHubMigrated);
   const bootstrap = useVaelStore((s) => s.bootstrap);
@@ -548,7 +551,7 @@ export function HubMigrationSection({
               </Button>
               {receiveCode && (
                 <span className={styles.metaLabel}>
-                  Single-use · expires at {formatExpiry(receiveCode.expiresAt)}
+                  Single-use · expires at {formatExpiry(receiveCode.expiresAt, locale)}
                 </span>
               )}
             </div>

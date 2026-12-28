@@ -1,0 +1,21 @@
+{
+  "dialog.exportBundle.filterName": "{brand} Hub 备份文件",
+  "dialog.exportBundle.title": "导出 {brand} Hub 备份",
+  "dialog.pickDirectory.title": "选择文件夹",
+  "menu.edit": "编辑",
+  "menu.file": "文件",
+  "menu.file.newWindow": "新建窗口",
+  "menu.file.switchHub": "切换 Hub / 启动器…",
+  "menu.view": "视图",
+  "menu.window": "窗口",
+  "role.allInOne": "Hub + 本地 Node",
+  "role.panelNode": "面板 + 本地 Node",
+  "role.panelOnly": "仅面板",
+  "role.panelServer": "仅 Hub",
+  "tray.openApp": "打开 {brand}",
+  "tray.quitApp": "退出 {brand}",
+  "tray.recheckLocalHub": "重新检测本地 Hub",
+  "tray.status.activeHub": "{label}（{role}）",
+  "tray.status.launcher": "启动器 · {role}",
+  "tray.status.localReady": "本地 Hub 已就绪 · {role}"
+}

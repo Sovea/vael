@@ -15,6 +15,7 @@
     "@pierre/diffs": "^1.7.2",
     "@pierre/highlights": "^0.6.0",
     "@pierre/words": "^0.3.0",
+    "@vael/i18n": "workspace:*",
     "@vael/shared": "workspace:*",
     "@wterm/dom": "^0.6.1",
     "@wterm/ghostty": "^0.6.1",

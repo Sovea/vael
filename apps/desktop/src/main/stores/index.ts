@@ -1,4 +1,5 @@
 import { createStore, type MirelRuntime } from "@sovea/mirel/main";
+import { isLocalePreference } from "@vael/i18n";
 import {
   DESKTOP_HUBS_STORE_NAME,
   DESKTOP_PREFS_STORE_NAME,
@@ -53,6 +54,7 @@ export interface CreateDesktopStoresOptions {
     prefs: DesktopPrefsState;
   }) => void;
   readonly onThemeChange?: (theme: DesktopPrefsState["theme"]) => void;
+  readonly onLocaleChange?: (locale: string) => void;
 }
 
 export function createDesktopStores(options: CreateDesktopStoresOptions) {
@@ -183,12 +185,18 @@ export function createDesktopStores(options: CreateDesktopStoresOptions) {
           if (patch.theme === "system" || patch.theme === "dark" || patch.theme === "light") {
             draft.theme = patch.theme;
           }
+          if (isLocalePreference(patch.locale)) {
+            draft.locale = patch.locale;
+          }
           if (typeof patch.preferredEditor === "string" && patch.preferredEditor.trim()) {
             draft.preferredEditor = patch.preferredEditor.trim();
           }
         });
         if (patch.theme === "system" || patch.theme === "dark" || patch.theme === "light") {
           options.onThemeChange?.(patch.theme);
+        }
+        if (isLocalePreference(patch.locale)) {
+          options.onLocaleChange?.(patch.locale);
         }
         persist();
         return get();

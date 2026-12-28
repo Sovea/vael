@@ -30,6 +30,27 @@
           root.setAttribute("data-theme", theme);
           root.style.colorScheme = theme;
 
+          const rawLocaleBoot = window.localStorage.getItem("vael.locale.boot.v1");
+          if (rawLocaleBoot) {
+            const locBoot = JSON.parse(rawLocaleBoot);
+            if (locBoot && typeof locBoot.lang === "string" && locBoot.lang) {
+              root.lang = locBoot.lang;
+            }
+            if (locBoot && (locBoot.dir === "ltr" || locBoot.dir === "rtl")) {
+              root.dir = locBoot.dir;
+            }
+            window.__VAEL_BOOT_LOCALE__ = locBoot;
+          } else {
+            const prefLocale = window.localStorage.getItem("vael.locale.v1");
+            const langCandidate =
+              prefLocale && prefLocale !== "system"
+                ? prefLocale
+                : (navigator.languages?.[0] || navigator.language || "en");
+            if (/^zh\b/i.test(langCandidate)) {
+              root.lang = "zh-CN";
+            }
+          }
+
           let themeColor = theme === "dark" ? "#0E0F14" : "#FDFDFF";
           const rawBoot = window.localStorage.getItem("vael.palette.boot.v1");
           if (rawBoot) {
@@ -259,6 +280,22 @@
         <span class="vael-boot-bar"></span>
       </div>
     </div>
+    <script>
+      (() => {
+        try {
+          const boot = window.__VAEL_BOOT_LOCALE__;
+          if (!boot) return;
+          const splash = document.getElementById("vael-boot-splash");
+          if (splash && typeof boot.loadingAria === "string" && boot.loadingAria) {
+            splash.setAttribute("aria-label", boot.loadingAria);
+          }
+          const label = splash?.querySelector(".vael-boot-label");
+          if (label && typeof boot.startingLabel === "string" && boot.startingLabel) {
+            label.textContent = boot.startingLabel;
+          }
+        } catch {}
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

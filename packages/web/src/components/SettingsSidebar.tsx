@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import { BRAND, type TaskAttentionTone } from "@vael/shared";
 import {
   ArrowLeft,
@@ -17,9 +18,9 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { countConfiguredProvidersAcrossNodes } from "../lib/providers.js";
 import {
-  SETTINGS_GROUPS,
-  SETTINGS_NAV_BY_ID,
-  SETTINGS_NAV_ITEMS,
+  getLocalizedSettingsGroups,
+  getLocalizedSettingsNavById,
+  getLocalizedSettingsNavItems,
   type SettingsTab,
   searchSettings,
 } from "../lib/settings-directory.js";
@@ -64,6 +65,7 @@ export function SettingsSidebar({
   onCollapseSidebar?: () => void;
   onSelectTab: (tab: SettingsTab, settingId?: string) => void;
 }) {
+  const { t } = useT();
   const settingsTab = useVaelStore((s) => s.settingsTab);
   const connection = useVaelStore((s) => s.connection);
   const bootstrapped = useVaelStore((s) => s.bootstrapped);
@@ -94,8 +96,12 @@ export function SettingsSidebar({
   const enabledProfiles = useMemo(() => profiles.filter((p) => p.enabled).length, [profiles]);
   const onlineNodes = useMemo(() => nodes.filter((n) => n.status === "online").length, [nodes]);
 
+  const settingsGroups = useMemo(() => getLocalizedSettingsGroups(t), [t]);
+  const settingsNavItems = useMemo(() => getLocalizedSettingsNavItems(t), [t]);
+  const settingsNavById = useMemo(() => getLocalizedSettingsNavById(t), [t]);
+
   const trimmedQuery = query.trim();
-  const matches = useMemo(() => searchSettings(trimmedQuery), [trimmedQuery]);
+  const matches = useMemo(() => searchSettings(trimmedQuery, t), [trimmedQuery, t]);
 
   // Allow pressing "/" anywhere outside text fields to focus settings search
   useEffect(() => {
@@ -135,13 +141,13 @@ export function SettingsSidebar({
 
   const alertForTab = (tab: SettingsTab): { label: string; tone?: "warn" | "error" } | null => {
     if (tab === "system" && systemUpdate?.updateAvailable) {
-      return { label: "Update available", tone: "warn" };
+      return { label: t("settings.sidebar.alert.updateAvailable"), tone: "warn" };
     }
     if (tab === "backup" && hubMigrated) {
-      return { label: "Hub migrated", tone: "warn" };
+      return { label: t("settings.sidebar.alert.hubMigrated"), tone: "warn" };
     }
     if (tab === "providers" && bootstrapped && configuredProviders === 0) {
-      return { label: "No provider configured", tone: "warn" };
+      return { label: t("settings.sidebar.alert.noProvider"), tone: "warn" };
     }
     return null;
   };
@@ -155,15 +161,15 @@ export function SettingsSidebar({
           type="button"
           className={styles.backBtn}
           onClick={onBackToTasks}
-          title="Back to tasks (Esc)"
+          title={t("settings.sidebar.backToTasksTitle")}
         >
           <ArrowLeft size={14} />
-          <span>Tasks</span>
+          <span>{t("settings.sidebar.backToTasks")}</span>
           {attentionCount > 0 && (
             <span
               className={styles.backAttentionPill}
               data-tone={attentionTone ?? undefined}
-              title={`${attentionCount} task${attentionCount === 1 ? "" : "s"} need attention`}
+              title={t("settings.sidebar.attentionPillTitle", { count: attentionCount })}
             >
               {attentionCount}
             </span>
@@ -174,8 +180,8 @@ export function SettingsSidebar({
           <button
             type="button"
             className={layout.sidebarToggleBtn}
-            title="Hide sidebar (⌘B)"
-            aria-label="Hide sidebar"
+            title={t("settings.sidebar.hideSidebarTitle")}
+            aria-label={t("settings.sidebar.hideSidebar")}
             onClick={onCollapseSidebar}
           >
             <PanelLeftClose size={14.5} />
@@ -190,8 +196,8 @@ export function SettingsSidebar({
             ref={searchInputRef}
             type="text"
             className={styles.railSearchInput}
-            placeholder="Search settings…"
-            aria-label="Search settings"
+            placeholder={t("settings.sidebar.searchPlaceholder")}
+            aria-label={t("settings.sidebar.searchAria")}
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -229,7 +235,7 @@ export function SettingsSidebar({
             <button
               type="button"
               className={styles.railSearchClear}
-              aria-label="Clear settings search"
+              aria-label={t("settings.sidebar.clearSearch")}
               onClick={() => {
                 setQuery("");
                 searchInputRef.current?.focus();
@@ -245,12 +251,16 @@ export function SettingsSidebar({
         </div>
       </div>
 
-      <nav className={styles.railNavScroll} aria-label="Settings sections">
+      <nav className={styles.railNavScroll} aria-label={t("settings.sidebar.sectionsAria")}>
         {trimmedQuery ? (
           matches.length > 0 ? (
-            <div className={styles.searchResults} role="listbox" aria-label="Matching settings">
+            <div
+              className={styles.searchResults}
+              role="listbox"
+              aria-label={t("settings.sidebar.matchingSettingsAria")}
+            >
               {matches.map((match, idx) => {
-                const sectionMeta = SETTINGS_NAV_BY_ID[match.entry.tab];
+                const sectionMeta = settingsNavById[match.entry.tab];
                 return (
                   <button
                     key={match.entry.id}
@@ -276,13 +286,13 @@ export function SettingsSidebar({
             </div>
           ) : (
             <div className={styles.searchEmpty}>
-              <span>No settings match &ldquo;{trimmedQuery}&rdquo;</span>
-              <span>Try &ldquo;theme&rdquo;, &ldquo;worktree&rdquo;, or &ldquo;tls&rdquo;.</span>
+              <span>{t("settings.sidebar.noMatches", { query: trimmedQuery })}</span>
+              <span>{t("settings.sidebar.noMatchesHint")}</span>
             </div>
           )
         ) : (
-          SETTINGS_GROUPS.map((group) => {
-            const items = SETTINGS_NAV_ITEMS.filter((item) => item.group === group.id);
+          settingsGroups.map((group) => {
+            const items = settingsNavItems.filter((item) => item.group === group.id);
             return (
               <div key={group.id} className={styles.railGroup}>
                 <div className={styles.railGroupLabel}>{group.label}</div>

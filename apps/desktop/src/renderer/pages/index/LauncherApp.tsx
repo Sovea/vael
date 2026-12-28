@@ -1,3 +1,5 @@
+import { isLocalePreference, SUPPORTED_LOCALES } from "@vael/i18n";
+import { useT } from "@vael/i18n/react";
 import { BRAND } from "@vael/shared";
 import {
   ArrowRight,
@@ -26,7 +28,6 @@ import {
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import type {
   DesktopRoleSummary,
-  DesktopThemePreference,
   HubProbeResult,
   MigrateHubToRemoteResult,
 } from "../../../common/types.js";
@@ -153,12 +154,6 @@ const EDITOR_OPTIONS = [
   { value: "windsurf", label: "Windsurf" },
 ] as const;
 
-const THEME_OPTIONS: ReadonlyArray<{ value: DesktopThemePreference; label: string }> = [
-  { value: "system", label: "System" },
-  { value: "light", label: "Light" },
-  { value: "dark", label: "Dark" },
-];
-
 function formatShortcutDisplay(raw: string | null, platform: string | undefined): string {
   if (!raw) return "Unavailable";
   if (platform === "macos") {
@@ -168,6 +163,7 @@ function formatShortcutDisplay(raw: string | null, platform: string | undefined)
 }
 
 export function LauncherApp() {
+  const { t } = useT();
   const adminApi = getDesktopAdminApi();
   const hubsState = useDesktopHubs();
   const runtimeState = useDesktopRuntime();
@@ -1258,17 +1254,42 @@ export function LauncherApp() {
                 className="btn btn-ghost btn-sm"
                 onClick={() => setPrefsOpen(false)}
               >
-                Done
+                {t("common.actions.done")}
               </button>
             </div>
             <div className="prefs-body">
               <div className="pref-row">
-                <span className="pref-label">Appearance</span>
+                <span className="pref-label">{t("settings.appearance.language.title")}</span>
                 <DesktopSelect
-                  ariaLabel="Appearance"
+                  ariaLabel={t("settings.appearance.language.title")}
+                  placement="bottom"
+                  value={prefsState.locale}
+                  options={[
+                    { value: "system", label: t("common.language.system") },
+                    ...SUPPORTED_LOCALES.map((entry) => ({
+                      value: entry.id,
+                      label: entry.nativeName,
+                    })),
+                  ]}
+                  onChange={(next) => {
+                    if (isLocalePreference(next)) {
+                      void useDesktopPrefs.actions.updatePrefs({ locale: next });
+                    }
+                  }}
+                />
+              </div>
+
+              <div className="pref-row">
+                <span className="pref-label">{t("settings.appearance.title")}</span>
+                <DesktopSelect
+                  ariaLabel={t("settings.appearance.title")}
                   placement="bottom"
                   value={prefsState.theme}
-                  options={THEME_OPTIONS}
+                  options={[
+                    { value: "system", label: t("settings.appearance.theme.system") },
+                    { value: "dark", label: t("settings.appearance.theme.dark") },
+                    { value: "light", label: t("settings.appearance.theme.light") },
+                  ]}
                   onChange={(next) => {
                     if (next === "system" || next === "light" || next === "dark") {
                       void useDesktopPrefs.actions.updatePrefs({ theme: next });

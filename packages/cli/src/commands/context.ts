@@ -5,6 +5,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { daemonLogFilePath, readDaemonPidFile, removeDaemonPidFile } from "@vael/daemon";
 import {
+  type RuntimeLocale,
+  resolveNodeLocale,
+  type Translator,
+  type VaelMessageCatalog,
+} from "@vael/i18n";
+import { createSyncTranslator } from "@vael/i18n/sync";
+import {
   type IssuedNodePairingCode,
   nodeLogFilePath,
   readNodePidFile,
@@ -39,6 +46,7 @@ export const DEFAULT_NODE_DATA_DIR = path.join(os.homedir(), BRAND.nodeDataDirNa
 export interface CliCommandContext {
   readonly entryModuleUrl: string;
   readonly runtimeMeta: ReturnType<typeof readRuntimePackageMetadata>;
+  readonly i18n: Translator<VaelMessageCatalog>;
   getClient(): VaelHttpClient;
   printOutput(data: unknown, humanFormatter: () => void): void;
   resolvePackageBinScript(pkgName: "@vael/daemon" | "@vael/node"): string;
@@ -49,8 +57,11 @@ export interface CliCommandContext {
 export function createCliCommandContext(
   program: Command,
   entryModuleUrl: string,
+  locale?: RuntimeLocale,
 ): CliCommandContext {
   const runtimeMeta = readRuntimePackageMetadata({ fromModuleUrl: entryModuleUrl });
+  const effectiveLocale = locale ?? resolveNodeLocale(process.env, BRAND);
+  const i18n = createSyncTranslator(effectiveLocale, BRAND);
 
   const resolvePackageBinScript = (pkgName: "@vael/daemon" | "@vael/node"): string => {
     const here = path.dirname(fileURLToPath(entryModuleUrl));
@@ -111,6 +122,7 @@ export function createCliCommandContext(
   return {
     entryModuleUrl,
     runtimeMeta,
+    i18n,
     getClient: () => {
       const opts = program.opts<{ url: string; token?: string }>();
       return new VaelHttpClient({ baseUrl: opts.url, authToken: opts.token });
@@ -187,21 +199,26 @@ export async function requestNodeServerPairCode(
 
 export function printPairingInstructions(
   issued: IssuedNodePairingCode,
-  options: { ttlSeconds: number; showQr: boolean; showHubHint?: boolean },
+  options: {
+    ttlSeconds: number;
+    showQr: boolean;
+    showHubHint?: boolean;
+    i18n?: Translator<VaelMessageCatalog>;
+  },
 ): void {
+  const tr = options.i18n ?? createSyncTranslator(resolveNodeLocale(process.env, BRAND), BRAND);
+
   if (issued.alreadyPaired && !issued.rebind) {
     const hubLabel = issued.pairedHubLabel ? `"${issued.pairedHubLabel}"` : "another hub";
     console.log("");
-    console.log(
-      `Note: Already paired with ${hubLabel}. Re-run with --rebind if moving this machine to a different hub.`,
-    );
+    console.log(tr.t("cli.pairing.alreadyPaired", { hubLabel }));
   }
 
   if (options.showQr && process.stdout.isTTY) {
     try {
       const qr = renderTerminalQr(issued.pairingUri, { ansi: !process.env.NO_COLOR });
       console.log("");
-      console.log(`Scan with ${BRAND.name} mobile PWA (or paste the string below):`);
+      console.log(tr.t("cli.pairing.scanQr"));
       console.log(qr);
     } catch {
       // Ignore QR rendering failures on exotic terminals
@@ -209,14 +226,19 @@ export function printPairingInstructions(
   }
 
   console.log("");
-  console.log(`Machine URL:  ${issued.url}`);
-  console.log(`Pairing code: ${issued.code}  (expires in ${Math.round(options.ttlSeconds / 60)}m)`);
-  console.log(`Quick paste:  ${issued.pairingUri}`);
+  console.log(tr.t("cli.pairing.machineUrl", { url: issued.url }));
+  console.log(
+    tr.t("cli.pairing.pairingCode", {
+      code: issued.code,
+      minutes: Math.round(options.ttlSeconds / 60),
+    }),
+  );
+  console.log(tr.t("cli.pairing.quickPaste", { uri: issued.pairingUri }));
 
   const candidates = issued.candidates ?? [];
   if (candidates.length > 0) {
     console.log("");
-    console.log("Candidate endpoints (ranked):");
+    console.log(tr.t("cli.pairing.candidatesHeader"));
     candidates.forEach((cand, idx) => {
       console.log(`  ${idx + 1}. ${cand.url.padEnd(28)} ${cand.label}`);
     });
@@ -230,9 +252,7 @@ export function printPairingInstructions(
 
   if (options.showHubHint) {
     console.log("");
-    console.log(
-      `Add this machine in ${BRAND.name} Hub -> Settings -> Machines -> Connect machine.`,
-    );
+    console.log(tr.t("cli.pairing.hubHint"));
   }
 }
 

@@ -1,4 +1,5 @@
 import { Popover } from "@base-ui/react/popover";
+import { useT } from "@vael/i18n/react";
 import {
   type AgentCatalogEntry,
   buildTranscriptFromEvents,
@@ -591,6 +592,7 @@ export const RunTurn = memo(function RunTurn({
   }) => void;
   onOpenInspectorTool: (tool: InspectorToolId) => void;
 }) {
+  const { format } = useT();
   const latestIndex = attempts.length - 1;
   const [selectedAttemptIdx, setSelectedAttemptIdx] = useState(latestIndex);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
@@ -1410,10 +1412,7 @@ export const RunTurn = memo(function RunTurn({
               )
             )}
             <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              {new Date(run.createdAt).toLocaleTimeString([], {
-                hour: "2-digit",
-                minute: "2-digit",
-              })}
+              {format.dateTime(run.createdAt, "time")}
             </span>
           </div>
         </div>

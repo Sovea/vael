@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { MainService } from "@sovea/electron-ipc-service/main";
+import { isLocalePreference } from "@vael/i18n";
 import {
   type HostNotificationInput,
   type HostOpenInEditorInput,
@@ -745,5 +746,15 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
       ...(typeof input.symbolColor === "string" ? { symbolColor: input.symbolColor } : {}),
       ...(typeof input.height === "number" ? { height: input.height } : {}),
     });
+  });
+
+  ipc.handle("host:getLocale", () => {
+    return stores.prefsStore.getState().locale;
+  });
+
+  ipc.handle("host:setLocale", (_ctx, preference: string) => {
+    if (!isLocalePreference(preference)) return;
+    if (stores.prefsStore.getState().locale === preference) return;
+    stores.prefsStore.actions.updatePrefs({ locale: preference });
   });
 }

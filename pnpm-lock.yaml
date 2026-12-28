@@ -190,6 +190,9 @@ importers:
       '@vael/daemon':
         specifier: workspace:*
         version: link:../daemon
+      '@vael/i18n':
+        specifier: workspace:*
+        version: link:../i18n
       '@vael/node':
         specifier: workspace:*
         version: link:../node
@@ -215,6 +218,9 @@ importers:
       '@hono/node-server':
         specifier: ^2.1.11
         version: 2.1.11(hono@4.13.23)
+      '@vael/i18n':
+        specifier: workspace:*
+        version: link:../i18n
       '@vael/node':
         specifier: workspace:*
         version: link:../node
@@ -252,6 +258,18 @@ importers:
       '@types/ws':
         specifier: ^8.18.2
         version: 8.18.2
+
+  packages/i18n:
+    devDependencies:
+      '@types/react':
+        specifier: ^19.3.3
+        version: 19.3.3
+      '@vael/shared':
+        specifier: workspace:*
+        version: link:../shared
+      react:
+        specifier: ^19.3.1
+        version: 19.3.1
 
   packages/mcp:
     dependencies:
@@ -317,6 +335,9 @@ importers:
       '@pierre/words':
         specifier: ^0.3.0
         version: 0.3.0(@pierre/highlights@0.6.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@vael/i18n':
+        specifier: workspace:*
+        version: link:../i18n
       '@vael/shared':
         specifier: workspace:*
         version: link:../shared

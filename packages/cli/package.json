@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@vael/daemon": "workspace:*",
+    "@vael/i18n": "workspace:*",
     "@vael/node": "workspace:*",
     "@vael/shared": "workspace:*",
     "commander": "^15.1.0",

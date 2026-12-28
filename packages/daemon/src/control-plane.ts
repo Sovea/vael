@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createSyncTranslator } from "@vael/i18n/sync";
 import {
   LEGACY_LOCAL_NODE_ID,
   LocalInProcessNode,
@@ -434,10 +435,22 @@ export class VaelControlPlane {
     return { removed: this.pushService.removeSubscription(endpoint) };
   }
 
+  updatePushLocale(endpoint: string, locale: string): { updated: boolean } {
+    return { updated: this.pushService.updateSubscriptionLocale(endpoint, locale) };
+  }
+
   sendTestPush(): Promise<PushTestResult> {
+    const enTr = createSyncTranslator("en", BRAND);
     return this.pushService.sendNotification({
-      title: `${BRAND.name} — Push notifications active`,
-      body: `Background alerts are connected. Tap to return to ${BRAND.name}.`,
+      title: enTr.t("push.test.title"),
+      body: enTr.t("push.test.body"),
+      localize: (locale) => {
+        const tr = createSyncTranslator(locale, BRAND);
+        return {
+          title: tr.t("push.test.title"),
+          body: tr.t("push.test.body"),
+        };
+      },
       tag: `${BRAND.cli}-test`,
       badgeCount: this.ctx.computeAttentionBadgeCount(),
       url: "/",

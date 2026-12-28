@@ -62,11 +62,14 @@ export interface DesktopIpcSchema {
       "host:openInTerminal": (absolutePath: string) => void;
       "host:reauthenticate": () => boolean;
       "host:setTitleBarTheme": (input: HostTitleBarThemeInput) => void;
+      "host:getLocale": () => string;
+      "host:setLocale": (preference: string) => void;
     };
   };
   renderer: {
     events: {
       lifecycleChanged: (event: HostLifecycleEvent) => void;
+      localeChanged: (preference: string) => void;
     };
   };
   renderers: {
@@ -95,6 +98,8 @@ export const HUB_ALLOWED_IPC_CHANNELS: ReadonlySet<string> = new Set([
   "host:openInTerminal",
   "host:reauthenticate",
   "host:setTitleBarTheme",
+  "host:getLocale",
+  "host:setLocale",
 ]);
 
 export const ADMIN_ONLY_IPC_CHANNELS: ReadonlySet<string> = new Set([

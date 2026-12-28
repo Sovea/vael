@@ -100,6 +100,12 @@ export interface HostBridge {
   reauthenticate?(): Promise<boolean>;
   /** Synchronizes native desktop window chrome (e.g. Windows titleBarOverlay) with the active Web theme. */
   setTitleBarTheme?(input: HostTitleBarThemeInput): Promise<void>;
+  /** Returns the persisted desktop locale preference (`"system" | SupportedLocale`). */
+  getLocale?(): string;
+  /** Synchronizes locale preference from Web settings to the desktop shell (menus, tray, launcher). */
+  setLocale?(preference: string): Promise<void>;
+  /** Subscribes to locale preference changes initiated from the desktop shell. */
+  subscribeLocale?(listener: (preference: string) => void): () => void;
   /** Subscribes to OS/container lifecycle transitions such as system sleep resume. */
   subscribeLifecycle?(listener: (event: HostLifecycleEvent) => void): () => void;
 }

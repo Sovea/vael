@@ -38,17 +38,14 @@ import {
 } from "./context.js";
 
 export function registerDaemonCommands(program: Command, ctx: CliCommandContext): void {
-  const { runtimeMeta, printOutput, buildDaemonServiceSpec } = ctx;
+  const { runtimeMeta, printOutput, buildDaemonServiceSpec, i18n } = ctx;
+  const { t } = i18n;
 
   // --- daemon ---
-  const daemonCmd = program
-    .command("daemon")
-    .description(`Manage the local ${BRAND.daemonBin} control plane`);
+  const daemonCmd = program.command("daemon").description(t("cli.cmd.daemon.description"));
   daemonCmd
     .command("start")
-    .description(
-      `Start ${BRAND.daemonBin} persistently in the background (uses systemd --user / launchd when available, or detached daemon)`,
-    )
+    .description(t("cli.cmd.daemon.start.description"))
     .option("--host <host>", "Bind host", readBrandEnv("HOST"))
     .option("--port <port>", "Bind port", readBrandEnv("PORT"))
     .option(
@@ -272,7 +269,7 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
 
   daemonCmd
     .command("status")
-    .description(`Check local ${BRAND.daemonBin} daemon status, supervisor backend, and health`)
+    .description(t("cli.cmd.daemon.status.description"))
     .option(
       "--data-dir <dir>",
       "Data directory",
@@ -371,9 +368,7 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
 
   daemonCmd
     .command("stop")
-    .description(
-      `Stop the local ${BRAND.daemonBin} daemon cleanly (handles OS service or background process)`,
-    )
+    .description(t("cli.cmd.daemon.stop.description"))
     .option(
       "--data-dir <dir>",
       "Data directory",
@@ -393,7 +388,7 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
 
   daemonCmd
     .command("restart")
-    .description(`Restart the local ${BRAND.daemonBin} daemon using its saved configuration`)
+    .description(t("cli.cmd.daemon.restart.description"))
     .option(
       "--data-dir <dir>",
       "Data directory",
@@ -494,7 +489,7 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
 
   daemonCmd
     .command("logs")
-    .description(`Show or follow local ${BRAND.daemonBin} daemon logs`)
+    .description(t("cli.cmd.daemon.logs.description"))
     .option("-n, --lines <n>", "Number of trailing lines to print", "80")
     .option("-f, --follow", "Stream log output continuously", false)
     .option(
@@ -509,9 +504,7 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
 
   daemonCmd
     .command("token")
-    .description(
-      `Print the bearer token used by this ${BRAND.daemonBin} hub for remote browser & node access`,
-    )
+    .description(t("cli.cmd.daemon.token.description"))
     .option(
       "--data-dir <dir>",
       "Data directory",
@@ -556,9 +549,7 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
 
   daemonCmd
     .command("compact")
-    .description(
-      `Compact ${BRAND.cli}.db (reclaim freelist pages, truncate legacy oversized tool events, scrub expired outbox payloads, enable incremental vacuum, and checkpoint WAL)`,
-    )
+    .description(t("cli.cmd.daemon.compact.description"))
     .option(
       "--data-dir <dir>",
       "Data directory",

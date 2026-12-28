@@ -1,4 +1,5 @@
 import { gunzipSync, gzipSync } from "node:zlib";
+import { createSyncTranslator } from "@vael/i18n/sync";
 import type {
   ColdToolPayloadsMap,
   HubDrainStatus,
@@ -544,27 +545,39 @@ export class ControlPlaneContext {
   }
 
   private maybeDispatchWebPushForEvent(ev: VaelEvent): void {
-    let title: string | null = null;
-    let body = "";
-    let tag: string | undefined;
-
     if (ev.type === "decision.requested") {
-      title = `${BRAND.name} — Decision needed`;
-      body = String(ev.payload.title ?? "An agent is waiting for your decision.");
-      tag = `${BRAND.cli}-decision-${ev.taskId ?? ev.seq}`;
+      const enTr = createSyncTranslator("en", BRAND);
+      const decisionTitle = ev.payload.title ? String(ev.payload.title) : null;
+      this.dispatchPushAsync({
+        title: enTr.t("push.decisionNeeded.title"),
+        body: decisionTitle ?? enTr.t("push.decisionNeeded.bodyFallback"),
+        localize: (locale) => {
+          const tr = createSyncTranslator(locale, BRAND);
+          return {
+            title: tr.t("push.decisionNeeded.title"),
+            body: decisionTitle ?? tr.t("push.decisionNeeded.bodyFallback"),
+          };
+        },
+        taskId: ev.taskId ?? null,
+        tag: `${BRAND.cli}-decision-${ev.taskId ?? ev.seq}`,
+      });
     } else if (ev.type === "run.failed") {
-      title = `${BRAND.name} — Run failed`;
-      body = String(ev.payload.error ?? "An agent run encountered an error.");
-      tag = `${BRAND.cli}-failed-${ev.taskId ?? ev.seq}`;
+      const enTr = createSyncTranslator("en", BRAND);
+      const errText = ev.payload.error ? String(ev.payload.error) : null;
+      this.dispatchPushAsync({
+        title: enTr.t("push.runFailed.title"),
+        body: errText ?? enTr.t("push.runFailed.bodyFallback"),
+        localize: (locale) => {
+          const tr = createSyncTranslator(locale, BRAND);
+          return {
+            title: tr.t("push.runFailed.title"),
+            body: errText ?? tr.t("push.runFailed.bodyFallback"),
+          };
+        },
+        taskId: ev.taskId ?? null,
+        tag: `${BRAND.cli}-failed-${ev.taskId ?? ev.seq}`,
+      });
     }
-
-    if (!title) return;
-    this.dispatchPushAsync({
-      title,
-      body,
-      taskId: ev.taskId ?? null,
-      tag,
-    });
   }
 
   /**

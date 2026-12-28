@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
+    "@vael/i18n": "workspace:*",
     "@vael/node": "workspace:*",
     "@vael/shared": "workspace:*",
     "better-sqlite3": "^13.2.0",

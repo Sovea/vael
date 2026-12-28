@@ -1,3 +1,4 @@
+import { DEFAULT_LOCALE, matchSupportedLocale, type RuntimeLocale } from "@vael/i18n";
 import {
   BRAND,
   createPrefixedId,
@@ -109,6 +110,8 @@ export interface VapidKeyPair {
 export interface PushNotificationPayload {
   title: string;
   body: string;
+  /** Optional per-subscription locale renderer used when delivering to multi-locale devices. */
+  localize?: (locale: RuntimeLocale) => { title: string; body: string };
   taskId?: string | null;
   tag?: string;
   badgeCount?: number;
@@ -277,6 +280,7 @@ export class VaelPushService {
     const now = Date.now();
     const endpoint = input.endpoint.trim();
     const label = input.deviceLabel?.trim() || inferDeviceLabel(userAgent);
+    const locale = normalizePushLocale(input.locale);
 
     let savedId = "";
     let createdAt = now;
@@ -300,6 +304,7 @@ export class VaelPushService {
             auth: input.keys.auth,
             deviceLabel: label,
             userAgent: userAgent.slice(0, 240),
+            locale,
             consecutiveFailures: 0,
             lastError: null,
             lastFailedAt: null,
@@ -318,6 +323,7 @@ export class VaelPushService {
             auth: input.keys.auth,
             deviceLabel: label,
             userAgent: userAgent.slice(0, 240),
+            locale,
             createdAt: now,
             updatedAt: now,
             lastSentAt: null,
@@ -332,6 +338,29 @@ export class VaelPushService {
       createdAt,
       lastSentAt,
     };
+  }
+
+  updateSubscriptionLocale(endpoint: string, locale: string): boolean {
+    const trimmed = endpoint.trim();
+    if (!trimmed) return false;
+    const normalizedLocale = normalizePushLocale(locale);
+    let updated = false;
+    this.sqlite.transaction(() => {
+      const existing = this.db
+        .select()
+        .from(pushSubscriptions)
+        .where(eq(pushSubscriptions.endpoint, trimmed))
+        .get();
+      if (existing) {
+        this.db
+          .update(pushSubscriptions)
+          .set({ locale: normalizedLocale, updatedAt: Date.now() })
+          .where(eq(pushSubscriptions.id, existing.id))
+          .run();
+        updated = true;
+      }
+    })();
+    return updated;
   }
 
   removeSubscription(endpoint: string): boolean {
@@ -363,15 +392,28 @@ export class VaelPushService {
     }
 
     const vapid = this.getOrCreateVapidKeys();
-    const wirePayload = JSON.stringify({
-      title: payload.title,
-      body: payload.body,
+    const baseWireFields = {
       taskId: payload.taskId ?? null,
       tag:
         payload.tag ?? (payload.taskId ? `${BRAND.cli}-${payload.taskId}` : `${BRAND.cli}-general`),
       badgeCount: typeof payload.badgeCount === "number" ? payload.badgeCount : undefined,
       url: payload.url ?? (payload.taskId ? `/?task=${encodeURIComponent(payload.taskId)}` : "/"),
-    });
+    };
+    const localizedPayloads = new Map<RuntimeLocale, string>();
+    const getWirePayloadForLocale = (rawLocale: string | null | undefined): string => {
+      const locale = normalizePushLocale(rawLocale);
+      let wire = localizedPayloads.get(locale);
+      if (!wire) {
+        const rendered = payload.localize ? payload.localize(locale) : payload;
+        wire = JSON.stringify({
+          title: rendered.title,
+          body: rendered.body,
+          ...baseWireFields,
+        });
+        localizedPayloads.set(locale, wire);
+      }
+      return wire;
+    };
 
     let sent = 0;
     let failed = 0;
@@ -389,7 +431,7 @@ export class VaelPushService {
               endpoint: row.endpoint,
               keys: { p256dh: row.p256dh, auth: row.auth },
             },
-            wirePayload,
+            getWirePayloadForLocale(row.locale),
             vapid,
           );
           sent += 1;
@@ -470,6 +512,11 @@ export class VaelPushService {
       ? { sent, failed, removed, errors: [...errors] }
       : { sent, failed, removed };
   }
+}
+
+function normalizePushLocale(raw: string | null | undefined): RuntimeLocale {
+  if (!raw) return DEFAULT_LOCALE;
+  return matchSupportedLocale(raw) ?? DEFAULT_LOCALE;
 }
 
 function inferDeviceLabel(userAgent: string): string {

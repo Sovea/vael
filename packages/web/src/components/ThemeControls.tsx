@@ -1,6 +1,7 @@
 import { Menu } from "@base-ui/react/menu";
 import { Radio } from "@base-ui/react/radio";
 import { RadioGroup } from "@base-ui/react/radio-group";
+import { useT } from "@vael/i18n/react";
 import { Check, Copy, Download, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
 import { useId, useState } from "react";
 import {
@@ -203,27 +204,31 @@ export function ThemeSpecimenPicker({
   palettePreference: PalettePreference;
   onChange: (next: ThemePreference) => void;
 }) {
+  const { t } = useT();
   const options: Array<{ value: ThemePreference; title: string; subtitle: string }> = [
     {
       value: "system",
-      title: "System",
-      subtitle: systemTheme === "dark" ? "Currently dark" : "Currently light",
+      title: t("settings.appearance.theme.system"),
+      subtitle:
+        systemTheme === "dark"
+          ? t("settings.appearance.theme.currentlyDark")
+          : t("settings.appearance.theme.currentlyLight"),
     },
     {
       value: "dark",
-      title: "Dark",
-      subtitle: "Deep Ink",
+      title: t("settings.appearance.theme.dark"),
+      subtitle: t("settings.appearance.theme.darkSubtitle"),
     },
     {
       value: "light",
-      title: "Light",
-      subtitle: "Crisp Paper",
+      title: t("settings.appearance.theme.light"),
+      subtitle: t("settings.appearance.theme.lightSubtitle"),
     },
   ];
 
   return (
     <RadioGroup
-      aria-label="Appearance"
+      aria-label={t("settings.appearance.title")}
       className={styles.specimenGrid}
       value={preference}
       onValueChange={(value) => {
@@ -254,28 +259,6 @@ export function ThemeSpecimenPicker({
   );
 }
 
-const CHROMA_OPTIONS: ReadonlyArray<{ value: PaletteChroma; label: string }> = [
-  { value: "muted", label: "Muted" },
-  { value: "balanced", label: "Balanced" },
-  { value: "vivid", label: "Vivid" },
-];
-
-const HARMONY_OPTIONS: ReadonlyArray<{ value: PaletteHarmony; label: string }> = [
-  { value: "analogous", label: "Analogous" },
-  { value: "cool-split", label: "Split" },
-  { value: "warm-gold", label: "Warm" },
-  { value: "monochrome", label: "Mono" },
-];
-
-const TINT_OPTIONS: ReadonlyArray<{ value: PaletteTint; label: string }> = [
-  { value: "neutral", label: "Neutral" },
-  { value: "subtle", label: "Subtle" },
-  { value: "rich", label: "Rich" },
-];
-
-/**
- * L2 Color Palette Picker: 5 Curated Presets + Progressive-Disclosure OKLCH Calibration Bench.
- */
 export function PalettePicker({
   preference,
   resolvedTheme,
@@ -285,6 +268,23 @@ export function PalettePicker({
   resolvedTheme: ResolvedTheme;
   onChange: (next: PalettePreference) => void;
 }) {
+  const { t } = useT();
+  const chromaOptions: ReadonlyArray<{ value: PaletteChroma; label: string }> = [
+    { value: "muted", label: t("settings.appearance.palette.chroma.muted") },
+    { value: "balanced", label: t("settings.appearance.palette.chroma.balanced") },
+    { value: "vivid", label: t("settings.appearance.palette.chroma.vivid") },
+  ];
+  const harmonyOptions: ReadonlyArray<{ value: PaletteHarmony; label: string }> = [
+    { value: "analogous", label: t("settings.appearance.palette.harmony.analogous") },
+    { value: "cool-split", label: t("settings.appearance.palette.harmony.coolSplit") },
+    { value: "warm-gold", label: t("settings.appearance.palette.harmony.warmGold") },
+    { value: "monochrome", label: t("settings.appearance.palette.harmony.monochrome") },
+  ];
+  const tintOptions: ReadonlyArray<{ value: PaletteTint; label: string }> = [
+    { value: "neutral", label: t("settings.appearance.palette.tint.neutral") },
+    { value: "subtle", label: t("settings.appearance.palette.tint.subtle") },
+    { value: "rich", label: t("settings.appearance.palette.tint.rich") },
+  ];
   const [hexDraft, setHexDraft] = useState<string | null>(null);
   const [inputClamped, setInputClamped] = useState(false);
   const [copiedJson, setCopiedJson] = useState(false);
@@ -350,7 +350,7 @@ export function PalettePicker({
   return (
     <div className={styles.paletteWrap}>
       <RadioGroup
-        aria-label="Color palette"
+        aria-label={t("settings.appearance.palette.sectionTitle")}
         className={styles.paletteGrid}
         value={preference.id}
         onValueChange={(value) => {
@@ -390,7 +390,7 @@ export function PalettePicker({
               }}
             />
             <span className={styles.paletteTileCopy}>
-              <span className={styles.paletteName}>Custom</span>
+              <span className={styles.paletteName}>{t("settings.appearance.palette.custom")}</span>
               <span className={styles.paletteSub}>
                 OKLCH · {Math.round(preference.custom.hue)}°
               </span>
@@ -404,7 +404,7 @@ export function PalettePicker({
           <div className={styles.benchGroup}>
             <div className={styles.benchLabelRow}>
               <span className={styles.benchLabel}>
-                Primary hue
+                {t("settings.appearance.palette.primaryHue")}
                 <span className={styles.hueDegree}>{Math.round(preference.custom.hue)}°</span>
               </span>
               <label className={styles.hexInputWrap}>
@@ -468,7 +468,7 @@ export function PalettePicker({
               </fieldset>
 
               <div className={styles.benchSegmented} style={{ width: 196 }}>
-                {CHROMA_OPTIONS.map((opt) => (
+                {chromaOptions.map((opt) => (
                   <button
                     key={opt.value}
                     type="button"
@@ -485,9 +485,11 @@ export function PalettePicker({
 
           <div className={styles.benchTwoCol}>
             <div className={styles.benchGroup}>
-              <span className={styles.benchLabel}>Companion harmony</span>
+              <span className={styles.benchLabel}>
+                {t("settings.appearance.palette.companionHarmony")}
+              </span>
               <div className={styles.benchSegmented}>
-                {HARMONY_OPTIONS.map((opt) => (
+                {harmonyOptions.map((opt) => (
                   <button
                     key={opt.value}
                     type="button"
@@ -502,9 +504,11 @@ export function PalettePicker({
             </div>
 
             <div className={styles.benchGroup}>
-              <span className={styles.benchLabel}>Surface tint</span>
+              <span className={styles.benchLabel}>
+                {t("settings.appearance.palette.surfaceTint")}
+              </span>
               <div className={styles.benchSegmented}>
-                {TINT_OPTIONS.map((opt) => (
+                {tintOptions.map((opt) => (
                   <button
                     key={opt.value}
                     type="button"
@@ -537,7 +541,7 @@ export function PalettePicker({
                   aria-label="Theme JSON recipe"
                 />
                 <button type="button" className={styles.benchActionBtn} onClick={handleApplyImport}>
-                  Apply
+                  {t("common.actions.apply")}
                 </button>
               </div>
               {importError && <span className={styles.importError}>{importError}</span>}
@@ -547,13 +551,17 @@ export function PalettePicker({
           <div className={styles.benchFooter}>
             <div className={styles.contrastBadges}>
               <span className={styles.contrastPill}>
-                Dark <span className={styles.contrastOk}>{darkRatio.toFixed(1)}:1 AA</span>
+                {t("settings.appearance.theme.dark")}{" "}
+                <span className={styles.contrastOk}>{darkRatio.toFixed(1)}:1 AA</span>
               </span>
               <span className={styles.contrastPill}>
-                Light <span className={styles.contrastOk}>{lightRatio.toFixed(1)}:1 AA</span>
+                {t("settings.appearance.theme.light")}{" "}
+                <span className={styles.contrastOk}>{lightRatio.toFixed(1)}:1 AA</span>
               </span>
               {inputClamped && (
-                <span className={styles.clampedHint}>Auto-calibrated for contrast</span>
+                <span className={styles.clampedHint}>
+                  {t("settings.appearance.palette.autoCalibrated")}
+                </span>
               )}
             </div>
 
@@ -564,7 +572,9 @@ export function PalettePicker({
                 onClick={() => void handleCopyJson()}
               >
                 {copiedJson ? <Check size={12} /> : <Copy size={12} />}
-                {copiedJson ? "Copied" : "Copy JSON"}
+                {copiedJson
+                  ? t("common.actions.copied")
+                  : t("settings.appearance.palette.copyJson")}
               </button>
               <button
                 type="button"
@@ -575,7 +585,7 @@ export function PalettePicker({
                 }}
               >
                 <Download size={12} />
-                Import
+                {t("common.actions.import")}
               </button>
               <button
                 type="button"
@@ -587,7 +597,7 @@ export function PalettePicker({
                 }}
               >
                 <RotateCcw size={12} />
-                Reset
+                {t("common.actions.reset")}
               </button>
             </div>
           </div>
@@ -625,11 +635,23 @@ export function ThemeMenuTrigger({
   showLabel?: boolean;
   iconSize?: number;
 }) {
-  const label = themePreferenceLabel(preference);
+  const { t } = useT();
+  const localizedThemeLabel = (pref: ThemePreference): string =>
+    pref === "system"
+      ? t("settings.appearance.theme.system")
+      : pref === "dark"
+        ? t("settings.appearance.theme.dark")
+        : t("settings.appearance.theme.light");
+
+  const label = localizedThemeLabel(preference);
+  const resolvedSystemLabel =
+    systemTheme === "dark"
+      ? t("settings.appearance.theme.dark")
+      : t("settings.appearance.theme.light");
   const title =
     preference === "system"
-      ? `Appearance: System (${systemTheme === "dark" ? "Dark" : "Light"})`
-      : `Appearance: ${label}`;
+      ? t("settings.appearance.theme.menuTitleSystem", { resolved: resolvedSystemLabel })
+      : t("settings.appearance.theme.menuTitle", { label });
   const effectiveTheme = resolvedTheme ?? (preference === "system" ? systemTheme : preference);
 
   return (
@@ -659,13 +681,11 @@ export function ThemeMenuTrigger({
                 <Menu.RadioItem key={opt} value={opt} className={styles.menuItem}>
                   <span className={styles.menuItemLeft}>
                     {renderThemeIcon(opt, 13)}
-                    <span>{themePreferenceLabel(opt)}</span>
+                    <span>{localizedThemeLabel(opt)}</span>
                   </span>
                   <span className={styles.menuItemRight}>
                     {opt === "system" && (
-                      <span className={styles.menuItemMeta}>
-                        {systemTheme === "dark" ? "Dark" : "Light"}
-                      </span>
+                      <span className={styles.menuItemMeta}>{resolvedSystemLabel}</span>
                     )}
                     <Menu.RadioItemIndicator className={styles.activeDot} />
                   </span>
@@ -676,7 +696,10 @@ export function ThemeMenuTrigger({
             {palettePreference && onPaletteChange && (
               <>
                 <div className={styles.menuDivider} />
-                <fieldset className={styles.quickSwatchRow} aria-label="Quick color palette">
+                <fieldset
+                  className={styles.quickSwatchRow}
+                  aria-label={t("settings.appearance.palette.quickAria")}
+                >
                   {PALETTE_PRESET_ORDER.map((id) => {
                     const preset = CURATED_PALETTE_PRESETS[id];
                     const colors = preset[effectiveTheme];
@@ -711,8 +734,10 @@ export function ThemeMenuTrigger({
                         type="button"
                         className={styles.quickSwatchBtn}
                         data-active={active}
-                        title={`Custom (${Math.round(palettePreference.custom.hue)}°)`}
-                        aria-label="Custom palette"
+                        title={t("settings.appearance.palette.customTitle", {
+                          hue: Math.round(palettePreference.custom.hue),
+                        })}
+                        aria-label={t("settings.appearance.palette.custom")}
                         onClick={() => onPaletteChange({ ...palettePreference, id: "custom" })}
                       >
                         <span

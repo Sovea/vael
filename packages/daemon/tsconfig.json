@@ -4,6 +4,6 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "references": [{ "path": "../shared" }, { "path": "../node" }],
+  "references": [{ "path": "../shared" }, { "path": "../i18n" }, { "path": "../node" }],
   "include": ["src"]
 }

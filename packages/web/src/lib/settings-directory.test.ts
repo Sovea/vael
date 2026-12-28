@@ -1,3 +1,4 @@
+import { createSyncTranslator } from "@vael/i18n/sync";
 import { describe, expect, it } from "vitest";
 import {
   normalizeSettingsTab,
@@ -46,5 +47,24 @@ describe("settings-directory", () => {
 
     expect(searchSettings("   ")).toEqual([]);
     expect(searchSettings("zzzz-nonexistent")).toEqual([]);
+  });
+
+  it("supports bilingual search when localized to zh-CN", () => {
+    const { t } = createSyncTranslator("zh-CN");
+
+    const zhLanguage = searchSettings("语言", t);
+    expect(zhLanguage[0]?.entry.id).toBe("appearance-language");
+    expect(zhLanguage[0]?.entry.title).toBe("界面语言");
+
+    // Canonical English keywords still match in zh-CN mode
+    const enLanguage = searchSettings("language", t);
+    expect(enLanguage[0]?.entry.id).toBe("appearance-language");
+    expect(enLanguage[0]?.entry.title).toBe("界面语言");
+
+    const zhProxy = searchSettings("代理", t);
+    expect(zhProxy.some((m) => m.entry.id === "fleet-nodes")).toBe(true);
+
+    const enTls = searchSettings("tls", t);
+    expect(enTls[0]?.entry.id).toBe("system-tls");
   });
 });

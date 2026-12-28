@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import type { AttachmentRecord, AttachmentSource } from "@vael/shared";
 import {
   AlertCircle,
@@ -490,6 +491,7 @@ export function AttachmentTextModal({
   onOpenInInspector?: (path: string) => void;
   onClose: () => void;
 }) {
+  const { t } = useT();
   const [text, setText] = useState<string | null>(localText ?? null);
   const [truncated, setTruncated] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -554,7 +556,7 @@ export function AttachmentTextModal({
             <span className={styles.textModalMeta}>
               {lineCount && lineCount > 0 ? (
                 <>
-                  <span>{lineCount.toLocaleString()} lines</span>
+                  <span>{t("common.units.lines", { count: lineCount })}</span>
                   <span>{formatAttachmentSize(sizeBytes)}</span>
                 </>
               ) : (
@@ -1282,6 +1284,7 @@ export function RunAttachmentGallery({
   align?: "start" | "end";
   onOpenFile?: (filePath: string) => void;
 }) {
+  const { t } = useT();
   const [expanded, setExpanded] = useState(false);
   const [listModalOpen, setListModalOpen] = useState(false);
   const [listQuery, setListQuery] = useState("");
@@ -1402,7 +1405,7 @@ export function RunAttachmentGallery({
                   <span className={styles.turnChipName}>{att.name}</span>
                   <span className={styles.turnChipMeta}>
                     {att.source === "pasted_text" && att.lineCount && att.lineCount > 0 ? (
-                      <span>{att.lineCount.toLocaleString()} lines</span>
+                      <span>{t("common.units.lines", { count: att.lineCount })}</span>
                     ) : (
                       <span>{fileMeta.ext}</span>
                     )}

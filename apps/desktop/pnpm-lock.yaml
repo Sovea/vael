@@ -14,6 +14,9 @@ importers:
       '@sovea/mirel':
         specifier: 0.1.0-beta.0
         version: 0.1.0-beta.0(electron@43.10.1(supports-color@7.2.0))(react@19.3.1)
+      '@vael/i18n':
+        specifier: file:../../packages/i18n
+        version: file:../../packages/i18n(@vael/shared@file:../../packages/shared)(react@19.3.1)
       '@vael/shared':
         specifier: file:../../packages/shared
         version: file:../../packages/shared
@@ -448,6 +451,15 @@ packages:
     engines: {node: '>=16.20.0'}
     cpu: [x64]
     os: [win32]
+
+  '@vael/i18n@file:../../packages/i18n':
+    resolution: {directory: ../../packages/i18n, type: directory}
+    peerDependencies:
+      '@vael/shared': '>=0.1.0'
+      react: '>=18.0.0'
+    peerDependenciesMeta:
+      react:
+        optional: true
 
   '@vael/shared@file:../../packages/shared':
     resolution: {directory: ../../packages/shared, type: directory}
@@ -2037,6 +2049,12 @@ snapshots:
 
   '@typescript/typescript-win32-x64@7.1.2':
     optional: true
+
+  '@vael/i18n@file:../../packages/i18n(@vael/shared@file:../../packages/shared)(react@19.3.1)':
+    dependencies:
+      '@vael/shared': file:../../packages/shared
+    optionalDependencies:
+      react: 19.3.1
 
   '@vael/shared@file:../../packages/shared':
     dependencies:

@@ -234,8 +234,15 @@ export const PushSubscribeInputSchema = z.object({
     auth: z.string().min(1),
   }),
   deviceLabel: z.string().max(120).optional(),
+  locale: z.string().max(32).optional(),
 });
 export type PushSubscribeInput = z.infer<typeof PushSubscribeInputSchema>;
+
+export const PushUpdateLocaleInputSchema = z.object({
+  endpoint: z.string().min(1),
+  locale: z.string().min(1).max(32),
+});
+export type PushUpdateLocaleInput = z.infer<typeof PushUpdateLocaleInputSchema>;
 
 export const PushUnsubscribeInputSchema = z.object({
   endpoint: z.string().min(1),

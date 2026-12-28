@@ -1,3 +1,4 @@
+import type { IcuValues } from "@vael/i18n";
 import type {
   AgentCatalogEntry,
   AgentConfigInput,
@@ -82,6 +83,7 @@ import type {
   UpdateQueuedMessageInput,
   UpdateRepoInput,
   UpsertAgentProfileInput,
+  VaelErrorI18nMeta,
   VaelEvent,
 } from "@vael/shared";
 
@@ -113,9 +115,37 @@ export class ApiError extends Error {
     readonly details?: Record<string, unknown>,
     readonly status?: number,
     readonly code?: string,
+    readonly i18n?: VaelErrorI18nMeta,
   ) {
     super(message);
   }
+}
+
+/**
+ * Formats an API / runtime error in the active UI locale:
+ * 1. Structured `err.i18n` payload from `VaelError` (highest fidelity)
+ * 2. Known `PROXY_AUTH_REQUIRED` / `VaelErrorCode` fallback message
+ * 3. Original error message
+ */
+export function formatApiError(
+  err: unknown,
+  tDynamic: (key: string, params?: IcuValues, fallback?: string) => string,
+): string {
+  if (err instanceof ApiError) {
+    if (err.i18n?.key) {
+      return tDynamic(err.i18n.key, err.i18n.params, err.message);
+    }
+    if (err.code === "PROXY_AUTH_REQUIRED") {
+      return tDynamic("errors.auth.proxyExpired", undefined, err.message);
+    }
+    if (err.code) {
+      const byCode = tDynamic(`errors.code.${err.code}`, undefined, "");
+      if (byCode) return byCode;
+    }
+    return err.message;
+  }
+  if (err instanceof Error) return err.message;
+  return String(err);
 }
 
 export function isUnauthorizedError(err: unknown): boolean {
@@ -236,7 +266,12 @@ async function apiFetch<T>(
   }
 
   const payload = (await res.json().catch(() => ({}))) as T & {
-    error?: { code?: string; message?: string; details?: Record<string, unknown> };
+    error?: {
+      code?: string;
+      message?: string;
+      details?: Record<string, unknown>;
+      i18n?: VaelErrorI18nMeta;
+    };
   };
   if (!res.ok) {
     throw new ApiError(
@@ -244,6 +279,7 @@ async function apiFetch<T>(
       payload.error?.details,
       res.status,
       payload.error?.code,
+      payload.error?.i18n,
     );
   }
   return payload;
@@ -768,6 +804,11 @@ export const vaelApi = {
   unsubscribePush: (endpoint: string) =>
     apiFetch<{ removed: boolean; status: PushStatus }>("POST", "/api/push/unsubscribe", {
       endpoint,
+    }),
+  updatePushLocale: (endpoint: string, locale: string) =>
+    apiFetch<{ updated: boolean }>("PATCH", "/api/push/locale", {
+      endpoint,
+      locale,
     }),
   sendTestPush: () => apiFetch<{ result: PushTestResult }>("POST", "/api/push/test", {}),
   getOrchestratorPreview: () =>
