@@ -717,46 +717,83 @@ export class WorktreeManager {
     }
 
     try {
-      const statusRes = await readWorktreeStatus(input.worktreePath);
-      const lines = statusRes.stdout.split("\n").filter((l) => l.trim().length > 0);
+      // Combine branch/HEAD/upstream/status checks into a single porcelain-v2 spawn and run
+      // `rev-list --count` in parallel (2 parallel spawns instead of 5 serial spawns).
+      const [statusV2Res, aheadRes] = await Promise.all([
+        execGitRaw(
+          [
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+          ],
+          input.worktreePath,
+        ),
+        tryExecGit(["rev-list", "--count", `${input.baseRef}..HEAD`], input.worktreePath),
+      ]);
+
+      let dirtyFilesCount = 0;
       let stagedCount = 0;
       let untrackedCount = 0;
-      for (const line of lines) {
-        if (line.startsWith("??")) {
+      let branchName = input.branchName;
+      let hasUpstream = false;
+      let headSha: string | null = null;
+
+      for (const rawLine of statusV2Res.stdout.split(/\r?\n/)) {
+        if (!rawLine) continue;
+        if (rawLine.startsWith("# branch.oid ")) {
+          const oid = rawLine.slice("# branch.oid ".length).trim();
+          if (oid && oid !== "(initial)") {
+            headSha = oid.slice(0, 7);
+          }
+          continue;
+        }
+        if (rawLine.startsWith("# branch.head ")) {
+          const head = rawLine.slice("# branch.head ".length).trim();
+          if (head && head !== "(detached)") {
+            branchName = head;
+          }
+          continue;
+        }
+        if (rawLine.startsWith("# branch.upstream ")) {
+          const upstream = rawLine.slice("# branch.upstream ".length).trim();
+          if (upstream) {
+            hasUpstream = true;
+          }
+          continue;
+        }
+        if (rawLine.startsWith("# ")) {
+          continue;
+        }
+        if (rawLine.startsWith("? ")) {
+          dirtyFilesCount += 1;
           untrackedCount += 1;
-        } else if (line[0] && line[0] !== " ") {
-          stagedCount += 1;
+          continue;
+        }
+        if (rawLine.startsWith("1 ") || rawLine.startsWith("2 ") || rawLine.startsWith("u ")) {
+          dirtyFilesCount += 1;
+          const indexStatus = rawLine[2];
+          if (indexStatus && indexStatus !== ".") {
+            stagedCount += 1;
+          }
         }
       }
 
-      const aheadRes = await tryExecGit(
-        ["rev-list", "--count", `${input.baseRef}..HEAD`],
-        input.worktreePath,
-      );
       const aheadCount = aheadRes?.stdout ? Number.parseInt(aheadRes.stdout, 10) || 0 : 0;
-
-      const liveBranchRes = await tryExecGit(
-        ["symbolic-ref", "--short", "HEAD"],
-        input.worktreePath,
-      );
-      const upstreamRes = await tryExecGit(
-        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-        input.worktreePath,
-      );
-      const headRes = await tryExecGit(["rev-parse", "--short", "HEAD"], input.worktreePath);
 
       return {
         mountId: input.mountId,
         mountSlug: input.mountSlug,
         nodeId: input.nodeId,
-        branchName: liveBranchRes?.stdout?.trim() || input.branchName,
+        branchName,
         baseRef: input.baseRef,
-        dirtyFilesCount: lines.length,
+        dirtyFilesCount,
         stagedCount,
         untrackedCount,
         aheadCount,
-        hasUpstream: Boolean(upstreamRes?.stdout),
-        headSha: headRes?.stdout || null,
+        hasUpstream,
+        headSha,
         error: null,
       };
     } catch (err) {

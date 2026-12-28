@@ -20,9 +20,10 @@ import {
   Shield,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { mountReviewState } from "../lib/reviews.js";
+import { seedTaskDiffSummary } from "../lib/task-diff-cache.js";
 import { useViewport } from "../lib/viewport.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/diff-inspector.module.css";
@@ -186,31 +187,46 @@ export function DiffInspectorDrawer({
     }
   }, [uiPreferences.diffDefaultExpand]);
 
+  const loadAbortRef = useRef<AbortController | null>(null);
+
   const load = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
     setLoading(true);
     setError(null);
     try {
       const [diffRes, statusRes] = await Promise.all([
-        vaelApi.getTaskDiff(taskId),
-        vaelApi.getTaskGitStatus(taskId),
+        vaelApi.getTaskDiff(taskId, { includePatches: true, signal: controller.signal }),
+        vaelApi.getTaskGitStatus(taskId, { signal: controller.signal }),
       ]);
+      if (controller.signal.aborted) return;
       setDiffs(diffRes.diffs);
+      seedTaskDiffSummary(taskId, refreshKey, diffRes.diffs);
       const map: Record<string, MountGitStatus> = {};
       for (const s of statusRes.statuses) {
         map[s.mountId] = s;
       }
       setStatusesByMount(map);
     } catch (err) {
+      if (controller.signal.aborted) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (loadAbortRef.current === controller) {
+        loadAbortRef.current = null;
+        setLoading(false);
+      }
     }
-  }, [taskId]);
+  }, [taskId, refreshKey]);
 
   useEffect(() => {
     if (refreshKey >= 0) {
       void load();
     }
+    return () => {
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    };
   }, [load, refreshKey]);
 
   // Honor View Diff focus requests coming from FilePreviewPane

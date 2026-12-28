@@ -5,9 +5,14 @@ import type {
   DelegationPolicy,
   DiscoveredSkill,
   OrchestratorReadyAgent,
-  RunTranscript,
 } from "@vael/shared";
-import { BRAND, formatPresetRuntimeParts, mcpToolName, VaelError } from "@vael/shared";
+import {
+  BRAND,
+  formatPresetRuntimeParts,
+  mcpToolName,
+  parseStoredTranscript,
+  VaelError,
+} from "@vael/shared";
 import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
 import { events, runs, taskRepos, tasks } from "../db/index.js";
 import type { BuiltProviderHandoff, HistoryReadField } from "../handoff.js";
@@ -232,8 +237,10 @@ export class PromptComposer extends ControlPlaneService {
 
   private enrichRunsWithAttachmentsForHandoff(taskRunRows: Array<typeof runs.$inferSelect>) {
     const attMap = this.services.attachments.getAttachmentsByRunIds(taskRunRows.map((r) => r.id));
+    const transcriptMap = this.ctx.getRunTranscriptJsonMap(taskRunRows);
     return taskRunRows.map((r) => ({
       ...r,
+      transcriptJson: transcriptMap.get(r.id) ?? r.transcriptJson,
       attachments: attMap.get(r.id) ?? [],
     }));
   }
@@ -668,18 +675,14 @@ export class PromptComposer extends ControlPlaneService {
       "",
     ];
 
+    const transcriptMap = this.ctx.getRunTranscriptJsonMap(topLevelPrior);
     for (let i = 0; i < topLevelPrior.length; i += 1) {
       const r = topLevelPrior[i];
       if (!r) continue;
       let reply = r.summary ?? "";
-      if (r.transcriptJson) {
-        try {
-          const parsed = JSON.parse(r.transcriptJson) as Partial<RunTranscript>;
-          if (parsed.assistantText) reply = parsed.assistantText;
-        } catch {
-          // Keep summary fallback
-        }
-      }
+      const rawTranscript = transcriptMap.get(r.id) ?? r.transcriptJson;
+      const parsed = parseStoredTranscript(rawTranscript);
+      if (parsed?.assistantText) reply = parsed.assistantText;
       const trimmedPrompt = r.prompt.trim().slice(0, 1200);
       const trimmedReply = reply.trim().slice(0, 2000);
       lines.push(`### Prior Turn ${i + 1} (${r.agentId}/${r.model}, ${r.status})`);

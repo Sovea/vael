@@ -646,15 +646,16 @@ export class AcpRegistryManager {
     options: { refresh?: boolean; proxy?: NodeProxyConfig } = {},
   ): Promise<AcpRegistryDocument> {
     const now = Date.now();
-    if (
-      !options.refresh &&
-      this.memoryCache &&
-      now - this.memoryCache.fetchedAt < this.cacheTtlMs
-    ) {
-      return this.memoryCache.doc;
+    let staleDoc: AcpRegistryDocument | null = null;
+
+    if (!options.refresh && this.memoryCache) {
+      if (now - this.memoryCache.fetchedAt < this.cacheTtlMs) {
+        return this.memoryCache.doc;
+      }
+      staleDoc = this.memoryCache.doc;
     }
 
-    if (!options.refresh && (await fileExists(this.cacheFilePath))) {
+    if (!options.refresh && !staleDoc && (await fileExists(this.cacheFilePath))) {
       try {
         const raw = await readFile(this.cacheFilePath, "utf8");
         const parsed = JSON.parse(raw) as { fetchedAt?: number; doc?: AcpRegistryDocument };
@@ -664,60 +665,76 @@ export class AcpRegistryManager {
             this.memoryCache = { fetchedAt: parsed.fetchedAt ?? now, doc: parsed.doc };
             return parsed.doc;
           }
+          staleDoc = parsed.doc;
         }
       } catch {
         // Fall through to remote fetch
       }
     }
 
-    // Coalesce concurrent registry refreshes into a single network request + atomic write.
-    if (this.inFlightRegistryFetch) {
-      return await this.inFlightRegistryFetch;
-    }
+    const startNetworkRefresh = (): Promise<AcpRegistryDocument> => {
+      // Coalesce concurrent registry refreshes into a single network request + atomic write.
+      if (this.inFlightRegistryFetch) {
+        return this.inFlightRegistryFetch;
+      }
 
-    const fetchPromise = (async (): Promise<AcpRegistryDocument> => {
-      const fetchNow = Date.now();
-      try {
-        const res = await fetchWithProxy(this.registryUrl, {
-          headers: { Accept: "application/json" },
-          signal: AbortSignal.timeout(10_000),
-          proxy: options.proxy,
-        });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-        const doc = (await res.json()) as AcpRegistryDocument;
-        if (!Array.isArray(doc.agents)) {
-          throw new Error("Invalid ACP registry payload");
-        }
-        await this.writeCacheFileAtomic(JSON.stringify({ fetchedAt: fetchNow, doc }, null, 2));
-        this.memoryCache = { fetchedAt: fetchNow, doc };
-        return doc;
-      } catch {
-        if (await fileExists(this.cacheFilePath)) {
-          try {
-            const raw = await readFile(this.cacheFilePath, "utf8");
-            const parsed = JSON.parse(raw) as { doc?: AcpRegistryDocument };
-            if (parsed.doc && Array.isArray(parsed.doc.agents)) {
-              this.memoryCache = { fetchedAt: fetchNow, doc: parsed.doc };
-              return parsed.doc;
-            }
-          } catch {
-            // Ignore corrupted cache
+      const fetchPromise = (async (): Promise<AcpRegistryDocument> => {
+        const fetchNow = Date.now();
+        try {
+          const res = await fetchWithProxy(this.registryUrl, {
+            headers: { Accept: "application/json" },
+            signal: AbortSignal.timeout(10_000),
+            proxy: options.proxy,
+          });
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
           }
+          const doc = (await res.json()) as AcpRegistryDocument;
+          if (!Array.isArray(doc.agents)) {
+            throw new Error("Invalid ACP registry payload");
+          }
+          await this.writeCacheFileAtomic(JSON.stringify({ fetchedAt: fetchNow, doc }, null, 2));
+          this.memoryCache = { fetchedAt: fetchNow, doc };
+          return doc;
+        } catch {
+          if (staleDoc) {
+            this.memoryCache = { fetchedAt: fetchNow, doc: staleDoc };
+            return staleDoc;
+          }
+          if (await fileExists(this.cacheFilePath)) {
+            try {
+              const raw = await readFile(this.cacheFilePath, "utf8");
+              const parsed = JSON.parse(raw) as { doc?: AcpRegistryDocument };
+              if (parsed.doc && Array.isArray(parsed.doc.agents)) {
+                this.memoryCache = { fetchedAt: fetchNow, doc: parsed.doc };
+                return parsed.doc;
+              }
+            } catch {
+              // Ignore corrupted cache
+            }
+          }
+          return { agents: [] };
         }
-        return { agents: [] };
-      }
-    })();
+      })();
 
-    this.inFlightRegistryFetch = fetchPromise;
-    try {
-      return await fetchPromise;
-    } finally {
-      if (this.inFlightRegistryFetch === fetchPromise) {
-        this.inFlightRegistryFetch = null;
-      }
+      this.inFlightRegistryFetch = fetchPromise;
+      void fetchPromise.finally(() => {
+        if (this.inFlightRegistryFetch === fetchPromise) {
+          this.inFlightRegistryFetch = null;
+        }
+      });
+      return fetchPromise;
+    };
+
+    // Stale-while-revalidate: when a cached registry exists on disk or in memory, return it
+    // immediately and refresh in the background so startup never blocks on a 10s network timeout.
+    if (staleDoc && !options.refresh) {
+      this.memoryCache = { fetchedAt: now, doc: staleDoc };
+      void startNetworkRefresh();
+      return staleDoc;
     }
+
+    return await startNetworkRefresh();
   }
 
   async testProxy(options?: {

@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { access, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -12,6 +13,8 @@ import { isGitDirectory } from "./repo-fs.js";
 
 const MAX_FILE_PATCH_BYTES = 200_000;
 const MAX_RANGE_COMMITS = 200;
+const DIFF_STREAM_TIMEOUT_MS = 45_000;
+const UNTRACKED_READ_CONCURRENCY = 8;
 
 async function exists(p: string): Promise<boolean> {
   try {
@@ -58,6 +61,260 @@ function buildUntrackedUnifiedPatch(
     "",
   ];
   return { patch: header.join("\n"), lineCount };
+}
+
+export interface ParsedPatchEntry {
+  patch: string;
+  truncated: boolean;
+}
+
+/**
+ * Unquotes a Git C-style quoted path if present (fallback when a filename contains control chars
+ * or double quotes even under `-c core.quotePath=false`).
+ */
+function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('"') || !trimmed.endsWith('"') || trimmed.length < 2) {
+    return trimmed;
+  }
+  const inner = trimmed.slice(1, -1);
+  let out = "";
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch !== "\\") {
+      out += ch;
+      continue;
+    }
+    const next = inner[i + 1];
+    if (next === undefined) break;
+    i += 1;
+    if (next === "n") out += "\n";
+    else if (next === "r") out += "\r";
+    else if (next === "t") out += "\t";
+    else if (next === "\\" || next === '"') out += next;
+    else out += next;
+  }
+  return out;
+}
+
+/**
+ * Resolves the destination path of a `diff --git ...` header line.
+ * Uses the exact `(oldPath, path)` pairs from `git diff -z --numstat` first so paths containing
+ * spaces or ` b/` tokens are always matched unambiguously.
+ */
+function resolveDiffHeaderPath(
+  headerRest: string,
+  headerLookup: ReadonlyMap<string, string>,
+): string | null {
+  const direct = headerLookup.get(headerRest);
+  if (direct) return direct;
+
+  // Fallback for paths not in the lookup (e.g. direct parser unit tests):
+  // For identical old/new paths `a/<X> b/<X>`, check exact midpoint split first.
+  if (headerRest.startsWith("a/") && headerRest.length >= 5) {
+    const mid = (headerRest.length - 1) / 2;
+    if (Number.isInteger(mid) && headerRest[mid] === " ") {
+      const left = headerRest.slice(2, mid);
+      const rightPart = headerRest.slice(mid + 1);
+      if (rightPart === `b/${left}`) {
+        return left;
+      }
+    }
+  }
+
+  const markerIdx = headerRest.lastIndexOf(" b/");
+  if (markerIdx >= 0) {
+    return unquoteGitPath(headerRest.slice(markerIdx + 3));
+  }
+  return null;
+}
+
+/**
+ * Stateful streaming parser for a single multi-file `git diff --no-color` output.
+ * Caps each file's buffered patch at `maxPatchBytes` on the fly and discards overflow bytes
+ * immediately so one giant generated/lock file never blows memory or `maxBuffer`.
+ */
+export class StreamingUnifiedDiffParser {
+  private readonly patches = new Map<string, ParsedPatchEntry>();
+  private readonly headerLookup: ReadonlyMap<string, string>;
+  private readonly maxPatchBytes: number;
+  private pendingFragment = "";
+  private currentPath: string | null = null;
+  private currentChunks: string[] = [];
+  private currentLength = 0;
+  private currentTruncated = false;
+  private inFileHeader = false;
+
+  constructor(
+    headerLookup: ReadonlyMap<string, string> = new Map(),
+    maxPatchBytes = MAX_FILE_PATCH_BYTES,
+  ) {
+    this.headerLookup = headerLookup;
+    this.maxPatchBytes = maxPatchBytes;
+  }
+
+  pushChunk(chunk: string): void {
+    const combined = this.pendingFragment + chunk;
+    const lines = combined.split("\n");
+    this.pendingFragment = lines.pop() ?? "";
+    for (const rawLine of lines) {
+      this.processLine(rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine);
+    }
+  }
+
+  finish(): Map<string, ParsedPatchEntry> {
+    if (this.pendingFragment.length > 0) {
+      const line = this.pendingFragment.endsWith("\r")
+        ? this.pendingFragment.slice(0, -1)
+        : this.pendingFragment;
+      this.pendingFragment = "";
+      this.processLine(line);
+    }
+    this.commitCurrent();
+    return this.patches;
+  }
+
+  private commitCurrent(): void {
+    if (!this.currentPath) return;
+    const patch = this.currentChunks.length > 0 ? `${this.currentChunks.join("")}` : "";
+    this.patches.set(this.currentPath, {
+      patch,
+      truncated: this.currentTruncated,
+    });
+    this.currentPath = null;
+    this.currentChunks = [];
+    this.currentLength = 0;
+    this.currentTruncated = false;
+    this.inFileHeader = false;
+  }
+
+  private processLine(line: string): void {
+    if (line.startsWith("diff --git ")) {
+      this.commitCurrent();
+      const rest = line.slice("diff --git ".length);
+      this.currentPath = resolveDiffHeaderPath(rest, this.headerLookup);
+      this.currentChunks = [];
+      this.currentLength = 0;
+      this.currentTruncated = false;
+      this.inFileHeader = true;
+      this.appendLine(line);
+      return;
+    }
+
+    if (this.currentPath === null && !this.inFileHeader) {
+      return;
+    }
+
+    if (this.inFileHeader) {
+      if (line.startsWith("@@ ")) {
+        this.inFileHeader = false;
+      } else if (line.startsWith("rename to ")) {
+        this.currentPath = unquoteGitPath(line.slice("rename to ".length));
+      } else if (line.startsWith("copy to ")) {
+        this.currentPath = unquoteGitPath(line.slice("copy to ".length));
+      } else if (line.startsWith("+++ b/") && !this.currentPath) {
+        this.currentPath = unquoteGitPath(line.slice("+++ b/".length));
+      } else if (line.startsWith("--- a/") && !this.currentPath) {
+        this.currentPath = unquoteGitPath(line.slice("--- a/".length));
+      }
+    }
+
+    this.appendLine(line);
+  }
+
+  private appendLine(line: string): void {
+    if (this.currentTruncated) return;
+    const withNewline = `${line}\n`;
+    if (this.currentLength + withNewline.length > this.maxPatchBytes) {
+      const remaining = this.maxPatchBytes - this.currentLength;
+      if (remaining > 0) {
+        this.currentChunks.push(`${withNewline.slice(0, remaining)}\n`);
+        this.currentLength = this.maxPatchBytes;
+      }
+      this.currentTruncated = true;
+      return;
+    }
+    this.currentChunks.push(withNewline);
+    this.currentLength += withNewline.length;
+  }
+}
+
+/**
+ * Streams a single `git diff --no-color -M` invocation for the entire worktree so collecting
+ * patches across dozens or hundreds of files takes O(1) process spawns with bounded memory.
+ */
+async function collectTrackedPatchesStreaming(
+  worktreePath: string,
+  diffTarget: string[],
+  headerLookup: ReadonlyMap<string, string>,
+  maxPatchBytes = MAX_FILE_PATCH_BYTES,
+): Promise<Map<string, ParsedPatchEntry>> {
+  return new Promise((resolve) => {
+    const parser = new StreamingUnifiedDiffParser(headerLookup, maxPatchBytes);
+    const child = spawn(
+      "git",
+      ["-c", "core.quotePath=false", "diff", "--no-color", "-M", ...diffTarget],
+      {
+        cwd: worktreePath,
+        stdio: ["ignore", "pipe", "ignore"],
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: "0",
+        },
+      },
+    );
+
+    let settled = false;
+    const finishOnce = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(parser.finish());
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Ignore kill failures on already-exited processes
+      }
+      finishOnce();
+    }, DIFF_STREAM_TIMEOUT_MS);
+    timer.unref?.();
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      parser.pushChunk(chunk);
+    });
+    child.once("error", () => {
+      finishOnce();
+    });
+    child.once("close", () => {
+      finishOnce();
+    });
+  });
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let nextIdx = 0;
+  const runWorker = async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      const item = items[idx];
+      if (item !== undefined) {
+        results[idx] = await worker(item);
+      }
+    }
+  };
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => runWorker());
+  await Promise.all(workers);
+  return results;
 }
 
 export async function collectWorktreeDiff(input: NodeGetRepoDiffRequest): Promise<TaskRepoDiff> {
@@ -112,26 +369,28 @@ export async function collectWorktreeDiff(input: NodeGetRepoDiffRequest): Promis
   }
   // A commit range diffs from the merge base so a moved base ref does not show up as reverts.
   const diffTarget = headRef ? [`${compareRef}...${headRef}`] : [compareRef];
+  const includePatches = input.includePatches !== false;
 
-  // 1. Tracked changes (committed on task branch + staged + unstaged relative to baseRef, or
-  // only the committed range when a head ref is given)
+  // 1. Tracked metadata + untracked file list (+ commit log when full diff is requested).
   const [nameStatusRes, numstatRes, untrackedRes, logRes] = await Promise.all([
     tryExecGit(["diff", "-z", "--name-status", ...diffTarget], input.worktreePath),
     tryExecGit(["diff", "-z", "--numstat", ...diffTarget], input.worktreePath),
     headRef
       ? Promise.resolve(null)
       : tryExecGit(["ls-files", "--others", "--exclude-standard"], input.worktreePath),
-    // Commits on the task branch: the reviewed range, or everything since the base ref.
-    tryExecGit(
-      [
-        "log",
-        `--max-count=${MAX_RANGE_COMMITS}`,
-        "--format=%H%x1f%s",
-        `${compareRef}..${headRef ?? "HEAD"}`,
-      ],
-      input.worktreePath,
-    ),
+    includePatches
+      ? tryExecGit(
+          [
+            "log",
+            `--max-count=${MAX_RANGE_COMMITS}`,
+            "--format=%H%x1f%s",
+            `${compareRef}..${headRef ?? "HEAD"}`,
+          ],
+          input.worktreePath,
+        )
+      : Promise.resolve(null),
   ]);
+
   const commits: TaskDiffCommit[] = [];
   for (const line of (logRes?.stdout ?? "").split("\n")) {
     const [sha, subject] = line.split("\u001f");
@@ -143,93 +402,117 @@ export async function collectWorktreeDiff(input: NodeGetRepoDiffRequest): Promis
     statusMap.set(entry.path, mapGitStatusLetter(entry.code));
   }
 
+  const numstatEntries = parseNumstatZ(numstatRes?.stdout ?? "");
+  const headerLookup = new Map<string, string>();
+  let hasNonBinaryTracked = false;
+  for (const entry of numstatEntries) {
+    const isBinary = entry.addStr === "-" || entry.delStr === "-";
+    if (!isBinary) hasNonBinaryTracked = true;
+    const oldSide = entry.oldPath ?? entry.path;
+    headerLookup.set(`a/${oldSide} b/${entry.path}`, entry.path);
+  }
+
+  const untrackedPaths = (untrackedRes?.stdout ?? "").split("\n").filter(Boolean);
+
+  // 2. When full patches are requested, stream all tracked patches in a SINGLE git process
+  // while reading untracked files with bounded concurrency in parallel.
+  const [trackedPatches, untrackedFileEntries] = await Promise.all([
+    includePatches && hasNonBinaryTracked
+      ? collectTrackedPatchesStreaming(input.worktreePath, diffTarget, headerLookup)
+      : Promise.resolve(new Map<string, ParsedPatchEntry>()),
+    includePatches && untrackedPaths.length > 0
+      ? mapWithConcurrency(
+          untrackedPaths,
+          UNTRACKED_READ_CONCURRENCY,
+          async (relPath): Promise<TaskDiffFile | null> => {
+            const fullPath = path.join(input.worktreePath, relPath);
+            try {
+              const st = await stat(fullPath);
+              if (!st.isFile()) return null;
+              if (st.size > MAX_FILE_PATCH_BYTES) {
+                return {
+                  path: relPath,
+                  status: "untracked",
+                  additions: 0,
+                  deletions: 0,
+                  isBinary: false,
+                  truncated: true,
+                  patch: "",
+                };
+              }
+              const buf = await readFile(fullPath);
+              if (buf.includes(0)) {
+                return {
+                  path: relPath,
+                  status: "untracked",
+                  additions: 0,
+                  deletions: 0,
+                  isBinary: true,
+                  truncated: false,
+                  patch: "",
+                };
+              }
+              const { patch, lineCount } = buildUntrackedUnifiedPatch(
+                relPath,
+                buf.toString("utf8"),
+              );
+              return {
+                path: relPath,
+                status: "untracked",
+                additions: lineCount,
+                deletions: 0,
+                isBinary: false,
+                truncated: false,
+                patch,
+              };
+            } catch {
+              return null;
+            }
+          },
+        )
+      : Promise.resolve(
+          untrackedPaths.map(
+            (relPath): TaskDiffFile => ({
+              path: relPath,
+              status: "untracked",
+              additions: 0,
+              deletions: 0,
+              isBinary: false,
+              truncated: false,
+              patch: "",
+            }),
+          ),
+        ),
+  ]);
+
   const files: TaskDiffFile[] = [];
   let totalAdditions = 0;
   let totalDeletions = 0;
 
-  for (const entry of parseNumstatZ(numstatRes?.stdout ?? "")) {
-    const { addStr, delStr, path: filePath, oldPath } = entry;
+  for (const entry of numstatEntries) {
+    const { addStr, delStr, path: filePath } = entry;
     const isBinary = addStr === "-" || delStr === "-";
     const additions = isBinary ? 0 : Number.parseInt(addStr, 10) || 0;
     const deletions = isBinary ? 0 : Number.parseInt(delStr, 10) || 0;
     totalAdditions += additions;
     totalDeletions += deletions;
 
-    let patch = "";
-    let truncated = false;
-    if (!isBinary) {
-      const patchRes = await tryExecGit(
-        ["diff", "--no-color", ...diffTarget, "--", ...(oldPath ? [oldPath] : []), filePath],
-        input.worktreePath,
-      );
-      const rawPatch = patchRes?.stdout ? `${patchRes.stdout}\n` : "";
-      if (rawPatch.length > MAX_FILE_PATCH_BYTES) {
-        patch = `${rawPatch.slice(0, MAX_FILE_PATCH_BYTES)}\n`;
-        truncated = true;
-      } else {
-        patch = rawPatch;
-      }
-    }
-
+    const streamed = !isBinary && includePatches ? trackedPatches.get(filePath) : undefined;
     files.push({
       path: filePath,
       status: statusMap.get(filePath) ?? "modified",
       additions,
       deletions,
       isBinary,
-      truncated,
-      patch,
+      truncated: streamed?.truncated ?? false,
+      patch: streamed?.patch ?? "",
     });
   }
 
-  // 2. Untracked new files -> synthesize valid unified diff patches for @pierre/diffs
-  if (untrackedRes?.stdout) {
-    for (const relPath of untrackedRes.stdout.split("\n").filter(Boolean)) {
-      const fullPath = path.join(input.worktreePath, relPath);
-      try {
-        const st = await stat(fullPath);
-        if (!st.isFile()) continue;
-        if (st.size > MAX_FILE_PATCH_BYTES) {
-          files.push({
-            path: relPath,
-            status: "untracked",
-            additions: 0,
-            deletions: 0,
-            isBinary: false,
-            truncated: true,
-            patch: "",
-          });
-          continue;
-        }
-        const buf = await readFile(fullPath);
-        const isBinary = buf.includes(0);
-        if (isBinary) {
-          files.push({
-            path: relPath,
-            status: "untracked",
-            additions: 0,
-            deletions: 0,
-            isBinary: true,
-            truncated: false,
-            patch: "",
-          });
-          continue;
-        }
-        const { patch, lineCount } = buildUntrackedUnifiedPatch(relPath, buf.toString("utf8"));
-        totalAdditions += lineCount;
-        files.push({
-          path: relPath,
-          status: "untracked",
-          additions: lineCount,
-          deletions: 0,
-          isBinary: false,
-          truncated: false,
-          patch,
-        });
-      } catch {
-        // Ignore transient file read errors
-      }
-    }
+  for (const untrackedFile of untrackedFileEntries) {
+    if (!untrackedFile) continue;
+    totalAdditions += untrackedFile.additions;
+    files.push(untrackedFile);
   }
 
   files.sort((a, b) => a.path.localeCompare(b.path));

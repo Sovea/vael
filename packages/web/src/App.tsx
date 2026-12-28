@@ -128,7 +128,7 @@ type SidebarScopeFilter = { kind: "all" } | { kind: "repoless" } | { kind: "repo
 
 const ARCHIVE_PAGE_SIZE = 20;
 const TASK_SWITCH_GRACE_MS = 100;
-const SIDEBAR_HOVER_PREFETCH_DELAY_MS = 60;
+const SIDEBAR_HOVER_PREFETCH_DELAY_MS = 240;
 const RELOAD_SW_UPDATE_TIMEOUT_MS = 400;
 const RELOAD_STALL_FALLBACK_MS = 6000;
 
@@ -166,6 +166,7 @@ function SidebarTaskRow({
   menuOpen = false,
   onSelect,
   onPrefetch,
+  onCancelPrefetch,
   onArchive,
   onReopen,
   onOpenMenu,
@@ -186,6 +187,7 @@ function SidebarTaskRow({
   menuOpen?: boolean;
   onSelect: () => void;
   onPrefetch?: () => void;
+  onCancelPrefetch?: () => void;
   onArchive?: () => void;
   onReopen?: () => void;
   onOpenMenu?: (coords: { x: number; y: number }) => void;
@@ -357,9 +359,21 @@ function SidebarTaskRow({
                 onPrefetch();
               }, SIDEBAR_HOVER_PREFETCH_DELAY_MS);
             }}
-            onMouseLeave={clearHoverPrefetch}
+            onMouseLeave={() => {
+              clearHoverPrefetch();
+              onCancelPrefetch?.();
+            }}
             onFocus={() => {
-              if (!selected) onPrefetch?.();
+              if (!onPrefetch || selected) return;
+              clearHoverPrefetch();
+              hoverPrefetchTimerRef.current = window.setTimeout(() => {
+                hoverPrefetchTimerRef.current = null;
+                onPrefetch();
+              }, SIDEBAR_HOVER_PREFETCH_DELAY_MS);
+            }}
+            onBlur={() => {
+              clearHoverPrefetch();
+              onCancelPrefetch?.();
             }}
           >
             <div className={layout.taskRowTop}>
@@ -500,6 +514,7 @@ export function App() {
   const selectTask = useVaelStore((s) => s.selectTask);
   const focusTimelineRun = useVaelStore((s) => s.focusTimelineRun);
   const prefetchTask = useVaelStore((s) => s.prefetchTask);
+  const cancelPrefetch = useVaelStore((s) => s.cancelPrefetch);
   const syncFromBrowserLocation = useVaelStore((s) => s.syncFromBrowserLocation);
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
   const errorBanner = useVaelStore((s) => s.errorBanner);
@@ -1627,6 +1642,7 @@ export function App() {
         }
       }}
       onPrefetch={() => prefetchTask(t.id)}
+      onCancelPrefetch={() => cancelPrefetch(t.id)}
       onArchive={() => void handleSidebarArchiveTask(t, false)}
       onReopen={() => void handleSidebarReopenTask(t)}
       onOpenMenu={({ x, y }) =>

@@ -3,6 +3,7 @@ import {
   buildTaskTitlePrompt,
   isPromptInformativeForImmediateTitle,
   isSideRunTrigger,
+  parseStoredTranscript,
   parseTaskTitleResponse,
   pickLowestReasoningOptions,
   type RunTranscript,
@@ -70,12 +71,7 @@ function buildTitleFingerprint(
 }
 
 function parseTranscript(raw: string | null): RunTranscript | null {
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw) as RunTranscript;
-  } catch {
-    return null;
-  }
+  return parseStoredTranscript(raw);
 }
 
 const DEFAULT_UTILITY_TIMEOUT_MS = 28_000;
@@ -421,6 +417,7 @@ export class TaskTitleService extends ControlPlaneService {
       attachmentNames?: string[];
     }> = [];
 
+    const transcriptMap = this.ctx.getRunTranscriptJsonMap(runRows);
     for (const run of runRows) {
       const isSettled =
         run.status === "completed" ||
@@ -428,7 +425,7 @@ export class TaskTitleService extends ControlPlaneService {
         run.status === "waiting_children";
       if (isSettled) settledTurnCount += 1;
 
-      const transcript = parseTranscript(run.transcriptJson);
+      const transcript = parseTranscript(transcriptMap.get(run.id) ?? run.transcriptJson);
       const assistantText = transcript
         ? extractFinalAssistantText(transcript).trim()
         : (run.summary ?? "").trim();

@@ -265,6 +265,10 @@ export const RunToolCallRecordSchema = z.object({
   kind: z.string().optional(),
   input: z.unknown().optional(),
   output: z.unknown().optional(),
+  inputTruncated: z.boolean().optional(),
+  inputTotalChars: z.number().int().nonnegative().optional(),
+  outputTruncated: z.boolean().optional(),
+  outputTotalChars: z.number().int().nonnegative().optional(),
   startedAt: z.number().int().optional(),
   endedAt: z.number().int().optional(),
 });

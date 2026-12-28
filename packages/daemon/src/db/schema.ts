@@ -516,3 +516,11 @@ export const taskQueuedMessages = sqliteTable("task_queued_messages", {
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
 });
+
+export const runTranscripts = sqliteTable("run_transcripts", {
+  runId: text("run_id")
+    .primaryKey()
+    .references(() => runs.id, { onDelete: "cascade" }),
+  transcriptJson: text("transcript_json").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});

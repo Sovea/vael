@@ -50,7 +50,7 @@ import {
   VaelError,
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
-import { and, asc, desc, eq, inArray, isNull, ne } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNull, ne } from "drizzle-orm";
 import {
   artifacts,
   attachments,
@@ -125,6 +125,8 @@ export function computeArtifactFreshness(
 export class TaskService extends ControlPlaneService {
   private readonly terminalSessionRoutes = new Map<string, { taskId: string; nodeId: string }>();
   private readonly directMountLock = new KeyedAsyncLock();
+  private readonly inFlightTaskDiffs = new Map<string, Promise<TaskRepoDiff[]>>();
+  private readonly inFlightTaskGitStatus = new Map<string, Promise<MountGitStatus[]>>();
 
   // --- Port Lease Helper ---
 
@@ -514,6 +516,7 @@ export class TaskService extends ControlPlaneService {
       includeRunIndex?: boolean;
       summary?: boolean;
       targetRunId?: string;
+      compactTools?: boolean;
     },
   ): TaskDetail {
     const row = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
@@ -545,46 +548,86 @@ export class TaskService extends ControlPlaneService {
         };
       });
 
-    const allRunRows = this.ctx.db
-      .select()
-      .from(runs)
-      .where(and(eq(runs.taskId, taskId), isNull(runs.supersededByRewindId)))
-      .orderBy(asc(runs.createdAt), asc(runs.id))
-      .all();
-    const totalRuns = allRunRows.length;
-    let consecutiveFailures = 0;
-    for (let i = allRunRows.length - 1; i >= 0; i -= 1) {
-      const r = allRunRows[i];
-      if (!r || r.parentRunId || isSideRunTrigger(r.triggerKind)) continue;
-      if (r.status === "failed") {
-        consecutiveFailures += 1;
-      } else {
-        break;
-      }
-    }
     const taskDecisions = this.services.decisions.listDecisions(taskId);
     const pendingPermissions = this.services.runs.listPendingPermissions(taskId);
-    const activeRewinds = options?.summary
-      ? []
-      : this.services.rewind.listActiveTaskRewinds(taskId);
 
-    if (options?.summary) {
-      const activeOrLatestIds = new Set<string>();
-      for (const r of allRunRows) {
-        if (
-          r.status === "queued" ||
-          r.status === "running" ||
-          r.status === "starting" ||
-          r.status === "waiting_decision" ||
-          r.status === "waiting_children" ||
-          r.status === "waiting_node"
-        ) {
-          activeOrLatestIds.add(r.id);
+    const countConsecutiveFailures = (
+      orderedDescRows: ReadonlyArray<{
+        parentRunId: string | null;
+        triggerKind: string;
+        status: string;
+      }>,
+    ): number => {
+      let streak = 0;
+      for (const r of orderedDescRows) {
+        if (r.parentRunId || isSideRunTrigger(r.triggerKind)) continue;
+        if (r.status === "failed") {
+          streak += 1;
+        } else {
+          break;
         }
       }
-      const lastRow = allRunRows[allRunRows.length - 1];
-      if (lastRow) activeOrLatestIds.add(lastRow.id);
-      const selectedSummaryRows = allRunRows.filter((r) => activeOrLatestIds.has(r.id));
+      return streak;
+    };
+
+    if (options?.summary) {
+      const totalRow = this.ctx.db
+        .select({ total: count() })
+        .from(runs)
+        .where(and(eq(runs.taskId, taskId), isNull(runs.supersededByRewindId)))
+        .get();
+      const totalRuns = totalRow?.total ?? 0;
+
+      const activeRunRows = this.ctx.db
+        .select()
+        .from(runs)
+        .where(
+          and(
+            eq(runs.taskId, taskId),
+            isNull(runs.supersededByRewindId),
+            inArray(runs.status, [
+              "queued",
+              "running",
+              "starting",
+              "waiting_decision",
+              "waiting_children",
+              "waiting_node",
+            ]),
+          ),
+        )
+        .orderBy(asc(runs.createdAt), asc(runs.id))
+        .all();
+
+      const latestRunRow = this.ctx.db
+        .select()
+        .from(runs)
+        .where(and(eq(runs.taskId, taskId), isNull(runs.supersededByRewindId)))
+        .orderBy(desc(runs.createdAt), desc(runs.id))
+        .limit(1)
+        .get();
+
+      const selectedById = new Map<string, typeof runs.$inferSelect>();
+      for (const r of activeRunRows) selectedById.set(r.id, r);
+      if (latestRunRow) selectedById.set(latestRunRow.id, latestRunRow);
+      const selectedSummaryRows = [...selectedById.values()].sort(
+        (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id),
+      );
+
+      const recentTopRows = this.ctx.db
+        .select({
+          parentRunId: runs.parentRunId,
+          triggerKind: runs.triggerKind,
+          status: runs.status,
+        })
+        .from(runs)
+        .where(
+          and(eq(runs.taskId, taskId), isNull(runs.supersededByRewindId), isNull(runs.parentRunId)),
+        )
+        .orderBy(desc(runs.createdAt), desc(runs.id))
+        .limit(50)
+        .all();
+      const consecutiveFailures = countConsecutiveFailures(recentTopRows);
+
       const summaryAttMap = this.services.attachments.getAttachmentsByRunIds(
         selectedSummaryRows.map((r) => r.id),
       );
@@ -634,49 +677,122 @@ export class TaskService extends ControlPlaneService {
       };
     }
 
+    const activeRewinds = this.services.rewind.listActiveTaskRewinds(taskId);
     const limit =
       options?.runLimit && options.runLimit > 0 ? Math.floor(options.runLimit) : undefined;
-    let startIdx = limit && totalRuns > limit ? totalRuns - limit : 0;
     const requestedTargetRunId = options?.targetRunId?.trim();
-    if (requestedTargetRunId && startIdx > 0) {
-      const idxById = new Map<string, number>();
-      const rowById = new Map<string, (typeof allRunRows)[number]>();
-      for (let i = 0; i < allRunRows.length; i += 1) {
+    const needRunIndex = Boolean(options?.includeRunIndex || limit !== undefined);
+
+    let totalRuns: number;
+    let consecutiveFailures: number;
+    let selectedRunRows: Array<typeof runs.$inferSelect>;
+    let runIndexSourceRows: Array<typeof runs.$inferSelect> | null = null;
+
+    if (limit !== undefined && !needRunIndex && !requestedTargetRunId) {
+      // Fast SQL-pushed window when no full run index or deep-link chain walk is needed.
+      const totalRow = this.ctx.db
+        .select({ total: count() })
+        .from(runs)
+        .where(and(eq(runs.taskId, taskId), isNull(runs.supersededByRewindId)))
+        .get();
+      totalRuns = totalRow?.total ?? 0;
+      const latestDesc = this.ctx.db
+        .select()
+        .from(runs)
+        .where(and(eq(runs.taskId, taskId), isNull(runs.supersededByRewindId)))
+        .orderBy(desc(runs.createdAt), desc(runs.id))
+        .limit(limit)
+        .all();
+      consecutiveFailures = countConsecutiveFailures(latestDesc);
+      selectedRunRows = latestDesc.reverse();
+    } else {
+      // `runs` rows are compact because transcripts live in the cold `run_transcripts` table.
+      const allRunRows = this.ctx.db
+        .select()
+        .from(runs)
+        .where(and(eq(runs.taskId, taskId), isNull(runs.supersededByRewindId)))
+        .orderBy(asc(runs.createdAt), asc(runs.id))
+        .all();
+      totalRuns = allRunRows.length;
+      let streak = 0;
+      for (let i = allRunRows.length - 1; i >= 0; i -= 1) {
         const r = allRunRows[i];
-        if (!r) continue;
-        idxById.set(r.id, i);
-        rowById.set(r.id, r);
-      }
-      if (idxById.has(requestedTargetRunId)) {
-        // Walk up parent and retry links so the deep-linked run's full timeline chain is included.
-        let cursorId: string | null = requestedTargetRunId;
-        const visited = new Set<string>();
-        while (cursorId && !visited.has(cursorId)) {
-          visited.add(cursorId);
-          const idx = idxById.get(cursorId);
-          if (idx !== undefined && idx < startIdx) {
-            startIdx = idx;
-          }
-          const current = rowById.get(cursorId);
-          cursorId = current?.parentRunId ?? current?.retriedFromRunId ?? null;
+        if (!r || r.parentRunId || isSideRunTrigger(r.triggerKind)) continue;
+        if (r.status === "failed") {
+          streak += 1;
+        } else {
+          break;
         }
       }
+      consecutiveFailures = streak;
+
+      let startIdx = limit && totalRuns > limit ? totalRuns - limit : 0;
+      if (requestedTargetRunId && startIdx > 0) {
+        const idxById = new Map<string, number>();
+        const rowById = new Map<string, (typeof allRunRows)[number]>();
+        for (let i = 0; i < allRunRows.length; i += 1) {
+          const r = allRunRows[i];
+          if (!r) continue;
+          idxById.set(r.id, i);
+          rowById.set(r.id, r);
+        }
+        if (idxById.has(requestedTargetRunId)) {
+          // Walk up parent and retry links so the deep-linked run's full timeline chain is included.
+          let cursorId: string | null = requestedTargetRunId;
+          const visited = new Set<string>();
+          while (cursorId && !visited.has(cursorId)) {
+            visited.add(cursorId);
+            const idx = idxById.get(cursorId);
+            if (idx !== undefined && idx < startIdx) {
+              startIdx = idx;
+            }
+            const current = rowById.get(cursorId);
+            cursorId = current?.parentRunId ?? current?.retriedFromRunId ?? null;
+          }
+        }
+      }
+      selectedRunRows = startIdx > 0 ? allRunRows.slice(startIdx) : allRunRows;
+      if (needRunIndex) {
+        runIndexSourceRows = allRunRows;
+      }
     }
-    const selectedRunRows = startIdx > 0 ? allRunRows.slice(startIdx) : allRunRows;
+
     const selectedAttMap = this.services.attachments.getAttachmentsByRunIds(
       selectedRunRows.map((r) => r.id),
     );
+    // Batch-load transcripts ONLY for the returned run window (plus index rows missing `summary`).
+    const runsNeedingTranscript = runIndexSourceRows
+      ? [
+          ...selectedRunRows,
+          ...runIndexSourceRows.filter(
+            (r) => !r.summary && !selectedRunRows.some((s) => s.id === r.id),
+          ),
+        ]
+      : selectedRunRows;
+    const transcriptMap = this.ctx.getRunTranscriptJsonMap(runsNeedingTranscript);
+
     const taskRuns = selectedRunRows.map((r) =>
-      this.services.runs.mapRunRow(r, true, selectedAttMap.get(r.id) ?? []),
+      this.services.runs.mapRunRow(
+        r,
+        true,
+        selectedAttMap.get(r.id) ?? [],
+        transcriptMap.get(r.id) ?? null,
+        options?.compactTools ? { compactTools: true } : undefined,
+      ),
     );
     const hasMoreRuns = totalRuns > selectedRunRows.length;
     const taskArtifacts = this.listArtifacts(taskId);
 
     const decisionRunIds = new Set(taskDecisions.map((d) => d.runId));
-    const runIndex =
-      options?.includeRunIndex || limit !== undefined
-        ? allRunRows.map((r) => this.services.runs.mapRunIndexRow(r, decisionRunIds.has(r.id)))
-        : undefined;
+    const runIndex = runIndexSourceRows
+      ? runIndexSourceRows.map((r) =>
+          this.services.runs.mapRunIndexRow(
+            r,
+            decisionRunIds.has(r.id),
+            r.summary ? null : (transcriptMap.get(r.id) ?? null),
+          ),
+        )
+      : undefined;
 
     return {
       ...this.mapTaskRow(row),
@@ -716,7 +832,7 @@ export class TaskService extends ControlPlaneService {
     failed: TaskDetail[];
     active: TaskDetail[];
   } {
-    const all = this.listTasks();
+    const all = this.listTasks(undefined, { summary: true });
     const needsAttention = sortTasksByAttention(all.filter((t) => taskNeedsAttention(t)));
     return {
       needsAttention,
@@ -1707,41 +1823,129 @@ export class TaskService extends ControlPlaneService {
     });
   }
 
-  async getTaskDiff(taskId: string): Promise<TaskRepoDiff[]> {
-    const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!task) {
-      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+  async getTaskDiff(
+    taskId: string,
+    options?: { includePatches?: boolean },
+  ): Promise<TaskRepoDiff[]> {
+    const includePatches = options?.includePatches !== false;
+    const flightKey = `${taskId}:${includePatches ? "full" : "summary"}`;
+    const existingFlight = this.inFlightTaskDiffs.get(flightKey);
+    if (existingFlight) {
+      return existingFlight;
     }
 
-    const activeMounts = this.ctx.db
-      .select()
-      .from(taskRepos)
-      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-      .orderBy(asc(taskRepos.mountedAt))
-      .all();
+    const job = (async (): Promise<TaskRepoDiff[]> => {
+      const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+      if (!task) {
+        throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+      }
 
-    return Promise.all(
-      activeMounts.map(async (mount) => {
-        const executor = this.ctx.executors.get(mount.nodeId);
-        const nodeRow = this.ctx.db.select().from(nodes).where(eq(nodes.id, mount.nodeId)).get();
-        if (!executor || !nodeRow || nodeRow.status !== "online") {
-          return {
-            mountId: mount.id,
-            mountSlug: mount.mountSlug,
-            nodeId: mount.nodeId,
-            branchName: mount.branchName,
-            baseRef: mount.baseRef,
-            worktreePath: mount.worktreePath,
-            totalAdditions: 0,
-            totalDeletions: 0,
-            files: [],
-            commits: [],
-            error: `Execution node '${mount.nodeId}' is offline`,
-          };
-        }
+      const activeMounts = this.ctx.db
+        .select()
+        .from(taskRepos)
+        .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+        .orderBy(asc(taskRepos.mountedAt))
+        .all();
 
-        try {
-          return await executor.getRepoDiff({
+      return Promise.all(
+        activeMounts.map(async (mount) => {
+          const executor = this.ctx.executors.get(mount.nodeId);
+          const nodeRow = this.ctx.db.select().from(nodes).where(eq(nodes.id, mount.nodeId)).get();
+          if (!executor || !nodeRow || nodeRow.status !== "online") {
+            return {
+              mountId: mount.id,
+              mountSlug: mount.mountSlug,
+              nodeId: mount.nodeId,
+              branchName: mount.branchName,
+              baseRef: mount.baseRef,
+              worktreePath: mount.worktreePath,
+              totalAdditions: 0,
+              totalDeletions: 0,
+              files: [],
+              commits: [],
+              error: `Execution node '${mount.nodeId}' is offline`,
+            };
+          }
+
+          try {
+            return await executor.getRepoDiff({
+              mountId: mount.id,
+              mountSlug: mount.mountSlug,
+              nodeId: mount.nodeId,
+              worktreePath: mount.worktreePath,
+              branchName: mount.branchName,
+              baseRef: mount.baseRef,
+              ...(includePatches ? {} : { includePatches: false }),
+            });
+          } catch (err) {
+            return {
+              mountId: mount.id,
+              mountSlug: mount.mountSlug,
+              nodeId: mount.nodeId,
+              branchName: mount.branchName,
+              baseRef: mount.baseRef,
+              worktreePath: mount.worktreePath,
+              totalAdditions: 0,
+              totalDeletions: 0,
+              files: [],
+              commits: [],
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
+        }),
+      );
+    })();
+
+    this.inFlightTaskDiffs.set(flightKey, job);
+    try {
+      return await job;
+    } finally {
+      if (this.inFlightTaskDiffs.get(flightKey) === job) {
+        this.inFlightTaskDiffs.delete(flightKey);
+      }
+    }
+  }
+
+  async getTaskGitStatus(taskId: string): Promise<MountGitStatus[]> {
+    const existingFlight = this.inFlightTaskGitStatus.get(taskId);
+    if (existingFlight) {
+      return existingFlight;
+    }
+
+    const job = (async (): Promise<MountGitStatus[]> => {
+      const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+      if (!task) {
+        throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+      }
+
+      const activeMounts = this.ctx.db
+        .select()
+        .from(taskRepos)
+        .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+        .orderBy(asc(taskRepos.mountedAt))
+        .all();
+
+      return Promise.all(
+        activeMounts.map(async (mount) => {
+          const executor = this.ctx.executors.get(mount.nodeId);
+          const nodeRow = this.ctx.db.select().from(nodes).where(eq(nodes.id, mount.nodeId)).get();
+          if (!executor || !nodeRow || nodeRow.status !== "online" || !executor.getMountGitStatus) {
+            return {
+              mountId: mount.id,
+              mountSlug: mount.mountSlug,
+              nodeId: mount.nodeId,
+              branchName: mount.branchName,
+              baseRef: mount.baseRef,
+              dirtyFilesCount: 0,
+              stagedCount: 0,
+              untrackedCount: 0,
+              aheadCount: 0,
+              hasUpstream: false,
+              headSha: null,
+              error: `Execution node '${mount.nodeId}' is offline`,
+            };
+          }
+          const gitStatus = await executor.getMountGitStatus({
             mountId: mount.id,
             mountSlug: mount.mountSlug,
             nodeId: mount.nodeId,
@@ -1749,72 +1953,22 @@ export class TaskService extends ControlPlaneService {
             branchName: mount.branchName,
             baseRef: mount.baseRef,
           });
-        } catch (err) {
-          return {
-            mountId: mount.id,
-            mountSlug: mount.mountSlug,
-            nodeId: mount.nodeId,
-            branchName: mount.branchName,
-            baseRef: mount.baseRef,
-            worktreePath: mount.worktreePath,
-            totalAdditions: 0,
-            totalDeletions: 0,
-            files: [],
-            commits: [],
-            error: err instanceof Error ? err.message : String(err),
-          };
-        }
-      }),
-    );
-  }
+          if (gitStatus.headSha && gitStatus.headSha !== mount.lastHeadSha) {
+            this.recordMountHeadShas([{ mountId: mount.id, headSha: gitStatus.headSha }]);
+          }
+          return gitStatus;
+        }),
+      );
+    })();
 
-  async getTaskGitStatus(taskId: string): Promise<MountGitStatus[]> {
-    const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!task) {
-      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    this.inFlightTaskGitStatus.set(taskId, job);
+    try {
+      return await job;
+    } finally {
+      if (this.inFlightTaskGitStatus.get(taskId) === job) {
+        this.inFlightTaskGitStatus.delete(taskId);
+      }
     }
-
-    const activeMounts = this.ctx.db
-      .select()
-      .from(taskRepos)
-      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-      .orderBy(asc(taskRepos.mountedAt))
-      .all();
-
-    return Promise.all(
-      activeMounts.map(async (mount) => {
-        const executor = this.ctx.executors.get(mount.nodeId);
-        const nodeRow = this.ctx.db.select().from(nodes).where(eq(nodes.id, mount.nodeId)).get();
-        if (!executor || !nodeRow || nodeRow.status !== "online" || !executor.getMountGitStatus) {
-          return {
-            mountId: mount.id,
-            mountSlug: mount.mountSlug,
-            nodeId: mount.nodeId,
-            branchName: mount.branchName,
-            baseRef: mount.baseRef,
-            dirtyFilesCount: 0,
-            stagedCount: 0,
-            untrackedCount: 0,
-            aheadCount: 0,
-            hasUpstream: false,
-            headSha: null,
-            error: `Execution node '${mount.nodeId}' is offline`,
-          };
-        }
-        const gitStatus = await executor.getMountGitStatus({
-          mountId: mount.id,
-          mountSlug: mount.mountSlug,
-          nodeId: mount.nodeId,
-          worktreePath: mount.worktreePath,
-          branchName: mount.branchName,
-          baseRef: mount.baseRef,
-        });
-        if (gitStatus.headSha && gitStatus.headSha !== mount.lastHeadSha) {
-          this.recordMountHeadShas([{ mountId: mount.id, headSha: gitStatus.headSha }]);
-        }
-        return gitStatus;
-      }),
-    );
   }
 
   async unmountTaskRepo(taskId: string, mountSlug: string, deleteBranch = false): Promise<void> {

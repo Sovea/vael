@@ -42,7 +42,10 @@ function hasSubstantiveTranscript(raw: string | null): boolean {
   }
 }
 
-function isSettledOrSubstantiveRun(run: typeof runs.$inferSelect): boolean {
+function isSettledOrSubstantiveRun(
+  run: typeof runs.$inferSelect,
+  transcriptJson: string | null,
+): boolean {
   if (
     run.status === "completed" ||
     run.status === "waiting_decision" ||
@@ -50,7 +53,7 @@ function isSettledOrSubstantiveRun(run: typeof runs.$inferSelect): boolean {
   ) {
     return true;
   }
-  return Boolean(run.summary?.trim()) || hasSubstantiveTranscript(run.transcriptJson);
+  return Boolean(run.summary?.trim()) || hasSubstantiveTranscript(transcriptJson);
 }
 
 export class RewindService extends ControlPlaneService {
@@ -211,12 +214,18 @@ export class RewindService extends ControlPlaneService {
     supersededRuns: readonly (typeof runs.$inferSelect)[],
   ): boolean {
     if (supersededRuns.length === 0) return false;
+    const transcriptMap = this.ctx.getRunTranscriptJsonMap(supersededRuns);
     for (const r of supersededRuns) {
       if (r.dispatchedAt !== null) return false;
       if (r.lastNodeEventSeq > 0) return false;
       if (r.status !== "cancelled" && r.status !== "failed") return false;
       if (r.providerCursorBefore) return false;
-      if (r.summary?.trim() || hasSubstantiveTranscript(r.transcriptJson)) return false;
+      if (
+        r.summary?.trim() ||
+        hasSubstantiveTranscript(transcriptMap.get(r.id) ?? r.transcriptJson)
+      ) {
+        return false;
+      }
       const startSeq = this.services.runs.admissionSeq(r.id);
       if (startSeq > 0 && syncedUntilSeq >= startSeq) return false;
     }
@@ -854,7 +863,10 @@ export class RewindService extends ControlPlaneService {
         .where(eq(taskRewinds.id, rewindId))
         .get();
 
-      const shouldRefineTitle = supersededRuns.some((r) => isSettledOrSubstantiveRun(r));
+      const transcriptMap = this.ctx.getRunTranscriptJsonMap(supersededRuns);
+      const shouldRefineTitle = supersededRuns.some((r) =>
+        isSettledOrSubstantiveRun(r, transcriptMap.get(r.id) ?? r.transcriptJson),
+      );
 
       return {
         taskId: task.id,

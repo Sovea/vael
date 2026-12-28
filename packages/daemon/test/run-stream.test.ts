@@ -335,8 +335,13 @@ describe("Live run stream + run journal", () => {
     await cp.waitForRun(run.id);
     expect(countDeltaEvents(cp.sqlite, run.id)).toBe(0);
 
-    // Migration 021 removes the delta rows of runs that settled before the upgrade.
+    // Migration 021 removes the delta rows of legacy runs that settled with inline transcript_json before the upgrade.
     insertLegacyDelta(cp, task.id, run.id);
+    cp.sqlite
+      .prepare(
+        'UPDATE runs SET transcript_json = \'{"assistantText":"fresh","tools":[]}\' WHERE id = ?',
+      )
+      .run(run.id);
     cp.sqlite.prepare("DELETE FROM _vael_migrations WHERE version = 21").run();
     cp.stop();
     const reopened = openVaelDatabase(path.join(dataDir, `${BRAND.cli}.db`));

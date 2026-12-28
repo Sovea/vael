@@ -36,6 +36,16 @@ import ui from "../styles/ui.module.css";
 import { toast } from "../ui/index.js";
 import { MarkdownView } from "./MarkdownView.js";
 
+function formatFullToolText(val: unknown): string | null {
+  if (val === undefined || val === null) return null;
+  if (typeof val === "string") return val || null;
+  try {
+    return JSON.stringify(val, null, 2);
+  } catch {
+    return String(val);
+  }
+}
+
 function formatByteSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -328,11 +338,67 @@ export function FilePreviewPane({
     }
   }
 
+  const [hydratedToolOutput, setHydratedToolOutput] = useState<{
+    key: string;
+    inputText: string | null;
+    outputText: string | null;
+  } | null>(null);
+  const [loadingFullTool, setLoadingFullTool] = useState(false);
+
+  const toolHydrationKey =
+    payload.kind === "tool_output" && payload.truncated && payload.runId && payload.toolId
+      ? `${payload.runId}:${payload.toolId}`
+      : null;
+
+  useEffect(() => {
+    if (
+      payload.kind !== "tool_output" ||
+      !payload.truncated ||
+      !payload.runId ||
+      !payload.toolId ||
+      !toolHydrationKey
+    ) {
+      setLoadingFullTool(false);
+      return;
+    }
+    const controller = new AbortController();
+    setLoadingFullTool(true);
+    void vaelApi
+      .getRunToolCall(payload.runId, payload.toolId, { signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setHydratedToolOutput({
+          key: toolHydrationKey,
+          inputText: formatFullToolText(res.tool.input),
+          outputText: formatFullToolText(res.tool.output),
+        });
+      })
+      .catch(() => {
+        // Keep truncated preview text if full fetch fails or aborts
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoadingFullTool(false);
+        }
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [payload, toolHydrationKey]);
+
   // --- Tool Output Preview ---
   if (payload.kind === "tool_output") {
+    const resolvedToolInput =
+      hydratedToolOutput && hydratedToolOutput.key === toolHydrationKey
+        ? hydratedToolOutput.inputText
+        : payload.inputText;
+    const resolvedToolOutput =
+      hydratedToolOutput && hydratedToolOutput.key === toolHydrationKey
+        ? hydratedToolOutput.outputText
+        : payload.outputText;
     const combinedCopy = [
-      payload.inputText ? `Input:\n${payload.inputText}` : null,
-      payload.outputText ? `Output:\n${payload.outputText}` : null,
+      resolvedToolInput ? `Input:\n${resolvedToolInput}` : null,
+      resolvedToolOutput ? `Output:\n${resolvedToolOutput}` : null,
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -372,23 +438,28 @@ export function FilePreviewPane({
         </div>
         <div className={styles.scroll}>
           <div className={styles.toolSection}>
-            {payload.inputText && (
+            {loadingFullTool && (
+              <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                Loading full tool payload…
+              </div>
+            )}
+            {resolvedToolInput && (
               <div className={styles.toolBlock}>
                 <div className={styles.toolBlockHeader}>
                   <span>Input</span>
                 </div>
-                <pre className={styles.toolPre}>{payload.inputText}</pre>
+                <pre className={styles.toolPre}>{resolvedToolInput}</pre>
               </div>
             )}
-            {payload.outputText && (
+            {resolvedToolOutput && (
               <div className={styles.toolBlock}>
                 <div className={styles.toolBlockHeader}>
                   <span>Output</span>
                 </div>
-                <pre className={styles.toolPre}>{payload.outputText}</pre>
+                <pre className={styles.toolPre}>{resolvedToolOutput}</pre>
               </div>
             )}
-            {!payload.inputText && !payload.outputText && (
+            {!resolvedToolInput && !resolvedToolOutput && !loadingFullTool && (
               <div className={ui.emptyState}>No input or output recorded for this tool call.</div>
             )}
           </div>

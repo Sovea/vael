@@ -1,8 +1,10 @@
 import { copyFileSync, existsSync, type FSWatcher, watch } from "node:fs";
 import type { Server as HttpServer } from "node:http";
-import https from "node:https";
+import http2, { type Http2SecureServer, type ServerHttp2Session } from "node:http2";
+import type https from "node:https";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
+import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import {
@@ -50,6 +52,7 @@ import { type RawData, type WebSocket, WebSocketServer } from "ws";
 import { ZodError } from "zod";
 import { ClientEventSync, type HelloParams, isDetailEvent } from "./client-event-sync.js";
 import type { RunTokenClaims, VaelControlPlane } from "./control-plane.js";
+import { httpCompressionMiddleware } from "./http-compression.js";
 import { importHubBundle, parseAndVerifyHubBundle } from "./hub-migration.js";
 import { HubOutboundNodeManager } from "./outbound-node-manager.js";
 import { RemoteWsNodeExecutor } from "./remote-node.js";
@@ -111,7 +114,8 @@ export class VaelServer {
   private tlsStatus: HubTlsStatus = disabledHubTlsStatus();
   private tlsWatchers: FSWatcher[] = [];
   private tlsReloadTimer: NodeJS.Timeout | null = null;
-  private httpServer: HttpServer | https.Server | null = null;
+  private httpServer: HttpServer | https.Server | Http2SecureServer | null = null;
+  private readonly h2Sessions = new Set<ServerHttp2Session>();
   private boundUrl: string | null = null;
   private wss: WebSocketServer | null = null;
   private unsubscribeEvents: (() => void) | null = null;
@@ -249,6 +253,9 @@ export class VaelServer {
     const app = new Hono();
     const server = this;
 
+    // Async br/gzip compression for compressible JSON and text responses.
+    app.use("*", httpCompressionMiddleware());
+
     // User/Client API auth (MCP endpoints use their own run-scoped token; /api/auth/status is
     // an unauthenticated probe returning only booleans so browsers can render the Auth Gate;
     // /api/nodes/pair-exchange authenticates via a single-use Hub pairing code;
@@ -371,7 +378,7 @@ export class VaelServer {
    * current live certificate active and records `lastReloadError`.
    */
   async reloadTlsCertificate(): Promise<HubTlsStatus> {
-    if (!this.tlsConfig || !(this.httpServer instanceof https.Server)) {
+    if (!this.tlsConfig || !(this.httpServer instanceof tls.Server)) {
       throw new VaelError("VALIDATION_ERROR", "Native HTTPS is not enabled on this hub.");
     }
     try {
@@ -500,44 +507,55 @@ export class VaelServer {
 
     await this.controlPlane.start();
 
-    const server = await new Promise<HttpServer | https.Server>((resolve, reject) => {
-      const srv = tlsMaterial
-        ? serve(
-            {
-              fetch: this.app.fetch,
-              hostname: this.host,
-              port: this.port,
-              createServer: https.createServer,
-              serverOptions: {
-                cert: tlsMaterial.cert,
-                key: tlsMaterial.key,
-                ...(tlsMaterial.ca ? { ca: tlsMaterial.ca } : {}),
+    const server = await new Promise<HttpServer | https.Server | Http2SecureServer>(
+      (resolve, reject) => {
+        const srv = tlsMaterial
+          ? serve(
+              {
+                fetch: this.app.fetch,
+                hostname: this.host,
+                port: this.port,
+                createServer: http2.createSecureServer,
+                serverOptions: {
+                  allowHTTP1: true,
+                  cert: tlsMaterial.cert,
+                  key: tlsMaterial.key,
+                  ...(tlsMaterial.ca ? { ca: tlsMaterial.ca } : {}),
+                },
               },
-            },
-            () => {
-              (srv as https.Server).off("error", onError);
-              resolve(srv as https.Server);
-            },
-          )
-        : serve(
-            {
-              fetch: this.app.fetch,
-              hostname: this.host,
-              port: this.port,
-            },
-            () => {
-              (srv as HttpServer).off("error", onError);
-              resolve(srv as HttpServer);
-            },
-          );
-      const onError = (err: Error) => {
-        this.controlPlane.stop();
-        reject(err);
-      };
-      (srv as HttpServer | https.Server).once("error", onError);
-    });
+              () => {
+                (srv as Http2SecureServer).off("error", onError);
+                resolve(srv as Http2SecureServer);
+              },
+            )
+          : serve(
+              {
+                fetch: this.app.fetch,
+                hostname: this.host,
+                port: this.port,
+              },
+              () => {
+                (srv as HttpServer).off("error", onError);
+                resolve(srv as HttpServer);
+              },
+            );
+        const onError = (err: Error) => {
+          this.controlPlane.stop();
+          reject(err);
+        };
+        (srv as HttpServer | https.Server | Http2SecureServer).once("error", onError);
+      },
+    );
 
     this.httpServer = server;
+    if (tlsMaterial) {
+      (server as Http2SecureServer).on("session", (session) => {
+        this.h2Sessions.add(session);
+        session.once("close", () => {
+          this.h2Sessions.delete(session);
+        });
+      });
+    }
     this.wss = new WebSocketServer({ noServer: true });
 
     server.on("upgrade", (req, socket, head) => {
@@ -1526,7 +1544,17 @@ export class VaelServer {
     if (this.httpServer) {
       const srv = this.httpServer;
       this.httpServer = null;
-      srv.closeIdleConnections?.();
+      for (const session of this.h2Sessions) {
+        try {
+          session.destroy();
+        } catch {
+          // Ignore already-closed HTTP/2 sessions during shutdown
+        }
+      }
+      this.h2Sessions.clear();
+      if ("closeIdleConnections" in srv && typeof srv.closeIdleConnections === "function") {
+        srv.closeIdleConnections();
+      }
       await new Promise<void>((resolve, reject) =>
         srv.close((err) => (err ? reject(err) : resolve())),
       );

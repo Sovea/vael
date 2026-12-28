@@ -116,8 +116,9 @@ describe("Event Hydration Queries (tail, runId) & Cancelled Run Transcript Persi
       await cp.waitForRun(run.id);
 
       // Re-open the run as active with null transcript and seed partial run events to simulate mid-run cancel
-      const { runs } = await import("../src/db/schema.js");
+      const { runs, runTranscripts } = await import("../src/db/schema.js");
       const { eq } = await import("drizzle-orm");
+      cp.db.delete(runTranscripts).where(eq(runTranscripts.runId, run.id)).run();
       cp.db
         .update(runs)
         .set({ status: "running", transcriptJson: null, endedAt: null })

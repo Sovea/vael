@@ -76,6 +76,7 @@ import type { PromptReferenceCatalog } from "../lib/prompt-tokens.js";
 import { resolveEffectiveDefaultBaseRef, useRepoRefs } from "../lib/repo-refs-cache.js";
 import { computeRelatedRepoSuggestions } from "../lib/repo-topology.js";
 import { reviewNeedsDecision } from "../lib/reviews.js";
+import { useTaskDiffSummary } from "../lib/task-diff-cache.js";
 import {
   buildStableTimelineChunks,
   findChunkIdForItemKey,
@@ -425,10 +426,6 @@ export function TaskDetailView({
 
   const activeMounts = task.mounts.filter((m) => m.status === "mounted");
   const activeMountSlugs = useMemo(() => activeMounts.map((m) => m.mountSlug), [activeMounts]);
-  const [diffKnownPaths, setDiffKnownPaths] = useState<string[]>([]);
-  const [diffStatsBySlug, setDiffStatsBySlug] = useState<Map<string, AmbientRepoDiffStats>>(
-    () => new Map(),
-  );
   const [ambientPopoverOpen, setAmbientPopoverOpen] = useState(false);
 
   const runningWorkerBySlug = useMemo(() => {
@@ -445,42 +442,27 @@ export function TaskDetailView({
     return map;
   }, [task.runs]);
 
-  useEffect(() => {
-    if (activeMounts.length === 0 || task.updatedAt < 0) {
-      setDiffKnownPaths([]);
-      setDiffStatsBySlug(new Map());
-      return;
-    }
-    let active = true;
-    void vaelApi
-      .getTaskDiff(task.id)
-      .then((res) => {
-        if (!active) return;
-        const paths: string[] = [];
-        const stats = new Map<string, AmbientRepoDiffStats>();
-        for (const repo of res.diffs) {
-          stats.set(repo.mountSlug, {
-            additions: repo.totalAdditions,
-            deletions: repo.totalDeletions,
-            filesCount: repo.files.length,
-          });
-          for (const f of repo.files) {
-            paths.push(f.path, `repos/${repo.mountSlug}/${f.path}`);
-          }
-        }
-        setDiffKnownPaths(paths);
-        setDiffStatsBySlug(stats);
-      })
-      .catch(() => {
-        if (active) {
-          setDiffKnownPaths([]);
-          setDiffStatsBySlug(new Map());
-        }
+  const diffSummaries = useTaskDiffSummary(
+    task.id,
+    task.updatedAt,
+    activeMounts.length > 0 && task.updatedAt >= 0,
+  );
+
+  const { diffKnownPaths, diffStatsBySlug } = useMemo(() => {
+    const paths: string[] = [];
+    const stats = new Map<string, AmbientRepoDiffStats>();
+    for (const repo of diffSummaries) {
+      stats.set(repo.mountSlug, {
+        additions: repo.totalAdditions,
+        deletions: repo.totalDeletions,
+        filesCount: repo.files.length,
       });
-    return () => {
-      active = false;
-    };
-  }, [task.id, task.updatedAt, activeMounts.length]);
+      for (const f of repo.files) {
+        paths.push(f.path, `repos/${repo.mountSlug}/${f.path}`);
+      }
+    }
+    return { diffKnownPaths: paths, diffStatsBySlug: stats };
+  }, [diffSummaries]);
 
   const skillPathByNamespacedName = useMemo(() => {
     const map = new Map<string, string>();
@@ -528,6 +510,9 @@ export function TaskDetailView({
 
   const handleOpenToolOutputPreview = useCallback(
     (payload: {
+      runId?: string;
+      toolId?: string;
+      truncated?: boolean;
       toolName: string;
       status: "running" | "completed" | "failed";
       inputText: string | null;
