@@ -149,25 +149,214 @@ describe("Dynamic Task Titles & Stateless Utility Completion Lifecycle", () => {
       await waitForCondition(() => cp.getTask(task.id).title === "修复 auth-api OAuth 令牌竞态");
       expect(cp.getTask(task.id).titleVersion).toBe(2);
 
-      // Two more turns where model answers KEEP must keep title & titleVersion stable.
+      // Turn 2 closes the 2-turn origin window (model answers KEEP), and Turn 3 makes zero extra calls.
       const run2 = await cp.startRun(task.id, {
         agentId: "mock",
         model: "claude-opus-4-6",
         prompt: "Add unit tests for token rotation",
       });
       await cp.waitForRun(run2.id);
+      await waitForCondition(() => mockAdapter.completeTextTraces.length === 3);
+
       const run3 = await cp.startRun(task.id, {
         agentId: "mock",
         model: "claude-opus-4-6",
         prompt: "Verify edge case when refresh token expires",
       });
       await cp.waitForRun(run3.id);
+      await new Promise((r) => setTimeout(r, 80));
 
-      await waitForCondition(() => mockAdapter.completeTextTraces.length >= 3);
-      await new Promise((r) => setTimeout(r, 50));
       const stable = cp.getTask(task.id);
+      expect(mockAdapter.completeTextTraces.length).toBe(3);
       expect(stable.title).toBe("修复 auth-api OAuth 令牌竞态");
       expect(stable.titleVersion).toBe(2);
+    } finally {
+      await server.stop();
+      cp.stop();
+    }
+  });
+
+  it("converges after 2 settled user turns with zero drift from later turns, late repo mounts, or system continuations", async () => {
+    const { mockAdapter, cp, server, bound } = await setupStack();
+    try {
+      const earlyRepoDir = path.join(tmpRoot, "core-api");
+      const lateRepoDir = path.join(tmpRoot, "docs-ref");
+      await initSampleGitRepo(earlyRepoDir);
+      await initSampleGitRepo(lateRepoDir);
+      await cp.registerRepo({ localPath: earlyRepoDir, slug: "core-api" });
+      await cp.registerRepo({ localPath: lateRepoDir, slug: "docs-ref" });
+
+      mockAdapter.setCompleteTextHandler(async (req) => {
+        if (req.prompt.includes("Review whether the current title")) {
+          if (req.prompt.includes("Turn 2:")) {
+            return JSON.stringify({ action: "replace", title: "分析并实现 OAuth 刷新令牌轮换" });
+          }
+          return JSON.stringify({ action: "keep" });
+        }
+        return JSON.stringify({ title: "分析 OAuth 刷新令牌轮换方案" });
+      });
+
+      const task = await cp.createTask({
+        prompt: "分析 core-api 的 OAuth 刷新令牌轮换方案",
+        initialRepos: ["core-api"],
+        defaultAgentId: "mock",
+        defaultModel: "claude-opus-4-6",
+      });
+      await waitForCondition(() => cp.getTask(task.id).title === "分析 OAuth 刷新令牌轮换方案");
+
+      // Turn 1 settles (initial prompt + Turn 1 assistant outcome).
+      const run1 = await cp.startRun(task.id, {
+        agentId: "mock",
+        model: "claude-opus-4-6",
+        prompt: "分析 core-api 的 OAuth 刷新令牌轮换方案",
+      });
+      await cp.waitForRun(run1.id);
+      await waitForCondition(() => mockAdapter.completeTextTraces.length === 2);
+
+      // System continuations (`child_wakeup`, `decision_resume`) and failed runs between Turn 1
+      // and Turn 2 must NOT pollute user turns or prematurely close the 2-turn origin window.
+      const wakeupRun = await cp.startRun(task.id, {
+        agentId: "mock",
+        model: "claude-opus-4-6",
+        triggerKind: "child_wakeup",
+        prompt: "All delegated child runs you were waiting on have settled:\n- worker-1 completed",
+      });
+      await cp.waitForRun(wakeupRun.id);
+      const decisionResumeRun = await cp.startRun(task.id, {
+        agentId: "mock",
+        model: "claude-opus-4-6",
+        triggerKind: "decision_resume",
+        prompt: 'Human decision for "Choose strategy" (dec_1):\n- Selected option: A',
+      });
+      await cp.waitForRun(decisionResumeRun.id);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(mockAdapter.completeTextTraces.length).toBe(2);
+
+      // Turn 2 (real user turn): confirms moving from analysis to implementation -> updates title
+      // cleanly with Turn 1 anchored and without any synthetic continuation prompt text.
+      const run2 = await cp.startRun(task.id, {
+        agentId: "mock",
+        model: "claude-opus-4-6",
+        prompt: "按这个方案直接实现吧",
+      });
+      await cp.waitForRun(run2.id);
+      await waitForCondition(() => cp.getTask(task.id).title === "分析并实现 OAuth 刷新令牌轮换");
+      expect(mockAdapter.completeTextTraces.length).toBe(3);
+      const turn2Prompt = mockAdapter.completeTextTraces[2]?.prompt ?? "";
+      expect(turn2Prompt).toContain("Turn 1 (original request):");
+      expect(turn2Prompt).toContain("Turn 2: User: 按这个方案直接实现吧");
+      expect(turn2Prompt).not.toContain("All delegated child runs");
+      expect(turn2Prompt).not.toContain("Human decision for");
+
+      // Turns 3..6 + late repo mount MUST trigger zero additional background title calls.
+      for (const followUp of [
+        "Run pnpm lint and fix biome warnings",
+        "Fix flaky Vitest timeout in auth test",
+        "Update changelog wording",
+        "Prepare commit message and PR description",
+      ]) {
+        const followRun = await cp.startRun(task.id, {
+          agentId: "mock",
+          model: "claude-opus-4-6",
+          prompt: followUp,
+        });
+        await cp.waitForRun(followRun.id);
+      }
+      await cp.mountTaskRepo(task.id, { repoRef: "docs-ref" });
+      await new Promise((r) => setTimeout(r, 100));
+
+      expect(mockAdapter.completeTextTraces.length).toBe(3);
+      expect(cp.getTask(task.id).title).toBe("分析并实现 OAuth 刷新令牌轮换");
+
+      // Explicit manual regeneration summarizes the full anchored history (Turn 1 + late turns +
+      // all mounted repos), and subsequent turns still do NOT overwrite the regenerated title.
+      mockAdapter.setCompleteTextHandler(async () =>
+        JSON.stringify({ title: "OAuth 刷新令牌轮换与文档更新" }),
+      );
+      const regenRes = await fetch(
+        `${bound.url}/api/tasks/${encodeURIComponent(task.id)}/regenerate-title`,
+        { method: "POST" },
+      );
+      expect(regenRes.status).toBe(200);
+      expect(cp.getTask(task.id).title).toBe("OAuth 刷新令牌轮换与文档更新");
+      expect(mockAdapter.completeTextTraces.length).toBe(4);
+      const regenPrompt = mockAdapter.completeTextTraces[3]?.prompt ?? "";
+      expect(regenPrompt).toContain("Mounted repositories: core-api, docs-ref");
+      expect(regenPrompt).toContain("Turn 1 (original request):");
+      expect(regenPrompt).toContain("Turn 6: User: Prepare commit message and PR description");
+
+      const run7 = await cp.startRun(task.id, {
+        agentId: "mock",
+        model: "claude-opus-4-6",
+        prompt: "Push branch to remote",
+      });
+      await cp.waitForRun(run7.id);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(mockAdapter.completeTextTraces.length).toBe(4);
+      expect(cp.getTask(task.id).title).toBe("OAuth 刷新令牌轮换与文档更新");
+    } finally {
+      await server.stop();
+      cp.stop();
+    }
+  });
+
+  it("ignores rewinding turns outside the origin window but re-evaluates when Turn 1 is rewound", async () => {
+    const { mockAdapter, cp, server } = await setupStack();
+    try {
+      mockAdapter.setCompleteTextHandler(async (req) => {
+        if (req.prompt.includes("Migrate billing webhooks")) {
+          return JSON.stringify({ action: "replace", title: "Migrate Billing Webhooks" });
+        }
+        if (req.prompt.includes("Review whether the current title")) {
+          return JSON.stringify({ action: "keep" });
+        }
+        return JSON.stringify({ title: "Fix OAuth Refresh Race" });
+      });
+
+      const task = await cp.createTask({
+        prompt: "Fix OAuth refresh token race condition",
+        defaultAgentId: "mock",
+        defaultModel: "claude-opus-4-6",
+      });
+      await waitForCondition(() => cp.getTask(task.id).title === "Fix OAuth Refresh Race");
+
+      const run1 = await cp.startRun(task.id, {
+        agentId: "mock",
+        model: "claude-opus-4-6",
+        prompt: "Fix OAuth refresh token race condition",
+      });
+      await cp.waitForRun(run1.id);
+      const run2 = await cp.startRun(task.id, {
+        agentId: "mock",
+        model: "claude-opus-4-6",
+        prompt: "Add unit tests for refresh race",
+      });
+      await cp.waitForRun(run2.id);
+      const run3 = await cp.startRun(task.id, {
+        agentId: "mock",
+        model: "claude-opus-4-6",
+        prompt: "Run lint checks",
+      });
+      await cp.waitForRun(run3.id);
+      await waitForCondition(() => mockAdapter.completeTextTraces.length === 3);
+
+      // Rewinding Turn 3 (outside the 2-turn origin window) must trigger zero utility calls.
+      const { run: run3Replacement } = await cp.rewindFromRun(run3.id, {
+        prompt: "Run typecheck instead of lint",
+        restoreCode: false,
+      });
+      await cp.waitForRun(run3Replacement.id);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(mockAdapter.completeTextTraces.length).toBe(3);
+      expect(cp.getTask(task.id).title).toBe("Fix OAuth Refresh Race");
+
+      // Rewinding Turn 1 (inside the origin window) changes the origin hash and updates the title.
+      const { run: run1Replacement } = await cp.rewindFromRun(run1.id, {
+        prompt: "Migrate billing webhooks to idempotent queue",
+        restoreCode: false,
+      });
+      await cp.waitForRun(run1Replacement.id);
+      await waitForCondition(() => cp.getTask(task.id).title === "Migrate Billing Webhooks");
     } finally {
       await server.stop();
       cp.stop();

@@ -82,16 +82,23 @@ export function isPromptInformativeForImmediateTitle(prompt: string): boolean {
   return cleaned.length >= 12 && /\s/.test(cleaned);
 }
 
+export interface TaskTitlePromptTurn {
+  /** 1-based user turn number in the conversation (defaults to array index + 1). */
+  turnNumber?: number;
+  userPrompt: string;
+  assistantSummary?: string;
+  attachmentNames?: string[];
+}
+
 export interface TaskTitlePromptInput {
   mode: "initial" | "refine";
   currentTitle: string;
-  turns: Array<{
-    userPrompt: string;
-    assistantSummary?: string;
-    attachmentNames?: string[];
-  }>;
+  turns: TaskTitlePromptTurn[];
   mountedRepos: string[];
 }
+
+const MAX_MIDDLE_SAMPLED_TURNS = 4;
+const TAIL_CONTEXT_TURNS = 3;
 
 function clipText(text: string, maxChars: number): string {
   const collapsed = text.replace(/\s+/g, " ").trim();
@@ -100,8 +107,55 @@ function clipText(text: string, maxChars: number): string {
 }
 
 /**
- * Builds a concise, deterministic prompt for stateless utility title generation (T1 initial) or
- * KEEP-or-replace refinement (T2 evolution).
+ * Selects turns to include in the title prompt while ALWAYS anchoring Turn 1 (the task's original
+ * request) and preserving real turn numbers. Short histories (<= 8 turns) are included in full;
+ * longer histories keep Turn 1 + evenly sampled middle user turns + the trailing turns so long
+ * conversations never lose their origin.
+ */
+function selectAnchoredTurns(
+  turns: readonly TaskTitlePromptTurn[],
+): Array<{ turn: TaskTitlePromptTurn; turnNumber: number; role: "origin" | "middle" | "tail" }> {
+  const indexed = turns.map((turn, idx) => ({
+    turn,
+    turnNumber: turn.turnNumber ?? idx + 1,
+  }));
+  if (indexed.length === 0) return [];
+
+  const maxUncompressed = 1 + MAX_MIDDLE_SAMPLED_TURNS + TAIL_CONTEXT_TURNS;
+  if (indexed.length <= maxUncompressed) {
+    return indexed.map((entry, idx) => ({
+      ...entry,
+      role: idx === 0 ? "origin" : idx === indexed.length - 1 ? "tail" : "middle",
+    }));
+  }
+
+  const first = indexed[0];
+  if (!first) return [];
+
+  const tailStart = indexed.length - TAIL_CONTEXT_TURNS;
+  const middlePool = indexed.slice(1, tailStart);
+  const selectedMiddle: typeof indexed = [];
+  if (middlePool.length > 0 && MAX_MIDDLE_SAMPLED_TURNS > 0) {
+    for (let slot = 0; slot < MAX_MIDDLE_SAMPLED_TURNS; slot += 1) {
+      const idx = Math.floor(((slot + 0.5) * middlePool.length) / MAX_MIDDLE_SAMPLED_TURNS);
+      const picked = middlePool[Math.min(idx, middlePool.length - 1)];
+      if (picked && !selectedMiddle.includes(picked)) {
+        selectedMiddle.push(picked);
+      }
+    }
+  }
+
+  const tail = indexed.slice(tailStart);
+  return [
+    { ...first, role: "origin" },
+    ...selectedMiddle.map((entry) => ({ ...entry, role: "middle" as const })),
+    ...tail.map((entry) => ({ ...entry, role: "tail" as const })),
+  ];
+}
+
+/**
+ * Builds a concise, deterministic prompt for stateless utility title generation (initial /
+ * manual regeneration) or KEEP-or-replace calibration (refine).
  */
 export function buildTaskTitlePrompt(input: TaskTitlePromptInput): string {
   const lines: string[] = [];
@@ -110,20 +164,21 @@ export function buildTaskTitlePrompt(input: TaskTitlePromptInput): string {
     lines.push(
       "Generate a concise, high-signal title for this software engineering task.",
       "Rules:",
-      "- Match the user's primary language (Chinese -> concise Chinese, English -> concise English; keep code identifiers, repo names, and technical terms as-is).",
-      "- Capture the core action and target (e.g. 'Fix OAuth refresh race in auth-api' or '设计 Task 动态摘要命名方案').",
+      "- Match the primary language of the user's original request (Chinese -> concise Chinese, English -> concise English; keep code identifiers, repo names, and technical terms as-is).",
+      "- Anchor on the core overall goal and target (e.g. 'Fix OAuth refresh race in auth-api' or '设计 Task 动态摘要命名方案').",
       "- Keep it compact for a narrow sidebar: 8-18 Chinese characters OR 3-7 English words (max 56 characters).",
       "- Strip conversational filler ('help me check', '现在的实现...', 'can you...').",
       '- Output ONLY a single JSON object with no surrounding prose or markdown: {"title":"<concise title>"}',
     );
   } else {
     lines.push(
-      "Review whether the current title still accurately summarizes this software engineering task as it evolved.",
+      "Review whether the current title accurately summarizes this software engineering task's overall goal.",
       `Current title: ${input.currentTitle}`,
       "Rules:",
-      '- Return {"action":"keep"} if the current title still accurately covers the task\'s overall topic and intent. Do NOT reword for minor synonyms or phrasing preferences.',
-      '- Return {"action":"replace","title":"<concise title>"} ONLY if the current title is too vague/misleading, or if the task\'s main focus clearly shifted or expanded.',
-      "- When replacing: match the user's primary language, stay compact (8-18 Chinese characters OR 3-7 English words, max 56 characters), and capture the overall task rather than just the latest tiny detail.",
+      '- Default to {"action":"keep"} whenever the current title already covers the task\'s core topic and intent. Do NOT reword for minor synonyms, phrasing preferences, or normal progress steps.',
+      '- Always return {"action":"keep"} for routine follow-up phases of the same task (e.g. fixing a sub-bug, adding tests, resolving lint/typecheck errors, minor refactors, committing/PRs, or answering clarifying questions).',
+      '- Return {"action":"replace","title":"<concise title>"} ONLY if the current title is clearly too vague/inaccurate (e.g. from an ambiguous first message), misses a newly mounted key repository, or the user explicitly upgraded or expanded the core goal (e.g. from analysis-only to full implementation).',
+      "- When replacing: stay anchored on the original request while covering the overall task (never narrow the title to just the latest subtask), match the primary language of the user's original request, and keep it compact (8-18 Chinese characters OR 3-7 English words, max 56 characters).",
       '- Output ONLY the single JSON object with no surrounding prose or markdown: {"action":"keep"} or {"action":"replace","title":"<concise title>"}',
     );
   }
@@ -133,20 +188,38 @@ export function buildTaskTitlePrompt(input: TaskTitlePromptInput): string {
   }
 
   lines.push("", "Task context:");
-  const recentTurns = input.turns.slice(-5);
-  for (let i = 0; i < recentTurns.length; i += 1) {
-    const turn = recentTurns[i];
-    if (!turn) continue;
-    const parts: string[] = [];
-    const promptClip = clipText(turn.userPrompt, 500);
-    if (promptClip) parts.push(`User: ${promptClip}`);
-    if (turn.attachmentNames && turn.attachmentNames.length > 0) {
-      parts.push(`Attachments: ${turn.attachmentNames.slice(0, 5).join(", ")}`);
+  const selected = selectAnchoredTurns(input.turns);
+  let prevTurnNumber = 0;
+  for (let i = 0; i < selected.length; i += 1) {
+    const entry = selected[i];
+    if (!entry) continue;
+    const isFirst = i === 0;
+    const isLast = i === selected.length - 1;
+
+    if (prevTurnNumber > 0 && entry.turnNumber > prevTurnNumber + 1) {
+      const skipped = entry.turnNumber - prevTurnNumber - 1;
+      lines.push(`... (${skipped} intermediate user turn${skipped === 1 ? "" : "s"} omitted) ...`);
     }
-    const replyClip = turn.assistantSummary ? clipText(turn.assistantSummary, 320) : "";
-    if (replyClip) parts.push(`Assistant outcome: ${replyClip}`);
+    prevTurnNumber = entry.turnNumber;
+
+    const promptBudget = isFirst ? 500 : isLast ? 340 : entry.role === "tail" ? 220 : 140;
+    const parts: string[] = [];
+    const promptClip = clipText(entry.turn.userPrompt, promptBudget);
+    if (promptClip) parts.push(`User: ${promptClip}`);
+    if (entry.turn.attachmentNames && entry.turn.attachmentNames.length > 0) {
+      parts.push(`Attachments: ${entry.turn.attachmentNames.slice(0, 5).join(", ")}`);
+    }
+    // Include assistant summaries only on the original turn and the latest turn so intermediate
+    // tactical replies do not drown out the user's overarching intent.
+    if ((isFirst || isLast) && entry.turn.assistantSummary) {
+      const replyClip = clipText(entry.turn.assistantSummary, isFirst ? 300 : 240);
+      if (replyClip) parts.push(`Assistant outcome: ${replyClip}`);
+    }
     if (parts.length > 0) {
-      lines.push(`Turn ${i + 1}: ${parts.join(" | ")}`);
+      const label = isFirst
+        ? `Turn ${entry.turnNumber} (original request)`
+        : `Turn ${entry.turnNumber}`;
+      lines.push(`${label}: ${parts.join(" | ")}`);
     }
   }
 

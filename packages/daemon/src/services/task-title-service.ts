@@ -10,6 +10,7 @@ import {
   rankUtilityModelCandidates,
   type SelectedUtilityModel,
   type TaskDetail,
+  type TaskTitlePromptTurn,
   type TaskTitleSource,
   VaelError,
 } from "@vael/shared";
@@ -30,44 +31,28 @@ export interface UtilityTextCompletionResult {
   model: string;
 }
 
-interface ParsedTitleFingerprint {
-  settledTurns: number;
-  reposSig: string;
-  digest: string;
+/**
+ * Automatic dynamic titles converge within the first N settled user turns (plus repositories
+ * mounted before that window closes). Later turns, system continuations (`child_wakeup`,
+ * `decision_resume`), and late repo mounts leave the origin snapshot unchanged, guaranteeing
+ * zero long-conversation drift while manual regeneration still summarizes the full task.
+ */
+const ORIGIN_WINDOW_TURNS = 2;
+
+function isSettledRunStatus(status: string): boolean {
+  return status === "completed" || status === "waiting_decision" || status === "waiting_children";
 }
 
-function parseTitleFingerprint(raw: string | null): ParsedTitleFingerprint | null {
-  if (!raw?.startsWith("v1:")) return null;
-  const parts = raw.split(":");
-  if (parts.length < 4) return null;
-  const settledTurns = Number(parts[1]);
-  if (!Number.isFinite(settledTurns)) return null;
-  const reposSig = parts[2] ?? "";
-  const digest = parts.slice(3).join(":");
-  return { settledTurns, reposSig, digest };
-}
-
-function buildTitleFingerprint(
-  settledTurns: number,
+function hashTitleSnapshot(
   mountedRepos: readonly string[],
-  turns: ReadonlyArray<{
-    userPrompt: string;
-    assistantSummary?: string;
-    attachmentNames?: string[];
-  }>,
+  turns: readonly TaskTitlePromptTurn[],
 ): string {
   const sortedRepos = [...mountedRepos].sort();
-  const reposSig = crypto
-    .createHash("sha256")
-    .update(sortedRepos.join("\0"))
-    .digest("hex")
-    .slice(0, 8);
-  const digest = crypto
+  return crypto
     .createHash("sha256")
     .update(JSON.stringify({ repos: sortedRepos, turns }))
     .digest("hex")
-    .slice(0, 16);
-  return `v1:${settledTurns}:${reposSig}:${digest}`;
+    .slice(0, 32);
 }
 
 function parseTranscript(raw: string | null): RunTranscript | null {
@@ -83,12 +68,13 @@ function utilityCandidateKey(nodeId: string, agentId: string): string {
 }
 
 /**
- * Owns stateless utility text inference (via `NodeExecutor.completeText`) and the converged
- * two-phase dynamic task title lifecycle:
+ * Owns stateless utility text inference (via `NodeExecutor.completeText`) and the origin-anchored
+ * dynamic task title lifecycle:
  * - T0: synchronous heuristic fallback on task creation
  * - T1: immediate async naming when the initial prompt is informative (otherwise deferred to turn 1)
- * - T2: throttled KEEP-or-replace refinement on semantic milestones, guarded by CAS `titleVersion`
- *       and permanent `titleSource === "user"` ownership lock without mutating `tasks.updatedAt`.
+ * - T2: pure memoized KEEP-or-replace calibration over the bounded origin window (first 2 settled
+ *       user turns + repos mounted before that window closes), guarded by CAS `titleVersion` and
+ *       permanent `titleSource === "user"` ownership lock without mutating `tasks.updatedAt`.
  */
 export class TaskTitleService extends ControlPlaneService {
   private readonly taskTitleLock = new KeyedAsyncLock();
@@ -297,8 +283,9 @@ export class TaskTitleService extends ControlPlaneService {
   }
 
   /**
-   * Explicit user-initiated title regeneration. Bypasses `titleSource === "user"` lock and
-   * throttling to synthesize a fresh title from the task's full current context.
+   * Explicit user-initiated title regeneration. Bypasses `titleSource === "user"` lock to
+   * synthesize a fresh title from the task's full anchored conversation history, while storing the
+   * current origin snapshot hash so later turns do not automatically overwrite the result.
    */
   async regenerateTaskTitle(taskId: string): Promise<{ task: TaskDetail; updated: boolean }> {
     const existing = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
@@ -319,16 +306,16 @@ export class TaskTitleService extends ControlPlaneService {
       if (!task) {
         throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
       }
-      const snapshot = this.collectTaskTitleContext(task);
-      if (snapshot.turns.length === 0) {
+      const { origin, full } = this.collectTaskTitleSnapshots(task);
+      if (full.turns.length === 0) {
         throw new VaelError("CONFLICT", "Task has no prompt or conversation context to summarize.");
       }
 
       const prompt = buildTaskTitlePrompt({
         mode: "initial",
         currentTitle: task.title,
-        turns: snapshot.turns,
-        mountedRepos: snapshot.mountedRepos,
+        turns: full.turns,
+        mountedRepos: full.mountedRepos,
       });
 
       const completion = await this.completeUtilityText(prompt, {
@@ -354,7 +341,7 @@ export class TaskTitleService extends ControlPlaneService {
         taskId,
         nextTitle: parsed.title,
         expectedVersion: task.titleVersion,
-        contextHash: snapshot.fingerprint,
+        contextHash: origin.hash,
         allowOverwriteUser: true,
       });
 
@@ -362,24 +349,26 @@ export class TaskTitleService extends ControlPlaneService {
     });
   }
 
-  private collectTaskTitleContext(task: typeof tasks.$inferSelect): {
-    turns: Array<{
-      userPrompt: string;
-      assistantSummary?: string;
-      attachmentNames?: string[];
-    }>;
-    mountedRepos: string[];
-    settledTurnCount: number;
-    hasAssistantOutcome: boolean;
-    fingerprint: string;
+  private collectTaskTitleSnapshots(task: typeof tasks.$inferSelect): {
+    origin: {
+      turns: TaskTitlePromptTurn[];
+      mountedRepos: string[];
+      settledUserTurnCount: number;
+      hasAssistantOutcome: boolean;
+      hash: string;
+    };
+    full: {
+      turns: TaskTitlePromptTurn[];
+      mountedRepos: string[];
+    };
   } {
     const mountRows = this.ctx.db
-      .select({ mountSlug: taskRepos.mountSlug })
+      .select({ mountSlug: taskRepos.mountSlug, mountedAt: taskRepos.mountedAt })
       .from(taskRepos)
       .where(and(eq(taskRepos.taskId, task.id), eq(taskRepos.status, "mounted")))
       .orderBy(asc(taskRepos.mountedAt))
       .all();
-    const mountedRepos = mountRows.map((m) => m.mountSlug);
+    const allMountedRepos = mountRows.map((m) => m.mountSlug);
 
     const runRows = this.ctx.db
       .select()
@@ -409,50 +398,96 @@ export class TaskTitleService extends ControlPlaneService {
       }
     }
 
-    let settledTurnCount = 0;
-    let hasAssistantOutcome = false;
-    const turns: Array<{
-      userPrompt: string;
-      assistantSummary?: string;
-      attachmentNames?: string[];
-    }> = [];
-
     const transcriptMap = this.ctx.getRunTranscriptJsonMap(runRows);
-    for (const run of runRows) {
-      const isSettled =
-        run.status === "completed" ||
-        run.status === "waiting_decision" ||
-        run.status === "waiting_children";
-      if (isSettled) settledTurnCount += 1;
+    const settledUserEntries: Array<{
+      run: typeof runs.$inferSelect;
+      turn: TaskTitlePromptTurn;
+    }> = [];
+    let firstDraftUserTurn: TaskTitlePromptTurn | null = null;
 
+    for (const run of runRows) {
       const transcript = parseTranscript(transcriptMap.get(run.id) ?? run.transcriptJson);
       const assistantText = transcript
         ? extractFinalAssistantText(transcript).trim()
         : (run.summary ?? "").trim();
-      if (assistantText) hasAssistantOutcome = true;
 
-      const runAttachments = attByRun.get(run.id);
-      turns.push({
-        userPrompt: run.prompt,
-        ...(assistantText ? { assistantSummary: assistantText } : {}),
-        ...(runAttachments && runAttachments.length > 0 ? { attachmentNames: runAttachments } : {}),
-      });
+      if (run.triggerKind === "user") {
+        const runAttachments = attByRun.get(run.id);
+        if (isSettledRunStatus(run.status)) {
+          settledUserEntries.push({
+            run,
+            turn: {
+              turnNumber: settledUserEntries.length + 1,
+              userPrompt: run.prompt,
+              ...(assistantText ? { assistantSummary: assistantText } : {}),
+              ...(runAttachments && runAttachments.length > 0
+                ? { attachmentNames: runAttachments }
+                : {}),
+            },
+          });
+        } else if (run.status !== "failed" && run.status !== "cancelled" && !firstDraftUserTurn) {
+          firstDraftUserTurn = {
+            turnNumber: 1,
+            userPrompt: run.prompt,
+            ...(runAttachments && runAttachments.length > 0
+              ? { attachmentNames: runAttachments }
+              : {}),
+          };
+        }
+      } else if (isSettledRunStatus(run.status) && assistantText && settledUserEntries.length > 0) {
+        // System continuations (`child_wakeup`, `decision_resume`) never create synthetic User
+        // turns or advance the turn counter; only backfill an empty assistant outcome on the
+        // preceding user turn (e.g. a vague Turn 1 that immediately delegated or asked a decision).
+        const latestUser = settledUserEntries[settledUserEntries.length - 1];
+        if (latestUser && !latestUser.turn.assistantSummary) {
+          latestUser.turn = { ...latestUser.turn, assistantSummary: assistantText };
+        }
+      }
     }
 
-    if (turns.length === 0 && (task.specMd.trim() || unlinkedAttachments.length > 0)) {
-      turns.push({
+    const fallbackTurns: TaskTitlePromptTurn[] = [];
+    if (firstDraftUserTurn) {
+      fallbackTurns.push(firstDraftUserTurn);
+    } else if (task.specMd.trim() || unlinkedAttachments.length > 0) {
+      fallbackTurns.push({
+        turnNumber: 1,
         userPrompt: task.specMd,
         ...(unlinkedAttachments.length > 0 ? { attachmentNames: unlinkedAttachments } : {}),
       });
     }
 
-    const fingerprint = buildTitleFingerprint(settledTurnCount, mountedRepos, turns);
+    const originEntries = settledUserEntries.slice(0, ORIGIN_WINDOW_TURNS);
+    const originTurns =
+      originEntries.length > 0 ? originEntries.map((entry) => entry.turn) : fallbackTurns;
+
+    const closingRun =
+      originEntries.length >= ORIGIN_WINDOW_TURNS
+        ? originEntries[ORIGIN_WINDOW_TURNS - 1]?.run
+        : undefined;
+    const windowClosedAt =
+      closingRun && closingRun.status === "completed" && closingRun.endedAt !== null
+        ? closingRun.endedAt
+        : null;
+    const originRepos =
+      windowClosedAt !== null
+        ? mountRows.filter((m) => m.mountedAt <= windowClosedAt).map((m) => m.mountSlug)
+        : allMountedRepos;
+
+    const fullTurns =
+      settledUserEntries.length > 0 ? settledUserEntries.map((entry) => entry.turn) : fallbackTurns;
+
     return {
-      turns,
-      mountedRepos,
-      settledTurnCount,
-      hasAssistantOutcome,
-      fingerprint,
+      origin: {
+        turns: originTurns,
+        mountedRepos: originRepos,
+        settledUserTurnCount: settledUserEntries.length,
+        hasAssistantOutcome: originTurns.some((t) => Boolean(t.assistantSummary)),
+        hash: hashTitleSnapshot(originRepos, originTurns),
+      },
+      full: {
+        turns: fullTurns,
+        mountedRepos: allMountedRepos,
+      },
     };
   }
 
@@ -471,62 +506,34 @@ export class TaskTitleService extends ControlPlaneService {
       const source = (task.titleSource as TaskTitleSource) || "heuristic";
       if (source === "user") return;
 
-      const snapshot = this.collectTaskTitleContext(task);
-      if (snapshot.turns.length === 0) return;
+      const { origin } = this.collectTaskTitleSnapshots(task);
+      if (origin.turns.length === 0) return;
 
-      const firstPrompt = snapshot.turns[0]?.userPrompt ?? task.specMd;
-      if (trigger === "initial" && !isPromptInformativeForImmediateTitle(firstPrompt)) {
-        // Wait for turn 1 to produce context before naming vague or attachment-only tasks.
+      if (source === "auto" && task.titleContextHash === origin.hash) {
         return;
       }
 
-      const prevFp = parseTitleFingerprint(task.titleContextHash);
-      if (source === "auto" && task.titleContextHash === snapshot.fingerprint) {
+      const firstPrompt = origin.turns[0]?.userPrompt ?? task.specMd;
+      if (
+        origin.settledUserTurnCount === 0 &&
+        !origin.hasAssistantOutcome &&
+        !isPromptInformativeForImmediateTitle(firstPrompt)
+      ) {
+        // Wait for turn 1 to settle before naming vague or attachment-only tasks.
         return;
       }
 
-      let promptMode: "initial" | "refine";
-      if (source === "heuristic") {
-        // Still on T0 fallback: generate initial title once we have either informative prompt or
-        // a settled assistant outcome.
-        if (
-          !isPromptInformativeForImmediateTitle(firstPrompt) &&
-          !snapshot.hasAssistantOutcome &&
-          snapshot.settledTurnCount === 0
-        ) {
-          return;
-        }
-        promptMode = "initial";
-      } else {
-        // source === "auto": apply throttled, milestone-gated KEEP-or-replace refinement.
-        const currentFp = parseTitleFingerprint(snapshot.fingerprint);
-        if (trigger === "initial") {
-          return;
-        }
-        if (trigger === "repo_mounted") {
-          if (prevFp && currentFp && prevFp.reposSig === currentFp.reposSig) return;
-        } else if (trigger === "turn_settled") {
-          const prevSettled = prevFp?.settledTurns ?? 0;
-          const postFirstTurnUpgrade = prevSettled === 0 && snapshot.settledTurnCount >= 1;
-          const multiTurnMilestone = snapshot.settledTurnCount >= prevSettled + 2;
-          if (!postFirstTurnUpgrade && !multiTurnMilestone) return;
-        } else if (trigger === "rewind") {
-          // Only refine an already-named task immediately on rewind when settled conversation
-          // history actually changed. Rewinding an unsettled cancelled/failed turn defers
-          // refinement until its replacement turn settles.
-          if (prevFp && currentFp && prevFp.settledTurns === currentFp.settledTurns) {
-            return;
-          }
-        }
-        promptMode = "refine";
+      if (source === "auto" && trigger === "initial") {
+        return;
       }
+      const promptMode: "initial" | "refine" = source === "heuristic" ? "initial" : "refine";
 
       const expectedVersion = task.titleVersion;
       const prompt = buildTaskTitlePrompt({
         mode: promptMode,
         currentTitle: task.title,
-        turns: snapshot.turns,
-        mountedRepos: snapshot.mountedRepos,
+        turns: origin.turns,
+        mountedRepos: origin.mountedRepos,
       });
 
       let completion: UtilityTextCompletionResult | null;
@@ -547,13 +554,8 @@ export class TaskTitleService extends ControlPlaneService {
       const parsed = parseTaskTitleResponse(completion.text, promptMode);
       if (parsed.action === "invalid") return;
 
-      if (parsed.action === "keep") {
-        this.recordContextHashInTx(taskId, expectedVersion, snapshot.fingerprint);
-        return;
-      }
-
-      if (parsed.title === task.title) {
-        this.recordContextHashInTx(taskId, expectedVersion, snapshot.fingerprint);
+      if (parsed.action === "keep" || parsed.title === task.title) {
+        this.recordContextHashInTx(taskId, expectedVersion, origin.hash);
         return;
       }
 
@@ -561,7 +563,7 @@ export class TaskTitleService extends ControlPlaneService {
         taskId,
         nextTitle: parsed.title,
         expectedVersion,
-        contextHash: snapshot.fingerprint,
+        contextHash: origin.hash,
         allowOverwriteUser: false,
       });
     });
