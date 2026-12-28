@@ -68,15 +68,79 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
     return c.json({ update });
   });
 
+  app.get("/api/system/drain", (c) => {
+    return c.json({ drain: ctx.controlPlane.getHubDrainStatus() });
+  });
+
+  app.post("/api/system/drain-restart", async (c) => {
+    const raw = (await c.req.json().catch(() => ({}))) as {
+      waitForIdle?: unknown;
+      triggerExit?: unknown;
+    };
+    const drain = ctx.controlPlane.scheduleHubDrainRestart({
+      reason: "restart",
+      waitForIdle: raw.waitForIdle !== false,
+      triggerExit: raw.triggerExit !== false,
+    });
+    return c.json({ drain });
+  });
+
+  app.delete("/api/system/drain-restart", (c) => {
+    const drain = ctx.controlPlane.cancelHubDrainRestart();
+    return c.json({ drain });
+  });
+
   app.post("/api/system/update/apply", async (c) => {
     const raw = (await c.req.json().catch(() => ({}))) as {
       targetVersion?: unknown;
       force?: unknown;
+      waitForIdle?: unknown;
     };
     const health = ctx.controlPlane.getRuntimeHealth();
+    const targetVersion = typeof raw.targetVersion === "string" ? raw.targetVersion : undefined;
+    const force = raw.force === true;
+    const waitForIdle = raw.waitForIdle === true;
+
+    if (waitForIdle && health.activeRuns > 0 && !force) {
+      const updateStatus = ctx.updateService.getStatus();
+      if (updateStatus.updateStrategy === "manual") {
+        const result = ctx.updateService.applyHubUpdate({
+          targetVersion,
+          force: false,
+          activeRuns: health.activeRuns,
+          mode: health.mode,
+        });
+        return c.json({ result });
+      }
+      const requested = (targetVersion ?? updateStatus.latestVersion ?? "latest").trim();
+      const drain = ctx.controlPlane.scheduleHubDrainRestart({
+        reason: "update",
+        targetVersion: requested,
+        waitForIdle: true,
+        onReady: () => {
+          ctx.updateService.applyHubUpdate({
+            targetVersion: requested,
+            force: true,
+            activeRuns: 0,
+            mode: health.mode,
+          });
+        },
+      });
+      return c.json({
+        result: {
+          ok: true,
+          status: "draining",
+          currentVersion: updateStatus.currentVersion,
+          targetVersion: requested,
+          message: `Draining ${health.activeRuns} active run(s); will install ${updateStatus.packageName}@${requested} and restart once idle.`,
+        },
+        drain,
+      });
+    }
+
     const result = ctx.updateService.applyHubUpdate({
-      targetVersion: typeof raw.targetVersion === "string" ? raw.targetVersion : undefined,
-      force: raw.force === true,
+      targetVersion,
+      force,
       activeRuns: health.activeRuns,
       mode: health.mode,
     });

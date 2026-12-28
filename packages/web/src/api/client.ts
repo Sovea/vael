@@ -15,11 +15,14 @@ import type {
   CounselRecord,
   DecisionRecord,
   EnqueueMessageInput,
+  ForkTaskInput,
+  ForkTaskResult,
   GlobalSettings,
   GlobalSkillRecord,
   HubAddressesResponse,
   HubAuthStatus,
   HubBundleImportResponse,
+  HubDrainStatus,
   HubHandoffPushInput,
   HubHandoffPushResult,
   HubHandoffReceiveCodeResponse,
@@ -69,6 +72,7 @@ import type {
   SystemStorageReport,
   SystemUpdateStatus,
   TaskDetail,
+  TaskForkSummaryResult,
   TaskRepoDiff,
   TaskRepoRecord,
   TaskRewindRecord,
@@ -887,7 +891,12 @@ export const vaelApi = {
       `/api/nodes/${encodeURIComponent(nodeId)}/prune-merged-branches`,
       {},
     ),
-  applyHubUpdate: (input?: { targetVersion?: string; force?: boolean }) =>
+  getSystemDrain: () => apiFetch<{ drain: HubDrainStatus }>("GET", "/api/system/drain"),
+  scheduleHubDrainRestart: (input?: { waitForIdle?: boolean; triggerExit?: boolean }) =>
+    apiFetch<{ drain: HubDrainStatus }>("POST", "/api/system/drain-restart", input ?? {}),
+  cancelHubDrainRestart: () =>
+    apiFetch<{ drain: HubDrainStatus }>("DELETE", "/api/system/drain-restart"),
+  applyHubUpdate: (input?: { targetVersion?: string; force?: boolean; waitForIdle?: boolean }) =>
     apiFetch<{
       result: {
         ok: boolean;
@@ -896,6 +905,7 @@ export const vaelApi = {
         targetVersion: string;
         message: string;
       };
+      drain?: HubDrainStatus;
     }>("POST", "/api/system/update/apply", input ?? {}),
 
   listAgents: (refresh = false, nodeId?: string) => {
@@ -1492,6 +1502,20 @@ export const vaelApi = {
       "DELETE",
       `/api/tasks/${encodeURIComponent(taskId)}`,
       input ?? { deleteBranches: true, force: true },
+    ),
+  previewTaskForkSummary: (taskId: string) =>
+    apiFetch<{ summary: TaskForkSummaryResult }>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/fork-summary`,
+      {},
+    ),
+  forkTask: (taskId: string, input: ForkTaskInput) =>
+    apiFetch<ForkTaskResult>("POST", `/api/tasks/${encodeURIComponent(taskId)}/fork`, input),
+  retractRun: (runId: string) =>
+    apiFetch<{ retracted: true; task: TaskDetail }>(
+      "POST",
+      `/api/runs/${encodeURIComponent(runId)}/retract`,
+      {},
     ),
 
   getRun: (runId: string) =>

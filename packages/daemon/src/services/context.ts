@@ -1,7 +1,9 @@
 import { gunzipSync, gzipSync } from "node:zlib";
 import type {
   ColdToolPayloadsMap,
+  HubDrainStatus,
   NodeExecutor,
+  PendingHubRestart,
   RunStatus,
   TaskStatus,
   VaelEvent,
@@ -77,6 +79,12 @@ export class ControlPlaneContext {
   readonly handoffMaxChars: number;
   hubUrl: string | null;
   hubDraining = false;
+  pendingHubRestart: PendingHubRestart | null = null;
+  private pendingHubRestartAction: (() => void) | null = null;
+  private hubDrainRestartHandler:
+    | ((info: { reason: "restart" | "update"; targetVersion: string | null }) => void)
+    | null = null;
+  private hubDrainTriggerTimer: ReturnType<typeof setTimeout> | null = null;
 
   private servicesRef: ServiceRegistry | null = null;
 
@@ -125,6 +133,108 @@ export class ControlPlaneContext {
 
   setHubDraining(draining: boolean): void {
     this.hubDraining = draining;
+  }
+
+  setHubDrainRestartHandler(
+    handler:
+      | ((info: { reason: "restart" | "update"; targetVersion: string | null }) => void)
+      | null,
+  ): void {
+    this.hubDrainRestartHandler = handler;
+  }
+
+  countActiveRuns(): number {
+    if (!this.sqlite.open) return 0;
+    const row = this.sqlite
+      .prepare("SELECT COUNT(*) as cnt FROM runs WHERE status IN ('queued', 'starting', 'running')")
+      .get() as { cnt: number } | undefined;
+    return row?.cnt ?? 0;
+  }
+
+  getHubDrainStatus(): HubDrainStatus {
+    return {
+      draining: this.hubDraining,
+      activeRuns: this.countActiveRuns(),
+      mode: this.disableLocalNode ? "hub-only" : "embedded",
+      pendingRestart: this.pendingHubRestart,
+    };
+  }
+
+  scheduleHubDrainRestart(options: {
+    reason: "restart" | "update";
+    targetVersion?: string | null;
+    waitForIdle?: boolean;
+    triggerExit?: boolean;
+    onReady?: () => void;
+  }): HubDrainStatus {
+    if (this.hubDrainTriggerTimer) {
+      clearTimeout(this.hubDrainTriggerTimer);
+      this.hubDrainTriggerTimer = null;
+    }
+    this.hubDraining = true;
+    this.pendingHubRestart = {
+      reason: options.reason,
+      requestedAt: Date.now(),
+      targetVersion: options.targetVersion ?? null,
+      waitForIdle: options.waitForIdle ?? true,
+    };
+    const triggerExit = options.triggerExit ?? true;
+    this.pendingHubRestartAction =
+      options.onReady ??
+      (triggerExit
+        ? () => {
+            this.hubDrainRestartHandler?.({
+              reason: options.reason,
+              targetVersion: options.targetVersion ?? null,
+            });
+          }
+        : null);
+
+    // Release idle warm ACP pools on the local node right away while draining.
+    const localExec = this.executors.get(this.localNodeId);
+    if (localExec && "acpAdapter" in localExec) {
+      const adapter = (localExec as { acpAdapter?: { disposeWarmPools?: () => Promise<void> } })
+        .acpAdapter;
+      void adapter?.disposeWarmPools?.().catch(() => {});
+    }
+
+    const status = this.getHubDrainStatus();
+    this.emitTransient("vael.hubDrainUpdated", status);
+    this.maybeCompleteHubDrain();
+    return status;
+  }
+
+  cancelHubDrainRestart(): HubDrainStatus {
+    if (this.hubDrainTriggerTimer) {
+      clearTimeout(this.hubDrainTriggerTimer);
+      this.hubDrainTriggerTimer = null;
+    }
+    this.hubDraining = false;
+    this.pendingHubRestart = null;
+    this.pendingHubRestartAction = null;
+    const status = this.getHubDrainStatus();
+    this.emitTransient("vael.hubDrainUpdated", status);
+    return status;
+  }
+
+  maybeCompleteHubDrain(): void {
+    if (!this.hubDraining || !this.pendingHubRestart || !this.pendingHubRestartAction) return;
+    if (this.hubDrainTriggerTimer) return;
+    const activeRuns = this.countActiveRuns();
+    if (this.pendingHubRestart.waitForIdle && activeRuns > 0) return;
+
+    const action = this.pendingHubRestartAction;
+    this.pendingHubRestartAction = null;
+    // Allow in-flight HTTP responses and final run settlement events to flush before restarting.
+    this.hubDrainTriggerTimer = setTimeout(() => {
+      this.hubDrainTriggerTimer = null;
+      try {
+        action();
+      } catch (err) {
+        this.logger.error({ err }, "Scheduled hub drain restart action failed");
+      }
+    }, 150);
+    this.hubDrainTriggerTimer.unref();
   }
 
   setHubUrl(url: string): void {
@@ -345,6 +455,13 @@ export class ControlPlaneContext {
              )`,
         )
         .run(run.id, run.id, run.id);
+      if (this.pendingHubRestart) {
+        queueMicrotask(() => {
+          const status = this.getHubDrainStatus();
+          this.emitTransient("vael.hubDrainUpdated", status);
+          this.maybeCompleteHubDrain();
+        });
+      }
     }
   }
 

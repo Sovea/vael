@@ -35,6 +35,7 @@ import {
   FolderGit2,
   FolderOpen,
   GitBranch,
+  GitFork,
   History,
   Info,
   Link2,
@@ -49,6 +50,7 @@ import {
   Sparkles,
   Terminal,
   Trash2,
+  Undo2,
   X,
 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
@@ -122,6 +124,7 @@ import {
 import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js";
 import { ChunkedTimeline } from "./ChunkedTimeline.js";
 import { CounselCard, SeekCounsel } from "./CounselCard.js";
+import { ForkTaskDialog } from "./ForkTaskDialog.js";
 import { FrontierSyncIndicator } from "./FrontierSyncIndicator.js";
 import { LiveFrontierPill } from "./LiveWorkSpine.js";
 import { MarkdownView, type ParsedFileReference } from "./MarkdownView.js";
@@ -312,6 +315,15 @@ export function TaskDetailView({
     preview: RunRewindPreview | null;
     loadingPreview: boolean;
   } | null>(null);
+  const [forkDialogOpen, setForkDialogOpen] = useState(false);
+  const [undoSendState, setUndoSendState] = useState<{
+    runId: string;
+    taskId: string;
+    payload: ChatComposerSubmitPayload;
+    expiresAt: number;
+  } | null>(null);
+  const [undoSendSecondsLeft, setUndoSendSecondsLeft] = useState(0);
+  const [undoingSend, setUndoingSend] = useState(false);
   const [prefillPrompt, setPrefillPrompt] = useState<string | null>(null);
   const [prefillAttachments, setPrefillAttachments] = useState<AttachmentRecord[] | null>(null);
   const [pendingRewindConfirm, setPendingRewindConfirm] = useState<{
@@ -1267,6 +1279,13 @@ export function TaskDetailView({
         clientRequestId: optimisticId,
       });
       confirmOptimisticRun(task.id, optimisticId, run);
+      setUndoSendState({
+        runId: run.id,
+        taskId: task.id,
+        payload,
+        expiresAt: Date.now() + 5_000,
+      });
+      setUndoSendSecondsLeft(5);
       void refreshTasks();
       return true;
     } catch (err) {
@@ -1276,8 +1295,68 @@ export function TaskDetailView({
   }
 
   async function handleCancelRun(runId: string) {
+    if (undoSendState?.runId === runId) {
+      setUndoSendState(null);
+    }
     await vaelApi.cancelRun(runId);
     await refreshTasks();
+  }
+
+  useEffect(() => {
+    if (!undoSendState) {
+      setUndoSendSecondsLeft(0);
+      return;
+    }
+    if (undoSendState.taskId !== task.id || editingTurn) {
+      setUndoSendState(null);
+      return;
+    }
+    const matchingRun = task.runs.find((r) => r.id === undoSendState.runId);
+    const liveTranscript = liveTranscripts[undoSendState.runId];
+    const hasTools =
+      (matchingRun?.transcript?.tools?.length ?? 0) > 0 || (liveTranscript?.tools?.length ?? 0) > 0;
+    if (
+      hasTools ||
+      matchingRun?.status === "completed" ||
+      matchingRun?.status === "cancelled" ||
+      matchingRun?.status === "failed"
+    ) {
+      setUndoSendState(null);
+      return;
+    }
+
+    const updateRemaining = () => {
+      const remainingMs = undoSendState.expiresAt - Date.now();
+      if (remainingMs <= 0) {
+        setUndoSendState(null);
+        setUndoSendSecondsLeft(0);
+        return;
+      }
+      setUndoSendSecondsLeft(Math.max(1, Math.ceil(remainingMs / 1000)));
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 250);
+    return () => window.clearInterval(timer);
+  }, [undoSendState, task.id, task.runs, liveTranscripts, editingTurn]);
+
+  async function handleUndoSend() {
+    if (!undoSendState || undoingSend) return;
+    const target = undoSendState;
+    setUndoingSend(true);
+    try {
+      await vaelApi.retractRun(target.runId);
+      setUndoSendState(null);
+      setPrefillPrompt(target.payload.prompt);
+      if (target.payload.attachments.length > 0) {
+        setPrefillAttachments(target.payload.attachments);
+      }
+      await refreshTasks();
+    } catch (err) {
+      setUndoSendState(null);
+      toast.error(err instanceof Error ? err.message : "Could not undo send.");
+    } finally {
+      setUndoingSend(false);
+    }
   }
 
   async function handleUpdateActiveRunPermissionMode(
@@ -1370,6 +1449,13 @@ export function TaskDetailView({
         clientRequestId: optimisticId,
       });
       confirmOptimisticRun(task.id, optimisticId, run);
+      setUndoSendState({
+        runId: run.id,
+        taskId: task.id,
+        payload,
+        expiresAt: Date.now() + 5_000,
+      });
+      setUndoSendSecondsLeft(5);
       void refreshTasks();
       return true;
     } catch (err) {
@@ -3334,6 +3420,18 @@ export function TaskDetailView({
                     <Pencil size={13} /> Rename task
                   </span>
                 </button>
+                <button
+                  type="button"
+                  className={prim.menuItem}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setForkDialogOpen(true);
+                  }}
+                >
+                  <span className={ui.row} style={{ gap: 8 }}>
+                    <GitFork size={13} /> Continue in new task…
+                  </span>
+                </button>
                 {settings.utilityModel.mode !== "off" && (
                   <button
                     type="button"
@@ -4143,6 +4241,38 @@ export function TaskDetailView({
               </div>
             ) : (
               <>
+                {!editingTurn && undoSendState && undoSendState.taskId === task.id && (
+                  <div className={styles.editingBanner}>
+                    <div className={styles.editingBannerLeft}>
+                      <Undo2 size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
+                      <span className={styles.editingBannerTitle}>Message sent</span>
+                      <span className={styles.editingBannerHint}>
+                        Undo within {undoSendSecondsLeft}s to edit cleanly without leaving a
+                        cancelled turn
+                      </span>
+                    </div>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${ui.btnPrimary}`}
+                        style={{ fontSize: 11.5, padding: "2px 9px" }}
+                        disabled={undoingSend}
+                        onClick={() => void handleUndoSend()}
+                      >
+                        <Undo2 size={12} /> {undoingSend ? "Undoing…" : "Undo send"}
+                      </button>
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${ui.btnGhost}`}
+                        style={{ fontSize: 11.5, padding: "2px 6px" }}
+                        aria-label="Dismiss undo send"
+                        onClick={() => setUndoSendState(null)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {editingTurn && (
                   <div className={styles.editingBanner}>
                     <div className={styles.editingBannerLeft}>
@@ -4868,6 +4998,12 @@ export function TaskDetailView({
           </Dialog.Popup>
         </Dialog.Portal>
       </Dialog.Root>
+      <ForkTaskDialog
+        taskId={task.id}
+        taskTitle={task.title}
+        open={forkDialogOpen}
+        onOpenChange={setForkDialogOpen}
+      />
     </div>
   );
 }

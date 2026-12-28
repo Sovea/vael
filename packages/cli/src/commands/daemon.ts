@@ -399,7 +399,17 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
       "Data directory",
       readBrandEnv("DATA_DIR") ?? DEFAULT_DAEMON_DATA_DIR,
     )
-    .action(async (opts: { dataDir: string }) => {
+    .option(
+      "--wait-idle",
+      "Drain new runs and wait for all active runs to finish before restarting",
+      false,
+    )
+    .option(
+      "--timeout <seconds>",
+      "Maximum seconds to wait for idle when --wait-idle is set",
+      "1800",
+    )
+    .action(async (opts: { dataDir: string; waitIdle: boolean; timeout: string }) => {
       const spec = buildDaemonServiceSpec(opts.dataDir);
       const [cfg, prevStatus] = await Promise.all([
         readDaemonConfig(opts.dataDir),
@@ -408,6 +418,52 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
       const probeBase = cfg
         ? daemonProbeUrl(cfg.host, cfg.port, Boolean(cfg.tlsCertPath && cfg.tlsKeyPath))
         : defaultHubUrl();
+
+      if (opts.waitIdle && prevStatus.running) {
+        const persistedToken = await readPersistedDaemonAuthToken(opts.dataDir).catch(() => null);
+        const token = readBrandEnv("AUTH_TOKEN")?.trim() || persistedToken?.token || "";
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        };
+        const drainRes = await fetch(`${probeBase}/api/system/drain-restart`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ waitForIdle: true, triggerExit: false }),
+          signal: AbortSignal.timeout(10_000),
+        }).catch(() => null);
+        if (drainRes && !drainRes.ok) {
+          throw new Error(
+            `Failed to put ${BRAND.daemonBin} into draining mode (HTTP ${drainRes.status})`,
+          );
+        }
+        const timeoutMs = Math.max(5, Number(opts.timeout) || 1800) * 1000;
+        const deadline = Date.now() + timeoutMs;
+        let lastReportedRuns = -1;
+        while (true) {
+          const health = await fetchDaemonHealth(probeBase);
+          const activeRuns = health?.activeRuns ?? 0;
+          if (activeRuns === 0) break;
+          if (activeRuns !== lastReportedRuns) {
+            console.log(
+              `Draining ${BRAND.daemonBin}: waiting for ${activeRuns} active run(s) to finish before restart...`,
+            );
+            lastReportedRuns = activeRuns;
+          }
+          if (Date.now() >= deadline) {
+            await fetch(`${probeBase}/api/system/drain-restart`, {
+              method: "DELETE",
+              headers,
+              signal: AbortSignal.timeout(5_000),
+            }).catch(() => {});
+            throw new Error(
+              `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for ${activeRuns} active run(s) to finish; cancelled drain.`,
+            );
+          }
+          await new Promise((r) => setTimeout(r, 1_000));
+        }
+      }
+
       const expectedVersion = runtimeMeta.currentVersion;
       const previousPid = prevStatus.pid;
       const res = await restartManagedProcess(spec, {

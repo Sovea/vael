@@ -7,6 +7,8 @@ import type {
   CreateTerminalInput,
   DeleteTaskInput,
   DiscoveredSkill,
+  ForkTaskInput,
+  ForkTaskResult,
   LegacyDirectMount,
   ListTaskFilesInput,
   MountGitStatus,
@@ -31,6 +33,7 @@ import type {
   RepoWithLocations,
   RetargetTaskMountInput,
   TaskDetail,
+  TaskForkSummaryResult,
   TaskRecord,
   TaskRepoDiff,
   TaskRepoRecord,
@@ -73,6 +76,7 @@ import {
   taskRewinds,
   tasks,
 } from "../db/index.js";
+import { buildFullProviderHandoff } from "../handoff.js";
 import { isClosedTaskStatus, isTerminalRunStatus, terminalRunPatch } from "../run-lifecycle.js";
 import { ControlPlaneService } from "./base.js";
 import type { MountTaskRepoDetailedResult } from "./support.js";
@@ -3118,5 +3122,258 @@ export class TaskService extends ControlPlaneService {
 
     await this.services.decisions.recoverContinuations(nodeId);
     return result;
+  }
+
+  /**
+   * Generates a distilled handoff brief and suggested title for continuing a long conversation in
+   * a fresh task. Uses the configured utility model when available and falls back cleanly to the
+   * structured `buildFullProviderHandoff` summary when utility inference is disabled or unavailable.
+   */
+  async previewTaskForkSummary(taskId: string): Promise<TaskForkSummaryResult> {
+    const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!task) {
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    }
+
+    const allRunRows = this.ctx.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.taskId, taskId), isNull(runs.supersededByRewindId)))
+      .orderBy(asc(runs.createdAt), asc(runs.id))
+      .all();
+    const transcriptMap = this.ctx.getRunTranscriptJsonMap(allRunRows);
+    const handoffRuns = allRunRows.map((r) => ({
+      ...r,
+      transcriptJson: transcriptMap.get(r.id) ?? r.transcriptJson,
+    }));
+
+    const mountedRows = this.ctx.db
+      .select({
+        repoId: taskRepos.repoId,
+        mountSlug: taskRepos.mountSlug,
+        mountMode: taskRepos.mountMode,
+        branchName: taskRepos.branchName,
+        baseRef: taskRepos.baseRef,
+        worktreePath: taskRepos.worktreePath,
+        repoSlug: repos.slug,
+      })
+      .from(taskRepos)
+      .innerJoin(repos, eq(repos.id, taskRepos.repoId))
+      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+      .all();
+
+    const taskDecisions = this.ctx.db
+      .select()
+      .from(decisions)
+      .where(eq(decisions.taskId, taskId))
+      .orderBy(asc(decisions.createdAt))
+      .all();
+
+    const taskArtifacts = this.ctx.db
+      .select()
+      .from(artifacts)
+      .where(eq(artifacts.taskId, taskId))
+      .orderBy(asc(artifacts.createdAt))
+      .all();
+
+    const fullHandoff = buildFullProviderHandoff({
+      taskId: task.id,
+      taskTitle: task.title,
+      allRuns: handoffRuns,
+      mounts: mountedRows.map((m) => ({
+        mountSlug: m.mountSlug,
+        branchName: m.branchName,
+        baseRef: m.baseRef,
+        worktreePath: m.worktreePath,
+      })),
+      decisions: taskDecisions,
+      artifacts: taskArtifacts,
+      maxChars: 24_000,
+    });
+
+    const sourceRunCount = allRunRows.filter(
+      (r) => !r.parentRunId && !isSideRunTrigger(r.triggerKind),
+    ).length;
+
+    const baseTitle = task.title.replace(/\s*\(cont\.?\)\s*$/i, "").trim();
+    let suggestedTitle = baseTitle ? `${baseTitle} (cont.)` : "Continued task";
+    let summaryMd =
+      fullHandoff?.markdown?.trim() ||
+      (task.specMd.trim()
+        ? task.specMd.trim()
+        : `Continuing work from task "${task.title}" (${task.id}).`);
+    let usedUtilityModel = false;
+
+    if (fullHandoff?.markdown) {
+      const distillPrompt = [
+        "Distill the following engineering task conversation into a crisp, high-signal handoff brief for continuing the work in a fresh conversation.",
+        "Preserve the user's primary language (e.g., Chinese if the user wrote in Chinese, English if in English).",
+        "Output EXACTLY two sections:",
+        "TITLE: <concise continuation title, max 60 chars, no quotes>",
+        "SUMMARY:",
+        "<concise Markdown covering: 1) Goal, 2) Completed work & key decisions, 3) Relevant files / branches / state, 4) Open items & recommended next step>",
+        "",
+        "---",
+        fullHandoff.markdown.slice(0, 20_000),
+      ].join("\n");
+
+      const distilled = await this.services.titles
+        .completeUtilityText(distillPrompt, {
+          preferredNodeId: task.preferredNodeId,
+          preferredAgentId: task.defaultAgentId,
+          maxOutputChars: 6_000,
+          timeoutMs: 30_000,
+          validate: (text: string) => text.trim().length >= 40,
+        })
+        .catch(() => null);
+
+      if (distilled?.text) {
+        const raw = distilled.text.trim();
+        const titleMatch = /^TITLE:\s*(.+)$/im.exec(raw);
+        const summaryMatch = /^SUMMARY:\s*([\s\S]+)$/im.exec(raw);
+        if (titleMatch?.[1]?.trim()) {
+          suggestedTitle = titleMatch[1]
+            .trim()
+            .replace(/^["'`]+|["'`]+$/g, "")
+            .slice(0, 120);
+        }
+        if (summaryMatch?.[1]?.trim()) {
+          summaryMd = summaryMatch[1].trim();
+          usedUtilityModel = true;
+        } else if (raw.length >= 40) {
+          summaryMd = raw;
+          usedUtilityModel = true;
+        }
+      }
+    }
+
+    return {
+      sourceTaskId: task.id,
+      suggestedTitle,
+      summaryMd,
+      sourceRunCount,
+      usedUtilityModel,
+      mountedRepos: mountedRows.map((m) => ({
+        repoId: m.repoId,
+        repoSlug: m.repoSlug,
+        mountSlug: m.mountSlug,
+        mountMode: m.mountMode === "direct" ? "direct" : "worktree",
+        branchName: m.branchName,
+      })),
+    };
+  }
+
+  /**
+   * Creates a fresh task seeded with a distilled handoff summary from `sourceTaskId`, optionally
+   * mounting the source task's repositories and archiving the original long-running task.
+   */
+  async forkTask(sourceTaskId: string, input: ForkTaskInput): Promise<ForkTaskResult> {
+    const sourceTask = this.ctx.db.select().from(tasks).where(eq(tasks.id, sourceTaskId)).get();
+    if (!sourceTask) {
+      throw new VaelError("NOT_FOUND", `Task '${sourceTaskId}' not found`);
+    }
+
+    const sourceMounts = this.ctx.db
+      .select({
+        repoId: taskRepos.repoId,
+        nodeId: taskRepos.nodeId,
+        mountSlug: taskRepos.mountSlug,
+        mountMode: taskRepos.mountMode,
+        branchName: taskRepos.branchName,
+        repoSlug: repos.slug,
+      })
+      .from(taskRepos)
+      .innerJoin(repos, eq(repos.id, taskRepos.repoId))
+      .where(and(eq(taskRepos.taskId, sourceTaskId), eq(taskRepos.status, "mounted")))
+      .all();
+
+    const specSections = [
+      `> Continued from task **${sourceTask.title}** (\`${sourceTask.id}\`).`,
+      "",
+      input.summaryMd.trim(),
+    ].filter((part, idx, arr) => part.length > 0 || (idx > 0 && idx < arr.length - 1));
+
+    const newTask = await this.createTask({
+      title: input.title.trim(),
+      specMd: specSections.join("\n"),
+      defaultAgentId: input.defaultAgentId ?? sourceTask.defaultAgentId ?? undefined,
+      defaultModel: input.defaultModel ?? sourceTask.defaultModel ?? undefined,
+      preferredNodeId: sourceTask.preferredNodeId ?? undefined,
+      providerOptions: {},
+      initialRepos: [],
+      autoStart: false,
+      asyncStart: false,
+      cwdScope: ".",
+    });
+
+    const mountedRepos: string[] = [];
+    const skippedRepos: Array<{ slug: string; reason: string }> = [];
+
+    if (input.mountStrategy !== "none" && sourceMounts.length > 0) {
+      for (const m of sourceMounts) {
+        try {
+          const baseRef =
+            input.mountStrategy === "reuse_branch" && m.branchName ? m.branchName : undefined;
+          await this.mountTaskRepoDetailed(
+            newTask.id,
+            {
+              repoRef: m.repoId,
+              nodeId: m.nodeId,
+              mountSlug: m.mountSlug,
+              mountMode: input.mountStrategy === "reuse_branch" ? "worktree" : undefined,
+              ...(baseRef ? { baseRef } : {}),
+              fetchRemote: false,
+            },
+            { skipTitleRefinement: true },
+          );
+          mountedRepos.push(m.repoSlug);
+        } catch (err) {
+          skippedRepos.push({
+            slug: m.repoSlug,
+            reason: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+
+    let sourceArchived = false;
+    if (input.archiveSource && !isClosedTaskStatus(sourceTask.status)) {
+      try {
+        await this.closeTask(sourceTaskId, {
+          mode: "completed",
+          deleteBranches: false,
+          force: false,
+        });
+        sourceArchived = true;
+      } catch (err) {
+        this.ctx.logger.warn(
+          { err, sourceTaskId, newTaskId: newTask.id },
+          "Forked task created, but archiving source task failed (dirty worktree or active run)",
+        );
+      }
+    }
+
+    const now = Date.now();
+    this.ctx.uow.run(() => {
+      this.ctx.insertEventInTx({
+        taskId: newTask.id,
+        type: "task.forked",
+        payload: {
+          sourceTaskId,
+          targetTaskId: newTask.id,
+          mountStrategy: input.mountStrategy,
+          sourceArchived,
+        },
+        now,
+      });
+    });
+
+    return {
+      task: this.getTask(newTask.id),
+      sourceTaskId,
+      sourceArchived,
+      mountedRepos,
+      skippedRepos,
+    };
   }
 }

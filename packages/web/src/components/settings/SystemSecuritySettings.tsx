@@ -1,4 +1,10 @@
-import { BRAND, defaultHubUrl, type HubTlsStatus, isNewerVersion } from "@vael/shared";
+import {
+  BRAND,
+  defaultHubUrl,
+  type HubDrainStatus,
+  type HubTlsStatus,
+  isNewerVersion,
+} from "@vael/shared";
 import {
   ArrowRight,
   ArrowUpCircle,
@@ -12,8 +18,10 @@ import {
   Lock,
   LockOpen,
   LogOut,
+  Power,
   RefreshCw,
   Server,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getSavedAuthToken, vaelApi } from "../../api/client.js";
@@ -72,6 +80,8 @@ export function SystemSecuritySettings() {
   // Server & Updates state
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updatingServer, setUpdatingServer] = useState(false);
+  const [drainStatus, setDrainStatus] = useState<HubDrainStatus | null>(null);
+  const [drainBusy, setDrainBusy] = useState(false);
   const [updateNotice, setUpdateNotice] = useState<{
     kind: "ok" | "error" | "info";
     text: string;
@@ -102,12 +112,22 @@ export function SystemSecuritySettings() {
     }
   }, []);
 
+  const loadDrainStatus = useCallback(async () => {
+    try {
+      const { drain } = await vaelApi.getSystemDrain();
+      setDrainStatus(drain);
+    } catch {
+      // Ignore on older hubs
+    }
+  }, []);
+
   useEffect(() => {
     void loadTlsStatus();
+    void loadDrainStatus();
     if (!systemUpdate) {
       void refreshSystemUpdate();
     }
-  }, [loadTlsStatus, refreshSystemUpdate, systemUpdate]);
+  }, [loadTlsStatus, loadDrainStatus, refreshSystemUpdate, systemUpdate]);
 
   const fleetVersionSummary = useMemo(() => {
     const current = systemUpdate?.currentVersion ?? serverVersion;
@@ -168,15 +188,20 @@ export function SystemSecuritySettings() {
     setUpdatingServer(true);
     setUpdateNotice(null);
     try {
-      const { result } = await vaelApi.applyHubUpdate({
+      const { result, drain } = await vaelApi.applyHubUpdate({
         targetVersion: systemUpdate?.latestVersion ?? "latest",
+        waitForIdle: true,
       });
+      if (drain) {
+        setDrainStatus(drain);
+      }
       setUpdateNotice({
         kind: result.ok ? "ok" : "error",
         text: result.message,
       });
       if (result.ok) {
         void refreshSystemUpdate();
+        void loadDrainStatus();
       }
     } catch (err) {
       setUpdateNotice({
@@ -185,6 +210,48 @@ export function SystemSecuritySettings() {
       });
     } finally {
       setUpdatingServer(false);
+    }
+  }
+
+  async function handleScheduleRestart() {
+    setDrainBusy(true);
+    setUpdateNotice(null);
+    try {
+      const { drain } = await vaelApi.scheduleHubDrainRestart({ waitForIdle: true });
+      setDrainStatus(drain);
+      setUpdateNotice({
+        kind: "info",
+        text:
+          drain.activeRuns > 0
+            ? `Restart scheduled: draining ${drain.activeRuns} active run(s) before restarting server.`
+            : "Server is idle and restarting now…",
+      });
+    } catch (err) {
+      setUpdateNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed to schedule server restart.",
+      });
+    } finally {
+      setDrainBusy(false);
+    }
+  }
+
+  async function handleCancelScheduledRestart() {
+    setDrainBusy(true);
+    try {
+      const { drain } = await vaelApi.cancelHubDrainRestart();
+      setDrainStatus(drain);
+      setUpdateNotice({
+        kind: "ok",
+        text: "Scheduled restart cancelled. Hub is accepting new runs again.",
+      });
+    } catch (err) {
+      setUpdateNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Failed to cancel scheduled restart.",
+      });
+    } finally {
+      setDrainBusy(false);
     }
   }
 
@@ -349,6 +416,28 @@ export function SystemSecuritySettings() {
                   {updatingServer || systemUpdate.updating ? "Updating…" : "Update server"}
                 </Button>
               )}
+              {drainStatus?.draining ? (
+                <Button
+                  variant="danger"
+                  size="sm"
+                  disabled={drainBusy}
+                  onClick={() => void handleCancelScheduledRestart()}
+                >
+                  <X size={13} />
+                  Cancel restart
+                </Button>
+              ) : (
+                <Button
+                  variant="default"
+                  size="sm"
+                  disabled={drainBusy || updatingServer}
+                  onClick={() => void handleScheduleRestart()}
+                  title="Stop accepting new runs and restart cleanly once all active turns finish"
+                >
+                  <Power size={13} />
+                  Restart when idle
+                </Button>
+              )}
               <Button
                 variant="default"
                 size="sm"
@@ -406,6 +495,15 @@ export function SystemSecuritySettings() {
                 switch to a global npm install for one-click updates.
               </span>
             )}
+
+          {drainStatus?.draining && (
+            <span className={generalStyles.noticeLine} data-kind="warn">
+              Hub is draining for a scheduled{" "}
+              {drainStatus.pendingRestart?.reason === "update" ? "update" : "restart"} (
+              {drainStatus.activeRuns} active run{drainStatus.activeRuns === 1 ? "" : "s"}{" "}
+              remaining). New turns are paused until idle.
+            </span>
+          )}
 
           {updateNotice && (
             <span className={generalStyles.noticeLine} data-kind={updateNotice.kind}>

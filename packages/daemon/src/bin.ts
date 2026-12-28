@@ -174,15 +174,25 @@ async function main() {
 
   let shuttingDown = false;
   let controlIpc: LocalControlServerHandle | null = null;
-  const shutdown = async (signal: string) => {
+  const shutdown = async (signal: string, exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    logger.info({ signal }, `Shutting down ${BRAND.daemonBin}`);
+    logger.info({ signal, exitCode }, `Shutting down ${BRAND.daemonBin}`);
     await controlIpc?.close().catch(() => {});
     await server.stop();
     await removeDaemonPidFile(cli.dataDir, process.pid);
-    process.exit(0);
+    process.exit(exitCode);
   };
+
+  controlPlane.setHubDrainRestartHandler(({ reason }) => {
+    // Exit code 75 (EX_TEMPFAIL) signals OS supervisors configured with Restart=on-failure
+    // (systemd) or KeepAlive.SuccessfulExit=false (launchd) to immediately restart vaeld.
+    logger.info(
+      { reason, exitCode: 75 },
+      `${BRAND.daemonBin} post-turn drain complete; restarting`,
+    );
+    void shutdown("DRAIN_RESTART", 75);
+  });
 
   try {
     controlIpc = await startLocalControlServer({

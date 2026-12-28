@@ -22,6 +22,7 @@ import type {
   RunTranscript,
   RunTriggerKind,
   StartRunInput,
+  TaskDetail,
   UpdateRunPermissionModeInput,
   UpdateRunPermissionModeResult,
   VaelEvent,
@@ -59,6 +60,7 @@ import {
   processGroups,
   providerSessions,
   repos,
+  runCheckpoints,
   runJournal,
   runs,
   taskRepos,
@@ -889,6 +891,13 @@ export class RunService extends ControlPlaneService {
     let deltaContextMd: string | null = null;
     let handoffMeta: ProviderHandoffMetadata | null = null;
     const boundAttachments: Array<{ record: AttachmentRecord; storageRelPath: string }> = [];
+
+    if (this.ctx.hubDraining && !input.parentRunId) {
+      throw new VaelError(
+        "CONFLICT",
+        "Hub is draining for a scheduled restart or update and is not accepting new runs.",
+      );
+    }
 
     // Single-active invariant: never allow concurrent in-flight runs to collide on the same
     // lead lane or shared provider session within a task.
@@ -2638,6 +2647,129 @@ export class RunService extends ControlPlaneService {
       this.ctx.runDetached(() => this.services.decisions.maybeWakeWaitingParents(cancelled.taskId));
     }
     return this.getRun(runId);
+  }
+
+  /**
+   * Tracelessly retracts a freshly sent top-level user run (e.g. via the 5-second Undo Send
+   * window) before it has invoked any tools or settled as completed. Cancels live execution on
+   * the node, marks the run superseded so it disappears cleanly from the timeline and handoff
+   * history, and removes any unused pre-run checkpoint row.
+   */
+  async retractRun(runId: string): Promise<{ retracted: true; task: TaskDetail }> {
+    const initial = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!initial) {
+      throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
+    }
+    if (initial.parentRunId || initial.triggerKind !== "user" || initial.supersededByRewindId) {
+      throw new VaelError(
+        "CONFLICT",
+        "Only active or freshly sent top-level user messages can be retracted.",
+      );
+    }
+
+    const retractedLive = await this.ctx.withTaskLock(initial.taskId, async () => {
+      const run = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
+      if (!run || run.supersededByRewindId) {
+        return null;
+      }
+      if (run.status === "completed") {
+        throw new VaelError(
+          "CONFLICT",
+          "This turn has already completed. Use Edit from here to rewind instead.",
+        );
+      }
+
+      // Inspect live/persisted transcript: if the agent already invoked any tools, require full rewind.
+      const existingTranscript = this.transcriptForSettlement(run);
+      const parsed = parseStoredTranscript(existingTranscript);
+      const tools = parsed ? getTranscriptTools(parsed) : [];
+      if (tools.length > 0) {
+        throw new VaelError(
+          "CONFLICT",
+          "This turn has already started invoking tools. Stop and edit from here to safely rewind.",
+        );
+      }
+
+      const now = Date.now();
+      const retractMarker = `retract_${run.id}`;
+      const wasLive = !isTerminalRunStatus(run.status);
+
+      this.ctx.uow.run((tx) => {
+        if (wasLive) {
+          this.ctx.transitionRunInTx(run, "cancelled", {
+            ...terminalRunPatch("cancelled", now),
+            interruptedReason: "retracted",
+            supersededByRewindId: retractMarker,
+            transcriptJson: null,
+          });
+          this.ctx.db
+            .update(decisions)
+            .set({ resumePending: 0 })
+            .where(and(eq(decisions.runId, runId), eq(decisions.resumePending, 1)))
+            .run();
+          const cancelPayload: CancelRunCommandPayload = { runId };
+          tx.enqueue({
+            nodeId: run.nodeId,
+            taskId: run.taskId,
+            runId,
+            commandType: "cancel_run",
+            payload: cancelPayload,
+            now,
+          });
+          tx.afterCommit(() => this.releaseRunResources(run));
+        } else {
+          this.ctx.db
+            .update(runs)
+            .set({
+              interruptedReason: "retracted",
+              supersededByRewindId: retractMarker,
+            })
+            .where(eq(runs.id, run.id))
+            .run();
+        }
+
+        // Clean up unused pre-run checkpoint metadata for the retracted run.
+        this.ctx.db
+          .delete(runCheckpoints)
+          .where(and(eq(runCheckpoints.runId, run.id), eq(runCheckpoints.kind, "pre_run")))
+          .run();
+
+        const pendingDecision = this.ctx.db
+          .select({ id: decisions.id })
+          .from(decisions)
+          .innerJoin(runs, eq(decisions.runId, runs.id))
+          .where(
+            and(
+              eq(decisions.taskId, run.taskId),
+              eq(decisions.status, "pending"),
+              isNull(runs.supersededByRewindId),
+            ),
+          )
+          .get();
+        this.ctx.transitionTaskInTx(run.taskId, pendingDecision ? "needs_decision" : "active", {
+          updatedAt: now,
+        });
+
+        this.ctx.insertEventInTx({
+          taskId: run.taskId,
+          runId: run.id,
+          nodeId: run.nodeId,
+          type: "run.retracted",
+          payload: { runId: run.id },
+          now,
+        });
+      });
+
+      return wasLive ? run : null;
+    });
+
+    if (retractedLive) {
+      await this.services.outbox.flushNodeOutbox(retractedLive.nodeId, {
+        commandTypes: ["cancel_run"],
+      });
+    }
+
+    return { retracted: true, task: this.services.tasks.getTask(initial.taskId) };
   }
 
   async retryRun(runId: string): Promise<RunRecord> {

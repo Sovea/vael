@@ -4833,38 +4833,54 @@ export function ChatComposer({
                   </button>
                 </m.div>
               ) : activeRunId && onCancelRun ? (
-                <m.button
+                <m.div
                   key="actions-stop"
-                  type="button"
-                  className={styles.stopBtn}
                   initial={{ opacity: 0, scale: 0.94 }}
                   animate={{ opacity: 1, scale: 1 }}
                   exit={{ opacity: 0, scale: 0.94 }}
                   transition={VAEL_SPRING_SNAPPY}
-                  aria-label={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
-                  title={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
-                  disabled={stoppingRun || isOptimisticActiveRun}
-                  onClick={async () => {
-                    if (isOptimisticActiveRun) return;
-                    setStoppingRun(true);
-                    try {
-                      await onCancelRun(activeRunId);
-                    } finally {
-                      setStoppingRun(false);
-                    }
-                  }}
+                  style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
                 >
-                  <Square
-                    size={10}
-                    fill="currentColor"
-                    strokeWidth={1.5}
-                    className={styles.stopGlyph}
-                    aria-hidden="true"
-                  />
-                  <span className={styles.sendBtnLabel}>
-                    {isOptimisticActiveRun ? "Sending…" : stoppingRun ? "Stopping…" : "Stop"}
-                  </span>
-                </m.button>
+                  {isLiveRemoteRun && supportsQueueAndSteer && !isCompact && (
+                    <span
+                      style={{
+                        fontSize: 11,
+                        color: "var(--text-muted)",
+                        whiteSpace: "nowrap",
+                        userSelect: "none",
+                      }}
+                    >
+                      Type to Queue or Steer
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className={styles.stopBtn}
+                    aria-label={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
+                    title={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
+                    disabled={stoppingRun || isOptimisticActiveRun}
+                    onClick={async () => {
+                      if (isOptimisticActiveRun) return;
+                      setStoppingRun(true);
+                      try {
+                        await onCancelRun(activeRunId);
+                      } finally {
+                        setStoppingRun(false);
+                      }
+                    }}
+                  >
+                    <Square
+                      size={10}
+                      fill="currentColor"
+                      strokeWidth={1.5}
+                      className={styles.stopGlyph}
+                      aria-hidden="true"
+                    />
+                    <span className={styles.sendBtnLabel}>
+                      {isOptimisticActiveRun ? "Sending…" : stoppingRun ? "Stopping…" : "Stop"}
+                    </span>
+                  </button>
+                </m.div>
               ) : (
                 <m.button
                   key="actions-send"

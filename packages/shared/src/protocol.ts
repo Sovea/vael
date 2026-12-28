@@ -30,6 +30,7 @@ import {
   type RunRecord,
   RunRoleSchema,
   RunTriggerKindSchema,
+  type TaskDetail,
   type TaskRepoDiff,
 } from "./domain.js";
 import {
@@ -732,6 +733,65 @@ export const SystemStorageReportSchema = z.object({
   nodes: z.array(NodeStorageReportEntrySchema),
 });
 export type SystemStorageReport = z.infer<typeof SystemStorageReportSchema>;
+
+// --- Long-Session Summarize & Fork ---
+
+export const ForkTaskMountStrategySchema = z.enum(["fresh_branch", "reuse_branch", "none"]);
+export type ForkTaskMountStrategy = z.infer<typeof ForkTaskMountStrategySchema>;
+
+export const TaskForkSummaryResultSchema = z.object({
+  sourceTaskId: z.string(),
+  suggestedTitle: z.string(),
+  summaryMd: z.string(),
+  sourceRunCount: z.number().int().nonnegative(),
+  usedUtilityModel: z.boolean(),
+  mountedRepos: z.array(
+    z.object({
+      repoId: z.string(),
+      repoSlug: z.string(),
+      mountSlug: z.string(),
+      mountMode: MountModeSchema,
+      branchName: z.string(),
+    }),
+  ),
+});
+export type TaskForkSummaryResult = z.infer<typeof TaskForkSummaryResultSchema>;
+
+export const ForkTaskInputSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  summaryMd: z.string().max(120_000),
+  mountStrategy: ForkTaskMountStrategySchema.default("fresh_branch"),
+  archiveSource: z.boolean().default(false),
+  defaultAgentId: z.string().trim().min(1).optional(),
+  defaultModel: z.string().trim().min(1).optional(),
+});
+export type ForkTaskInput = z.infer<typeof ForkTaskInputSchema>;
+
+export interface ForkTaskResult {
+  task: TaskDetail;
+  sourceTaskId: string;
+  sourceArchived: boolean;
+  mountedRepos: string[];
+  skippedRepos: Array<{ slug: string; reason: string }>;
+}
+
+// --- Hub Post-Turn Drain & Deferred Restart ---
+
+export const PendingHubRestartSchema = z.object({
+  reason: z.enum(["restart", "update"]),
+  requestedAt: z.number().int(),
+  targetVersion: z.string().nullable().default(null),
+  waitForIdle: z.boolean().default(true),
+});
+export type PendingHubRestart = z.infer<typeof PendingHubRestartSchema>;
+
+export const HubDrainStatusSchema = z.object({
+  draining: z.boolean(),
+  activeRuns: z.number().int().nonnegative(),
+  mode: z.enum(["hub-only", "embedded"]),
+  pendingRestart: PendingHubRestartSchema.nullable(),
+});
+export type HubDrainStatus = z.infer<typeof HubDrainStatusSchema>;
 
 const LegacyDirectMountSchema = z.object({
   taskId: z.string(),

@@ -31,8 +31,11 @@ import type {
   EnqueueMessageInput,
   ExchangeHubPairingCodeInput,
   ExchangeHubPairingCodeResult,
+  ForkTaskInput,
+  ForkTaskResult,
   GlobalSettings,
   GlobalSkillRecord,
+  HubDrainStatus,
   HubPairingCodeRecord,
   ListTaskFilesInput,
   MountGitStatus,
@@ -100,6 +103,7 @@ import type {
   SupersedeDecisionInput,
   SystemStorageReport,
   TaskDetail,
+  TaskForkSummaryResult,
   TaskRepoDiff,
   TaskRepoRecord,
   TaskRewindRecord,
@@ -312,6 +316,32 @@ export class VaelControlPlane {
 
   setHubDraining(draining: boolean): void {
     this.ctx.setHubDraining(draining);
+  }
+
+  setHubDrainRestartHandler(
+    handler:
+      | ((info: { reason: "restart" | "update"; targetVersion: string | null }) => void)
+      | null,
+  ): void {
+    this.ctx.setHubDrainRestartHandler(handler);
+  }
+
+  getHubDrainStatus(): HubDrainStatus {
+    return this.ctx.getHubDrainStatus();
+  }
+
+  scheduleHubDrainRestart(options: {
+    reason: "restart" | "update";
+    targetVersion?: string | null;
+    waitForIdle?: boolean;
+    triggerExit?: boolean;
+    onReady?: () => void;
+  }): HubDrainStatus {
+    return this.ctx.scheduleHubDrainRestart(options);
+  }
+
+  cancelHubDrainRestart(): HubDrainStatus {
+    return this.ctx.cancelHubDrainRestart();
   }
 
   setHubUrl(url: string): void {
@@ -1333,6 +1363,18 @@ export class VaelControlPlane {
 
   deleteTask(taskId: string, input?: DeleteTaskInput): Promise<{ deleted: true; taskId: string }> {
     return this.services.tasks.deleteTask(taskId, input);
+  }
+
+  previewTaskForkSummary(taskId: string): Promise<TaskForkSummaryResult> {
+    return this.services.tasks.previewTaskForkSummary(taskId);
+  }
+
+  forkTask(taskId: string, input: ForkTaskInput): Promise<ForkTaskResult> {
+    return this.services.tasks.forkTask(taskId, input);
+  }
+
+  retractRun(runId: string): Promise<{ retracted: true; task: TaskDetail }> {
+    return this.services.runs.retractRun(runId);
   }
 
   registerProcessGroup(input: {

@@ -9,6 +9,7 @@ import {
   CreateTerminalInputSchema,
   DeleteTaskInputSchema,
   EnqueueMessageInputSchema,
+  ForkTaskInputSchema,
   ListTaskFilesInputSchema,
   MountTaskRepoInputSchema,
   PublishArtifactInputSchema,
@@ -417,9 +418,25 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
     return c.json({ snapshot });
   });
 
+  app.post("/api/tasks/:id/fork-summary", async (c) => {
+    const summary = await ctx.controlPlane.previewTaskForkSummary(c.req.param("id"));
+    return c.json({ summary });
+  });
+
+  app.post("/api/tasks/:id/fork", async (c) => {
+    const body = ForkTaskInputSchema.parse(await c.req.json());
+    const result = await ctx.controlPlane.forkTask(c.req.param("id"), body);
+    return c.json(result, 201);
+  });
+
   app.post("/api/runs/:runId/cancel", async (c) => {
     const run = await ctx.controlPlane.cancelRun(c.req.param("runId"));
     return c.json({ run });
+  });
+
+  app.post("/api/runs/:runId/retract", async (c) => {
+    const result = await ctx.controlPlane.retractRun(c.req.param("runId"));
+    return c.json(result);
   });
 
   app.post("/api/runs/:runId/retry", async (c) => {
