@@ -13,6 +13,7 @@ import {
 import path from "node:path";
 import {
   BRAND,
+  type BranchCleanupPolicy,
   type LegacyDirectMount,
   type MountGitStatus,
   type NodeCleanupTaskRequest,
@@ -21,11 +22,18 @@ import {
   type NodeListRepoRefsRequest,
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
+  type NodePrunableBranch,
+  type NodePruneMergedBranchesRequest,
+  type NodePruneMergedBranchesResult,
   type NodeReconcileRequest,
   type NodeReconcileResult,
   type NodeRetargetMountRequest,
   type NodeRetargetMountResult,
+  type NodeStorageUsageRequest,
+  type NodeStorageUsageResult,
+  type NodeStorageWorktreeEntry,
   type NodeUnmountRepoRequest,
+  type PreservedBranchInfo,
   type RepoRefsResult,
   shortTaskId,
   VaelError,
@@ -62,6 +70,157 @@ async function lstatOrNull(p: string): Promise<import("node:fs").Stats | null> {
   } catch {
     return null;
   }
+}
+
+async function getDirectorySizeBytes(rootPath: string): Promise<number> {
+  const rootStat = await lstatOrNull(rootPath);
+  if (!rootStat) return 0;
+  if (rootStat.isSymbolicLink()) return 0;
+  if (!rootStat.isDirectory()) return rootStat.size;
+
+  let total = 0;
+  const stack: string[] = [rootPath];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    if (!dir) continue;
+    let entries: import("node:fs").Dirent[];
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile()) {
+        const st = await lstatOrNull(full);
+        if (st && !st.isSymbolicLink()) {
+          total += st.size;
+        }
+      }
+    }
+  }
+  return total;
+}
+
+function isVaelManagedBranch(branchName: string): boolean {
+  return branchName.startsWith(`${BRAND.branchPrefix}/`) || branchName.startsWith("vael/");
+}
+
+/**
+ * Determines with zero false positives whether a Vael-managed local branch is already merged
+ * into the repository's default branch / `origin/<default>` / `baseRef`:
+ * - Stage 1 (Merge / Rebase / Fast-Forward): `git merge-base --is-ancestor <branch> <target>`
+ * - Stage 2 (Squash Merge): constructs a dangling equivalent squash commit via `git commit-tree`
+ *   and verifies `git cherry <target> <tempSha>` reports `-` (exact net diff already present).
+ */
+async function isBranchSafelyMerged(
+  sourceGitDir: string,
+  branchName: string,
+  options?: { defaultBranch?: string | null; baseRef?: string | null },
+): Promise<{ merged: boolean; mergedInto: string | null; aheadCount: number }> {
+  const fullBranchRef = `refs/heads/${branchName}`;
+  if (!(await hasGitRef(sourceGitDir, fullBranchRef))) {
+    return { merged: false, mergedInto: null, aheadCount: 0 };
+  }
+
+  const candidateNames: string[] = [];
+  const addCandidate = (ref: string | null | undefined) => {
+    const trimmed = ref?.trim();
+    if (!trimmed || trimmed === branchName || trimmed === fullBranchRef) return;
+    if (!candidateNames.includes(trimmed)) {
+      candidateNames.push(trimmed);
+    }
+  };
+
+  if (options?.defaultBranch) {
+    addCandidate(`origin/${options.defaultBranch}`);
+    addCandidate(options.defaultBranch);
+  }
+  const originHead = await tryExecGit(
+    ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+    sourceGitDir,
+  );
+  if (originHead?.stdout.trim()) {
+    const ref = originHead.stdout.trim();
+    addCandidate(ref);
+    if (ref.startsWith("origin/")) {
+      addCandidate(ref.slice("origin/".length));
+    }
+  }
+  addCandidate("origin/main");
+  addCandidate("main");
+  addCandidate("origin/master");
+  addCandidate("master");
+  addCandidate(options?.baseRef);
+
+  const validTargets: string[] = [];
+  for (const name of candidateNames) {
+    const verified = await tryExecGit(
+      ["rev-parse", "--verify", "--quiet", `${name}^{commit}`],
+      sourceGitDir,
+    );
+    if (verified?.stdout.trim()) {
+      validTargets.push(name);
+    }
+  }
+  if (validTargets.length === 0) {
+    return { merged: false, mergedInto: null, aheadCount: 0 };
+  }
+
+  for (const target of validTargets) {
+    // Stage 1: standard merge / rebase / fast-forward ancestor check
+    const ancestor = await tryExecGit(
+      ["merge-base", "--is-ancestor", fullBranchRef, target],
+      sourceGitDir,
+    );
+    if (ancestor !== null) {
+      return { merged: true, mergedInto: target, aheadCount: 0 };
+    }
+
+    // Stage 2: zero-false-positive squash-merge equivalence via commit-tree + git cherry
+    const mbRes = await tryExecGit(["merge-base", target, fullBranchRef], sourceGitDir);
+    const mb = mbRes?.stdout.trim();
+    if (!mb) continue;
+    const treeRes = await tryExecGit(["rev-parse", `${fullBranchRef}^{tree}`], sourceGitDir);
+    const tree = treeRes?.stdout.trim();
+    if (!tree) continue;
+    const tempRes = await tryExecGit(["commit-tree", tree, "-p", mb, "-m", "_"], sourceGitDir);
+    const tempCommit = tempRes?.stdout.trim();
+    if (!tempCommit) continue;
+    const cherryRes = await tryExecGit(["cherry", target, tempCommit], sourceGitDir);
+    if (cherryRes?.stdout.trim().startsWith("- ")) {
+      return { merged: true, mergedInto: target, aheadCount: 0 };
+    }
+  }
+
+  const primaryTarget = validTargets[0];
+  let aheadCount = 1;
+  if (primaryTarget) {
+    const aheadRes = await tryExecGit(
+      ["rev-list", "--count", `${primaryTarget}..${fullBranchRef}`],
+      sourceGitDir,
+    );
+    const parsed = aheadRes?.stdout ? Number.parseInt(aheadRes.stdout.trim(), 10) : Number.NaN;
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      aheadCount = parsed;
+    }
+  }
+  return { merged: false, mergedInto: null, aheadCount };
+}
+
+async function listVaelLocalBranches(sourceGitDir: string): Promise<string[]> {
+  const res = await tryExecGit(
+    ["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+    sourceGitDir,
+  );
+  if (!res) return [];
+  return res.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((name) => name.length > 0 && isVaelManagedBranch(name));
 }
 
 async function canonicalPath(p: string): Promise<string> {
@@ -621,7 +780,14 @@ export class WorktreeManager {
 
     const removedWorktrees: string[] = [];
     const deletedBranches: string[] = [];
-    const shouldDeleteBranches = input.mode === "killed" && input.deleteBranches;
+    const preservedBranches: PreservedBranchInfo[] = [];
+    const branchPolicy: BranchCleanupPolicy =
+      input.branchCleanupPolicy ??
+      (input.mode === "killed" && input.deleteBranches
+        ? "delete_all"
+        : input.mode === "completed"
+          ? "prune_merged"
+          : "keep");
 
     for (const mount of input.mounts) {
       await this.repoLock.withLock(mount.repoId, async () => {
@@ -658,10 +824,31 @@ export class WorktreeManager {
           await tryExecGit(["worktree", "prune"], mount.sourceGitDir);
           removedWorktrees.push(mount.worktreePath);
 
-          if (shouldDeleteBranches && mount.branchName) {
-            const del = await tryExecGit(["branch", "-D", mount.branchName], mount.sourceGitDir);
-            if (del !== null) {
-              deletedBranches.push(mount.branchName);
+          if (mount.branchName && isVaelManagedBranch(mount.branchName)) {
+            if (branchPolicy === "delete_all") {
+              const del = await tryExecGit(["branch", "-D", mount.branchName], mount.sourceGitDir);
+              if (del !== null) {
+                deletedBranches.push(mount.branchName);
+              }
+            } else if (branchPolicy === "prune_merged") {
+              const check = await isBranchSafelyMerged(mount.sourceGitDir, mount.branchName, {
+                defaultBranch: mount.defaultBranch,
+                baseRef: mount.baseRef,
+              });
+              if (check.merged) {
+                const del = await tryExecGit(
+                  ["branch", "-D", mount.branchName],
+                  mount.sourceGitDir,
+                );
+                if (del !== null) {
+                  deletedBranches.push(mount.branchName);
+                }
+              } else if (check.aheadCount > 0) {
+                preservedBranches.push({
+                  branchName: mount.branchName,
+                  aheadCount: check.aheadCount,
+                });
+              }
             }
           }
         }
@@ -694,6 +881,7 @@ export class WorktreeManager {
       killedPgids,
       removedWorktrees,
       deletedBranches,
+      preservedBranches,
       removedWorkspace: hadWorkspace,
     };
   }
@@ -926,5 +1114,123 @@ export class WorktreeManager {
       prunedWorktrees,
       removedOrphanTaskDirs,
     };
+  }
+
+  /**
+   * Computes disk usage for this execution node's task workspaces, managed agent binaries,
+   * bare repo pool, and lists Vael-managed branches already merged and safe to prune.
+   */
+  async getStorageUsage(
+    input: NodeStorageUsageRequest,
+    agentsDir: string,
+  ): Promise<NodeStorageUsageResult> {
+    const activeSet = new Set(input.activeTaskIds);
+    const worktrees: NodeStorageWorktreeEntry[] = [];
+    let tasksBytes = 0;
+
+    if (await pathExists(this.tasksDir)) {
+      const entries = await readdir(this.tasksDir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const bytes = await getDirectorySizeBytes(path.join(this.tasksDir, entry.name));
+        tasksBytes += bytes;
+        if (activeSet.has(entry.name) || bytes >= 1024 * 1024) {
+          worktrees.push({
+            taskId: entry.name,
+            bytes,
+            active: activeSet.has(entry.name),
+          });
+        }
+      }
+    }
+    worktrees.sort((a, b) => b.bytes - a.bytes);
+
+    const [agentBinariesBytes, barePoolBytes] = await Promise.all([
+      getDirectorySizeBytes(path.join(agentsDir, "bin")).then(
+        async (b) => b + (await getDirectorySizeBytes(path.join(agentsDir, "npm"))),
+      ),
+      getDirectorySizeBytes(this.repoPoolDir),
+    ]);
+
+    const prunableMergedBranches: NodePrunableBranch[] = [];
+    for (const repo of input.knownRepos) {
+      if (!(await isGitDirectory(repo.sourceGitDir))) continue;
+      const checkedOutBranches = new Set(
+        (await listWorktrees(repo.sourceGitDir))
+          .map((w) => w.branch)
+          .filter((b): b is string => Boolean(b)),
+      );
+      const vaelBranches = await listVaelLocalBranches(repo.sourceGitDir);
+      for (const branchName of vaelBranches) {
+        if (checkedOutBranches.has(branchName)) continue;
+        const check = await isBranchSafelyMerged(repo.sourceGitDir, branchName, {
+          defaultBranch: repo.defaultBranch,
+        });
+        if (check.merged && check.mergedInto) {
+          prunableMergedBranches.push({
+            repoId: repo.repoId,
+            repoSlug: repo.slug,
+            branchName,
+            mergedInto: check.mergedInto,
+          });
+        }
+      }
+    }
+
+    return {
+      tasksBytes,
+      agentBinariesBytes,
+      barePoolBytes,
+      worktrees,
+      prunableMergedBranches,
+    };
+  }
+
+  /**
+   * Safely deletes Vael-managed (`vael/*`) branches that are already merged (merge, rebase, or
+   * squash-merge) and not checked out by any active worktree. Never touches unmerged or user branches.
+   */
+  async pruneMergedBranches(
+    input: NodePruneMergedBranchesRequest,
+  ): Promise<NodePruneMergedBranchesResult> {
+    const activeBranches = new Set(input.activeBranches);
+    const deletedBranches: NodePruneMergedBranchesResult["deletedBranches"] = [];
+    let preservedCount = 0;
+
+    for (const repo of input.knownRepos) {
+      await this.repoLock.withLock(repo.repoId, async () => {
+        if (!(await isGitDirectory(repo.sourceGitDir))) return;
+        const checkedOutBranches = new Set(
+          (await listWorktrees(repo.sourceGitDir))
+            .map((w) => w.branch)
+            .filter((b): b is string => Boolean(b)),
+        );
+        const vaelBranches = await listVaelLocalBranches(repo.sourceGitDir);
+        for (const branchName of vaelBranches) {
+          if (activeBranches.has(branchName) || checkedOutBranches.has(branchName)) {
+            preservedCount += 1;
+            continue;
+          }
+          const check = await isBranchSafelyMerged(repo.sourceGitDir, branchName, {
+            defaultBranch: repo.defaultBranch,
+          });
+          if (check.merged && check.mergedInto) {
+            const del = await tryExecGit(["branch", "-D", branchName], repo.sourceGitDir);
+            if (del !== null) {
+              deletedBranches.push({
+                repoId: repo.repoId,
+                repoSlug: repo.slug,
+                branchName,
+                mergedInto: check.mergedInto,
+              });
+            }
+          } else {
+            preservedCount += 1;
+          }
+        }
+      });
+    }
+
+    return { deletedBranches, preservedCount };
   }
 }

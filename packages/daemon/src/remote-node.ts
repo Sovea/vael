@@ -35,6 +35,8 @@ import {
   type NodeProxyConfig,
   type NodeProxyTestResult,
   type NodePruneCheckpointsRequest,
+  type NodePruneMergedBranchesRequest,
+  type NodePruneMergedBranchesResult,
   type NodeReadTaskFileRawRequest,
   type NodeReadTaskFileRawResult,
   type NodeReadTaskFileRequest,
@@ -49,6 +51,8 @@ import {
   type NodeRetargetMountResult,
   type NodeSelfUpdateRequest,
   type NodeSelfUpdateResult,
+  type NodeStorageUsageRequest,
+  type NodeStorageUsageResult,
   type NodeTerminalAttachResult,
   type NodeTerminalEventListener,
   type NodeTerminalExitEvent,
@@ -592,5 +596,15 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
 
   reconcile(input: NodeReconcileRequest): Promise<NodeReconcileResult> {
     return this.call<NodeReconcileResult>("node.reconcile", input);
+  }
+
+  getStorageUsage(input: NodeStorageUsageRequest): Promise<NodeStorageUsageResult> {
+    return this.call<NodeStorageUsageResult>("node.getStorageUsage", input, 60_000);
+  }
+
+  pruneMergedBranches(
+    input: NodePruneMergedBranchesRequest,
+  ): Promise<NodePruneMergedBranchesResult> {
+    return this.call<NodePruneMergedBranchesResult>("node.pruneMergedBranches", input, 60_000);
   }
 }

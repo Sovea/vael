@@ -43,6 +43,21 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
     return c.json({ tls });
   });
 
+  // --- Storage Health & Database Compaction ---
+  app.get("/api/system/storage", async (c) => {
+    const storage = await ctx.controlPlane.getSystemStorageReport();
+    return c.json({ storage });
+  });
+
+  app.post("/api/system/compact-db", async (c) => {
+    const raw = (await c.req.json().catch(() => ({}))) as { forceVacuum?: unknown };
+    const result = ctx.controlPlane.compactDatabase({
+      forceVacuum: raw.forceVacuum === true,
+    });
+    const storage = await ctx.controlPlane.getSystemStorageReport();
+    return c.json({ result, storage });
+  });
+
   // --- System Version & Self-Update ---
   app.get("/api/system/update", (c) => {
     return c.json({ update: ctx.updateService.getStatus() });

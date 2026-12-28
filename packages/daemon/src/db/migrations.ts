@@ -978,6 +978,18 @@ ALTER TABLE push_subscriptions ADD COLUMN last_error TEXT;
 ALTER TABLE push_subscriptions ADD COLUMN last_failed_at INTEGER;
 `,
   },
+  {
+    id: "202612281600_transcript_cold_storage",
+    kind: "additive",
+    sql: `
+ALTER TABLE run_transcripts ADD COLUMN compact_blob BLOB;
+CREATE TABLE IF NOT EXISTS run_tool_blobs (
+  run_id     TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  payload_gz BLOB NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;

@@ -48,6 +48,7 @@ import type {
   NodeProxyConfig,
   NodeProxyTestInput,
   NodeProxyTestResult,
+  NodePruneMergedBranchesResult,
   NodeReadTaskFileRawResult,
   NodeReadTaskFileResult,
   NodeRecord,
@@ -97,6 +98,7 @@ import type {
   StartRunInput,
   SteerTaskInput,
   SupersedeDecisionInput,
+  SystemStorageReport,
   TaskDetail,
   TaskRepoDiff,
   TaskRepoRecord,
@@ -118,6 +120,8 @@ import { BRAND, readBrandEnv, VaelError } from "@vael/shared";
 import type Database from "better-sqlite3";
 import type { Logger } from "pino";
 import {
+  type CompactVaelDatabaseOptions,
+  type CompactVaelDatabaseResult,
   findExistingInProcessNodeId,
   getSchemaStatus,
   type RemapNodeIdResult,
@@ -1370,5 +1374,17 @@ export class VaelControlPlane {
     limit?: number;
   }): VaelEvent[] {
     return this.ctx.listEvents(opts);
+  }
+
+  getSystemStorageReport(): Promise<SystemStorageReport> {
+    return this.services.storage.getSystemStorageReport();
+  }
+
+  compactDatabase(options?: CompactVaelDatabaseOptions): CompactVaelDatabaseResult {
+    return this.services.storage.compactDatabase(options);
+  }
+
+  pruneNodeMergedBranches(nodeId: string): Promise<NodePruneMergedBranchesResult> {
+    return this.services.storage.pruneNodeMergedBranches(nodeId);
   }
 }

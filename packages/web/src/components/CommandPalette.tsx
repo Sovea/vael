@@ -202,8 +202,8 @@ export function CommandPalette({
       {
         id: "act:backup",
         group: "Actions",
-        title: "Settings: Backup & Migration",
-        hint: "Hub handoff & snapshots",
+        title: "Settings: Storage & Backup",
+        hint: "Disk usage, compaction & snapshots",
         icon: <ArrowRightLeft size={14} />,
         run: () => openSettings("backup"),
       },

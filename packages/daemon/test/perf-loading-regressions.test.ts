@@ -5,11 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { LocalInProcessNode, MockProviderAdapter } from "@vael/node";
-import type { TaskRepoDiff } from "@vael/shared";
+import { HOT_TRANSCRIPT_TOOL_PREVIEW_CHARS, type TaskRepoDiff } from "@vael/shared";
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { VaelControlPlane } from "../src/control-plane.js";
-import { runs, runTranscripts } from "../src/db/index.js";
+import { runs, runToolBlobs, runTranscripts } from "../src/db/index.js";
 import { VaelServer } from "../src/server.js";
 
 function generateSelfSignedCert(dir: string): { certPath: string; keyPath: string } {
@@ -241,7 +241,9 @@ describe("Loading performance & scalability regressions", () => {
     });
     await cp.waitForRun(run.id);
 
-    // 1. Storage invariant: runs.transcript_json is NULL while run_transcripts holds deduplicated canonical JSON
+    // 1. Storage invariant: runs.transcript_json is NULL, run_transcripts stores a gzipped
+    //    hot compact_blob (1 KB previews, canonical single-source blocks), and overflowing tool
+    //    payloads live gzipped in run_tool_blobs.
     const rawRunRow = cp.db.select().from(runs).where(eq(runs.id, run.id)).get();
     expect(rawRunRow?.transcriptJson).toBeNull();
     const storedTranscriptRow = cp.db
@@ -249,14 +251,20 @@ describe("Loading performance & scalability regressions", () => {
       .from(runTranscripts)
       .where(eq(runTranscripts.runId, run.id))
       .get();
-    expect(storedTranscriptRow?.transcriptJson).toBeTruthy();
-    const storedStr = storedTranscriptRow?.transcriptJson ?? "";
-    const firstOccurrence = storedStr.indexOf(hugeToolOutput);
-    expect(firstOccurrence).toBeGreaterThan(-1);
-    expect(storedStr.indexOf(hugeToolOutput, firstOccurrence + 1)).toBe(-1);
-    const storedObj = JSON.parse(storedStr) as Record<string, unknown>;
+    expect(storedTranscriptRow?.transcriptJson).toBe("");
+    expect(storedTranscriptRow?.compactBlob).toBeTruthy();
+    const hotStr = gunzipSync(storedTranscriptRow?.compactBlob as Buffer).toString("utf8");
+    expect(hotStr.indexOf(hugeToolOutput)).toBe(-1);
+    const storedObj = JSON.parse(hotStr) as Record<string, unknown>;
     expect(storedObj.v).toBeUndefined();
     expect(storedObj.tools).toBeUndefined();
+
+    const coldRow = cp.db.select().from(runToolBlobs).where(eq(runToolBlobs.runId, run.id)).get();
+    expect(coldRow?.payloadGz).toBeTruthy();
+    const coldStr = gunzipSync(coldRow?.payloadGz as Buffer).toString("utf8");
+    const firstOccurrence = coldStr.indexOf(hugeToolOutput);
+    expect(firstOccurrence).toBeGreaterThan(-1);
+    expect(coldStr.indexOf(hugeToolOutput, firstOccurrence + 1)).toBe(-1);
 
     // 2. GET /api/tasks/:id returns compacted tool preview with truncation metadata
     const detailRes = await fetch(
@@ -281,7 +289,7 @@ describe("Loading performance & scalability regressions", () => {
     expect(compactedTool?.id).toBe("tc_large");
     expect(compactedTool?.outputTruncated).toBe(true);
     expect(compactedTool?.outputTotalChars).toBe(hugeToolOutput.length);
-    expect(String(compactedTool?.output).length).toBe(4_000);
+    expect(String(compactedTool?.output).length).toBe(HOT_TRANSCRIPT_TOOL_PREVIEW_CHARS);
 
     // 3. On-demand tool endpoint returns the full untruncated payload
     const toolRes = await fetch(`${bound.url}/api/runs/${run.id}/tools/tc_large`);

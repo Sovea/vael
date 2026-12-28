@@ -524,7 +524,7 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
             `  Freelist:  ${result.freelistPagesBefore} -> ${result.freelistPagesAfter} pages (auto_vacuum=${result.autoVacuumAfter})`,
           );
           console.log(
-            `  Cleaned:   ${result.compactedEvents} oversized events, ${result.scrubbedOutbox} outbox payloads scrubbed, ${result.deletedOutbox} expired outbox rows deleted`,
+            `  Cleaned:   ${result.compactedTranscripts} transcripts split/compressed, ${result.prunedToolEvents} settled tool events pruned, ${result.compactedEvents} oversized events capped, ${result.scrubbedOutbox} outbox payloads scrubbed, ${result.deletedOutbox} expired outbox rows deleted`,
           );
         });
       } finally {

@@ -241,10 +241,21 @@ export const PushUnsubscribeInputSchema = z.object({
 });
 export type PushUnsubscribeInput = z.infer<typeof PushUnsubscribeInputSchema>;
 
+export const BranchCleanupPolicySchema = z.enum(["keep", "prune_merged", "delete_all"]);
+export type BranchCleanupPolicy = z.infer<typeof BranchCleanupPolicySchema>;
+
 export const CloseTaskInputSchema = z.object({
   mode: z.enum(["completed", "killed"]),
   reason: z.string().optional(),
   deleteBranches: z.boolean().default(true),
+  /**
+   * Controls how Vael-managed `vael/*` branches are handled during task close:
+   * - `prune_merged` (default for `completed`): safely delete only branches already merged into
+   *   the repo's default branch / `baseRef` (supports merge, rebase, and squash-merge).
+   * - `keep`: preserve all branches untouched.
+   * - `delete_all`: force-delete Vael-managed branches (default when `mode === "killed"` with `deleteBranches: true`).
+   */
+  branchCleanupPolicy: BranchCleanupPolicySchema.optional(),
   force: z.boolean().default(false),
   clientRequestId: z.string().min(1).optional(),
 });
@@ -598,6 +609,7 @@ export const NodeCleanupTaskRequestSchema = z.object({
   mode: z.enum(["completed", "killed"]),
   force: z.boolean().optional(),
   deleteBranches: z.boolean().default(true),
+  branchCleanupPolicy: BranchCleanupPolicySchema.optional(),
   removeTaskDir: z.boolean().optional(),
   mounts: z.array(
     z.object({
@@ -606,19 +618,120 @@ export const NodeCleanupTaskRequestSchema = z.object({
       worktreePath: z.string(),
       mountMode: MountModeSchema.default("worktree"),
       branchName: z.string(),
+      baseRef: z.string().nullable().optional(),
+      defaultBranch: z.string().nullable().optional(),
     }),
   ),
   pgids: z.array(z.number().int()),
 });
 export type NodeCleanupTaskRequest = z.infer<typeof NodeCleanupTaskRequestSchema>;
 
+export const PreservedBranchInfoSchema = z.object({
+  branchName: z.string(),
+  aheadCount: z.number().int().nonnegative(),
+});
+export type PreservedBranchInfo = z.infer<typeof PreservedBranchInfoSchema>;
+
 export const NodeCleanupTaskResultSchema = z.object({
   killedPgids: z.array(z.number().int()),
   removedWorktrees: z.array(z.string()),
   deletedBranches: z.array(z.string()),
+  preservedBranches: z.array(PreservedBranchInfoSchema).default([]),
   removedWorkspace: z.boolean(),
 });
 export type NodeCleanupTaskResult = z.infer<typeof NodeCleanupTaskResultSchema>;
+
+// --- Storage Health & Multi-Node Maintenance ---
+
+export const NodeStorageRepoSpecSchema = z.object({
+  repoId: z.string(),
+  slug: z.string(),
+  sourceGitDir: z.string(),
+  defaultBranch: z.string().nullable().optional(),
+});
+export type NodeStorageRepoSpec = z.infer<typeof NodeStorageRepoSpecSchema>;
+
+export const NodeStorageUsageRequestSchema = z.object({
+  activeTaskIds: z.array(z.string()),
+  knownRepos: z.array(NodeStorageRepoSpecSchema),
+});
+export type NodeStorageUsageRequest = z.infer<typeof NodeStorageUsageRequestSchema>;
+
+export const NodeStorageWorktreeEntrySchema = z.object({
+  taskId: z.string(),
+  bytes: z.number().int().nonnegative(),
+  active: z.boolean(),
+});
+export type NodeStorageWorktreeEntry = z.infer<typeof NodeStorageWorktreeEntrySchema>;
+
+export const NodePrunableBranchSchema = z.object({
+  repoId: z.string(),
+  repoSlug: z.string(),
+  branchName: z.string(),
+  mergedInto: z.string(),
+});
+export type NodePrunableBranch = z.infer<typeof NodePrunableBranchSchema>;
+
+export const NodeStorageUsageResultSchema = z.object({
+  tasksBytes: z.number().int().nonnegative(),
+  agentBinariesBytes: z.number().int().nonnegative(),
+  barePoolBytes: z.number().int().nonnegative(),
+  worktrees: z.array(NodeStorageWorktreeEntrySchema),
+  prunableMergedBranches: z.array(NodePrunableBranchSchema),
+});
+export type NodeStorageUsageResult = z.infer<typeof NodeStorageUsageResultSchema>;
+
+export const NodePruneMergedBranchesRequestSchema = z.object({
+  activeBranches: z.array(z.string()).default([]),
+  knownRepos: z.array(NodeStorageRepoSpecSchema),
+});
+export type NodePruneMergedBranchesRequest = z.infer<typeof NodePruneMergedBranchesRequestSchema>;
+
+export const NodePruneMergedBranchesResultSchema = z.object({
+  deletedBranches: z.array(
+    z.object({
+      repoId: z.string(),
+      repoSlug: z.string(),
+      branchName: z.string(),
+      mergedInto: z.string(),
+    }),
+  ),
+  preservedCount: z.number().int().nonnegative(),
+});
+export type NodePruneMergedBranchesResult = z.infer<typeof NodePruneMergedBranchesResultSchema>;
+
+export const HubStorageReportSchema = z.object({
+  dbBytes: z.number().int().nonnegative(),
+  walBytes: z.number().int().nonnegative(),
+  freelistBytes: z.number().int().nonnegative(),
+  freelistRatio: z.number().min(0).max(1),
+  autoVacuumMode: z.number().int().nonnegative(),
+  hotTranscriptBytes: z.number().int().nonnegative(),
+  coldToolBlobBytes: z.number().int().nonnegative(),
+  eventsBytes: z.number().int().nonnegative(),
+  outboxBytes: z.number().int().nonnegative(),
+  attachmentsBytes: z.number().int().nonnegative(),
+  backupsBytes: z.number().int().nonnegative(),
+  backupCount: z.number().int().nonnegative(),
+});
+export type HubStorageReport = z.infer<typeof HubStorageReportSchema>;
+
+export const NodeStorageReportEntrySchema = z.object({
+  nodeId: z.string(),
+  nodeName: z.string(),
+  status: z.string(),
+  supported: z.boolean(),
+  error: z.string().nullable().default(null),
+  usage: NodeStorageUsageResultSchema.nullable().default(null),
+});
+export type NodeStorageReportEntry = z.infer<typeof NodeStorageReportEntrySchema>;
+
+export const SystemStorageReportSchema = z.object({
+  generatedAt: z.number().int(),
+  hub: HubStorageReportSchema,
+  nodes: z.array(NodeStorageReportEntrySchema),
+});
+export type SystemStorageReport = z.infer<typeof SystemStorageReportSchema>;
 
 const LegacyDirectMountSchema = z.object({
   taskId: z.string(),
@@ -1328,6 +1441,10 @@ export interface NodeExecutor {
   subscribeTerminalEvents?(listener: NodeTerminalEventListener): () => void;
   cleanupTask(input: NodeCleanupTaskRequest): Promise<NodeCleanupTaskResult>;
   reconcile(input: NodeReconcileRequest): Promise<NodeReconcileResult>;
+  getStorageUsage?(input: NodeStorageUsageRequest): Promise<NodeStorageUsageResult>;
+  pruneMergedBranches?(
+    input: NodePruneMergedBranchesRequest,
+  ): Promise<NodePruneMergedBranchesResult>;
 }
 
 // --- Hub Migration & Seamless Handoff ---

@@ -1,5 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
+import { parseStoredTranscript, splitTranscriptForColdStorage } from "@vael/shared";
 import Database from "better-sqlite3";
 import { type BetterSQLite3Database, drizzle } from "drizzle-orm/better-sqlite3";
 import { capToolEventPayload, MAX_TOOL_EVENT_PAYLOAD_CHARS } from "../services/support.js";
@@ -34,6 +36,8 @@ export interface CompactVaelDatabaseResult {
   autoVacuumBefore: number;
   autoVacuumAfter: number;
   vacuumed: boolean;
+  compactedTranscripts: number;
+  prunedToolEvents: number;
   compactedEvents: number;
   scrubbedOutbox: number;
   deletedOutbox: number;
@@ -61,7 +65,63 @@ export function compactVaelDatabase(
   const freelistPagesBefore = readSinglePragmaInt(sqlite, "freelist_count");
   const autoVacuumBefore = readSinglePragmaInt(sqlite, "auto_vacuum");
 
-  // 1. Truncate any pre-cap oversized tool event rows
+  // 1. Migrate legacy uncompressed `run_transcripts` rows into hot/cold compressed storage
+  let compactedTranscripts = 0;
+  const legacyTranscriptRows = sqlite
+    .prepare(
+      `SELECT run_id, transcript_json, updated_at
+         FROM run_transcripts
+        WHERE compact_blob IS NULL
+          AND LENGTH(transcript_json) > 0`,
+    )
+    .all() as Array<{ run_id: string; transcript_json: string; updated_at: number }>;
+
+  if (legacyTranscriptRows.length > 0) {
+    const updateHot = sqlite.prepare(
+      "UPDATE run_transcripts SET transcript_json = '', compact_blob = ? WHERE run_id = ?",
+    );
+    const upsertCold = sqlite.prepare(
+      "INSERT OR REPLACE INTO run_tool_blobs (run_id, payload_gz, updated_at) VALUES (?, ?, ?)",
+    );
+    const deleteCold = sqlite.prepare("DELETE FROM run_tool_blobs WHERE run_id = ?");
+
+    // Process in bounded batches so even huge databases keep peak heap and tx sizes small.
+    const BATCH_SIZE = 50;
+    for (let i = 0; i < legacyTranscriptRows.length; i += BATCH_SIZE) {
+      const batch = legacyTranscriptRows.slice(i, i + BATCH_SIZE);
+      sqlite.transaction(() => {
+        for (const row of batch) {
+          const parsed = parseStoredTranscript(row.transcript_json);
+          if (!parsed) continue;
+          const { hotJson, coldPayloads } = splitTranscriptForColdStorage(parsed);
+          const compactBlob = gzipSync(Buffer.from(hotJson, "utf8"), { level: 6 });
+          updateHot.run(compactBlob, row.run_id);
+          if (coldPayloads) {
+            const payloadGz = gzipSync(Buffer.from(JSON.stringify(coldPayloads), "utf8"), {
+              level: 6,
+            });
+            upsertCold.run(row.run_id, payloadGz, row.updated_at);
+          } else {
+            deleteCold.run(row.run_id);
+          }
+          compactedTranscripts += 1;
+        }
+      })();
+    }
+  }
+
+  // 2. Prune redundant `run.tool_use` / `run.tool_result` / `run.delta` events for runs whose
+  // canonical transcript is already persisted in `run_transcripts`.
+  const prunedToolEvents = sqlite
+    .prepare(
+      `DELETE FROM events
+        WHERE type IN ('run.delta', 'run.tool_use', 'run.tool_result')
+          AND run_id IS NOT NULL
+          AND EXISTS (SELECT 1 FROM run_transcripts WHERE run_id = events.run_id)`,
+    )
+    .run().changes;
+
+  // 3. Truncate any remaining oversized tool event rows (e.g. live/unsettled runs)
   let compactedEvents = 0;
   const oversizedEvents = sqlite
     .prepare(
@@ -151,6 +211,8 @@ export function compactVaelDatabase(
     autoVacuumBefore,
     autoVacuumAfter,
     vacuumed,
+    compactedTranscripts,
+    prunedToolEvents,
     compactedEvents,
     scrubbedOutbox,
     deletedOutbox,

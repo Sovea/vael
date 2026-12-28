@@ -105,9 +105,10 @@ export const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
   {
     id: "backup",
     group: "hub",
-    label: "Backup & Migration",
-    shortLabel: "Backup",
-    description: "Transfer this Hub to another machine or export/import .vael-hub snapshots.",
+    label: "Storage & Backup",
+    shortLabel: "Storage",
+    description:
+      "Inspect Hub and node disk usage, compact SQLite, prune merged branches, or transfer snapshots.",
     scope: "hub",
   },
 ];
@@ -335,7 +336,27 @@ export const SETTINGS_DIRECTORY: ReadonlyArray<SettingsDirectoryEntry> = [
     scope: "hub",
   },
 
-  // Backup & Migration
+  // Storage & Backup
+  {
+    id: "storage-maintenance",
+    tab: "backup",
+    title: "Storage & maintenance",
+    description:
+      "Inspect Hub SQLite and per-node disk usage, compact transcripts, and prune merged Vael branches.",
+    keywords: [
+      "storage",
+      "disk",
+      "sqlite",
+      "vacuum",
+      "compact",
+      "branches",
+      "worktree",
+      "cleanup",
+      "prune",
+      "transcript",
+    ],
+    scope: "hub",
+  },
   {
     id: "backup-handoff",
     tab: "backup",

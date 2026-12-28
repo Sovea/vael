@@ -468,6 +468,139 @@ function compactToolRecord(tool: RunToolCallRecord, maxToolChars: number): RunTo
 }
 
 /**
+ * Maximum inline characters retained per tool `input`/`output` in the hot `run_transcripts`
+ * projection. Overflowing payloads are stored gzip-compressed in the cold `run_tool_blobs` table
+ * and hydrated on demand via `/api/runs/:runId/tools/:toolId` or full-transcript reads.
+ */
+export const HOT_TRANSCRIPT_TOOL_PREVIEW_CHARS = 1_024;
+
+export interface ColdToolPayloadEntry {
+  input?: unknown;
+  output?: unknown;
+}
+
+export type ColdToolPayloadsMap = Record<string, ColdToolPayloadEntry>;
+
+/**
+ * Splits a canonical `RunTranscript` into:
+ * - `hotJson`: compact canonical `blocks`-only JSON where any tool `input`/`output` exceeding
+ *   `previewChars` is truncated to a preview and annotated with `*Truncated` / `*TotalChars`.
+ * - `coldPayloads`: map of `toolId -> { input?, output? }` containing ONLY the overflowing full
+ *   values (or `null` when every tool fits cleanly inside the hot threshold).
+ */
+export function splitTranscriptForColdStorage(
+  transcript: RunTranscript,
+  previewChars = HOT_TRANSCRIPT_TOOL_PREVIEW_CHARS,
+): { hotJson: string; coldPayloads: ColdToolPayloadsMap | null } {
+  const blocks = getTranscriptBlocks(transcript);
+  const cold: ColdToolPayloadsMap = {};
+  let hasCold = false;
+
+  const hotBlocks: RunTranscriptBlock[] = blocks.map((block) => {
+    if (block.kind !== "tool") return block;
+    const tool = block.tool;
+    const inputCapped = capToolPayloadValue(tool.input, previewChars);
+    const outputCapped = capToolPayloadValue(tool.output, previewChars);
+    if (!inputCapped.truncated && !outputCapped.truncated) {
+      return block;
+    }
+    const coldEntry: ColdToolPayloadEntry = {};
+    if (inputCapped.truncated) {
+      coldEntry.input = tool.input;
+      hasCold = true;
+    }
+    if (outputCapped.truncated) {
+      coldEntry.output = tool.output;
+      hasCold = true;
+    }
+    cold[tool.id] = coldEntry;
+    return {
+      kind: "tool",
+      tool: {
+        ...tool,
+        input: inputCapped.value,
+        output: outputCapped.value,
+        ...(inputCapped.truncated
+          ? {
+              inputTruncated: true,
+              inputTotalChars: tool.inputTotalChars ?? inputCapped.totalChars,
+            }
+          : {}),
+        ...(outputCapped.truncated
+          ? {
+              outputTruncated: true,
+              outputTotalChars: tool.outputTotalChars ?? outputCapped.totalChars,
+            }
+          : {}),
+      },
+    };
+  });
+
+  const hotJson = JSON.stringify({
+    assistantText: transcript.assistantText ?? "",
+    thoughtText: transcript.thoughtText ?? "",
+    ...(hotBlocks.length > 0 ? { blocks: hotBlocks } : {}),
+  });
+
+  return {
+    hotJson,
+    coldPayloads: hasCold ? cold : null,
+  };
+}
+
+/**
+ * Overlays a single cold tool payload entry onto a hot compacted `RunToolCallRecord`, clearing
+ * truncation flags for hydrated fields.
+ */
+export function hydrateToolCallWithColdPayload(
+  tool: RunToolCallRecord,
+  entry: ColdToolPayloadEntry | undefined,
+): RunToolCallRecord {
+  if (!entry) return tool;
+  const next: RunToolCallRecord = { ...tool };
+  if ("input" in entry) {
+    next.input = entry.input;
+    delete next.inputTruncated;
+    delete next.inputTotalChars;
+  }
+  if ("output" in entry) {
+    next.output = entry.output;
+    delete next.outputTruncated;
+    delete next.outputTotalChars;
+  }
+  return next;
+}
+
+/**
+ * Hydrates a hot `RunTranscript` with its cold overflowing tool payloads so callers requesting
+ * full untruncated transcripts (e.g. `getRun`, `waitForRun`, full history reads) see exact data.
+ */
+export function hydrateTranscriptWithColdPayloads(
+  transcript: RunTranscript,
+  coldPayloads: ColdToolPayloadsMap | null | undefined,
+): RunTranscript {
+  if (!coldPayloads || Object.keys(coldPayloads).length === 0) {
+    return transcript;
+  }
+  const hydratedById = new Map<string, RunToolCallRecord>();
+  const hydratedBlocks = transcript.blocks?.map((block): RunTranscriptBlock => {
+    if (block.kind !== "tool") return block;
+    const hydrated = hydrateToolCallWithColdPayload(block.tool, coldPayloads[block.tool.id]);
+    hydratedById.set(hydrated.id, hydrated);
+    return { kind: "tool", tool: hydrated };
+  });
+  const hydratedTools = (transcript.tools ?? []).map(
+    (t) => hydratedById.get(t.id) ?? hydrateToolCallWithColdPayload(t, coldPayloads[t.id]),
+  );
+  return {
+    assistantText: transcript.assistantText,
+    thoughtText: transcript.thoughtText,
+    tools: hydratedTools,
+    ...(hydratedBlocks ? { blocks: hydratedBlocks } : {}),
+  };
+}
+
+/**
  * Returns a wire-lightweight projection of a `RunTranscript` for task detail/list responses by
  * truncating oversized tool inputs/outputs to `maxToolChars` while marking `inputTruncated` /
  * `outputTruncated` so clients can lazy-load full payloads on demand.

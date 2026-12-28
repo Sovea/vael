@@ -28,6 +28,7 @@ import {
   type NodeOpenTerminalRequest,
   type NodeProxyConfig,
   type NodePruneCheckpointsRequest,
+  type NodePruneMergedBranchesRequest,
   type NodeReadTaskFileRawRequest,
   type NodeReadTaskFileRequest,
   type NodeReattachRunRequest,
@@ -37,6 +38,7 @@ import {
   type NodeRetargetMountRequest,
   NodeSelfUpdateRequestSchema,
   type NodeSelfUpdateResult,
+  type NodeStorageUsageRequest,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
   type PendingPermissionRequest,
@@ -1024,6 +1026,10 @@ export class NodeRpcSession {
         return await this.localNode.cleanupTask(params as NodeCleanupTaskRequest);
       case "node.reconcile":
         return await this.localNode.reconcile(params as NodeReconcileRequest);
+      case "node.getStorageUsage":
+        return await this.localNode.getStorageUsage(params as NodeStorageUsageRequest);
+      case "node.pruneMergedBranches":
+        return await this.localNode.pruneMergedBranches(params as NodePruneMergedBranchesRequest);
       default:
         throw new Error(`Unknown node RPC method '${method}'`);
     }

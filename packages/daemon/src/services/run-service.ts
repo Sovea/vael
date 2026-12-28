@@ -33,6 +33,8 @@ import {
   createPrefixedId,
   formatAcpOptionError,
   getTranscriptTools,
+  hydrateToolCallWithColdPayload,
+  hydrateTranscriptWithColdPayloads,
   isSideRunTrigger,
   parseStoredTranscript,
   portRangeForSlot,
@@ -2484,7 +2486,11 @@ export class RunService extends ControlPlaneService {
     if (!tool) {
       throw new VaelError("NOT_FOUND", `Tool call '${toolId}' not found on run '${runId}'`);
     }
-    return tool;
+    if (liveCtx) {
+      return tool;
+    }
+    const coldPayloads = this.ctx.getRunColdToolPayloads(row.id);
+    return hydrateToolCallWithColdPayload(tool, coldPayloads?.[toolId]);
   }
 
   listRuns(taskId: string, options?: { compactTools?: boolean }): RunRecord[] {
@@ -2743,7 +2749,11 @@ export class RunService extends ControlPlaneService {
           ? transcriptJsonOverride
           : this.ctx.getRunTranscriptJson(row.id, row.transcriptJson);
       const parsed = parseStoredTranscript(rawTranscript);
-      transcript = parsed && options?.compactTools ? compactTranscriptForResponse(parsed) : parsed;
+      if (parsed) {
+        transcript = options?.compactTools
+          ? compactTranscriptForResponse(parsed)
+          : hydrateTranscriptWithColdPayloads(parsed, this.ctx.getRunColdToolPayloads(row.id));
+      }
     }
     return {
       id: row.id,

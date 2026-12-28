@@ -1,5 +1,18 @@
-import type { NodeExecutor, RunStatus, TaskStatus, VaelEvent } from "@vael/shared";
-import { BRAND, readBrandEnv, VaelError } from "@vael/shared";
+import { gunzipSync, gzipSync } from "node:zlib";
+import type {
+  ColdToolPayloadsMap,
+  NodeExecutor,
+  RunStatus,
+  TaskStatus,
+  VaelEvent,
+} from "@vael/shared";
+import {
+  BRAND,
+  parseStoredTranscript,
+  readBrandEnv,
+  splitTranscriptForColdStorage,
+  VaelError,
+} from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
 import type Database from "better-sqlite3";
 import { and, asc, desc, eq, gt, inArray } from "drizzle-orm";
@@ -10,6 +23,7 @@ import {
   processGroups,
   runJournal,
   runs,
+  runToolBlobs,
   runTranscripts,
   tasks,
   type VaelDatabaseHandle,
@@ -135,22 +149,39 @@ export class ControlPlaneContext {
     });
   }
 
-  /**
-   * Reads a single run's persisted transcript JSON from the cold `run_transcripts` table,
-   * falling back to legacy inline `runs.transcript_json` for backward compatibility.
-   */
-  getRunTranscriptJson(runId: string, legacyInline?: string | null): string | null {
-    const row = this.db
-      .select({ transcriptJson: runTranscripts.transcriptJson })
-      .from(runTranscripts)
-      .where(eq(runTranscripts.runId, runId))
-      .get();
-    return row?.transcriptJson ?? legacyInline ?? null;
+  private decodeHotTranscriptRow(
+    row: { transcriptJson: string; compactBlob: Buffer | Uint8Array | null } | undefined,
+  ): string | null {
+    if (!row) return null;
+    if (row.compactBlob && row.compactBlob.byteLength > 0) {
+      try {
+        return gunzipSync(row.compactBlob).toString("utf8");
+      } catch {
+        // Fall back to plain transcript_json if present.
+      }
+    }
+    return row.transcriptJson || null;
   }
 
   /**
-   * Batch-loads persisted transcript JSON for a page of runs in a single `IN (...)` query,
-   * falling back to legacy inline `runs.transcript_json` when present.
+   * Reads a single run's hot (compact) persisted transcript JSON from `run_transcripts`,
+   * transparently decompressing `compact_blob` or falling back to legacy `transcript_json`.
+   */
+  getRunTranscriptJson(runId: string, legacyInline?: string | null): string | null {
+    const row = this.db
+      .select({
+        transcriptJson: runTranscripts.transcriptJson,
+        compactBlob: runTranscripts.compactBlob,
+      })
+      .from(runTranscripts)
+      .where(eq(runTranscripts.runId, runId))
+      .get();
+    return this.decodeHotTranscriptRow(row) ?? legacyInline ?? null;
+  }
+
+  /**
+   * Batch-loads hot persisted transcript JSON for a page of runs in a single `IN (...)` query,
+   * transparently decompressing `compact_blob` without ever reading cold `run_tool_blobs`.
    */
   getRunTranscriptJsonMap(
     runRows: ReadonlyArray<{ id: string; transcriptJson?: string | null }>,
@@ -166,12 +197,16 @@ export class ControlPlaneContext {
         .select({
           runId: runTranscripts.runId,
           transcriptJson: runTranscripts.transcriptJson,
+          compactBlob: runTranscripts.compactBlob,
         })
         .from(runTranscripts)
         .where(inArray(runTranscripts.runId, chunk))
         .all();
       for (const row of found) {
-        result.set(row.runId, row.transcriptJson);
+        const decoded = this.decodeHotTranscriptRow(row);
+        if (decoded !== null) {
+          result.set(row.runId, decoded);
+        }
       }
     }
 
@@ -181,6 +216,77 @@ export class ControlPlaneContext {
       }
     }
     return result;
+  }
+
+  /**
+   * Reads and decompresses the cold overflowing tool payload map for a single run on demand.
+   */
+  getRunColdToolPayloads(runId: string): ColdToolPayloadsMap | null {
+    const row = this.db
+      .select({ payloadGz: runToolBlobs.payloadGz })
+      .from(runToolBlobs)
+      .where(eq(runToolBlobs.runId, runId))
+      .get();
+    if (!row?.payloadGz || row.payloadGz.byteLength === 0) return null;
+    try {
+      const parsed = JSON.parse(gunzipSync(row.payloadGz).toString("utf8")) as unknown;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as ColdToolPayloadsMap)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Persists a settled run transcript using hot/cold split storage:
+   * - `run_transcripts.compact_blob` holds gzip-compressed compact JSON (<=1 KB tool previews)
+   * - `run_tool_blobs.payload_gz` holds gzip-compressed overflowing tool inputs/outputs (1 row/run)
+   */
+  private writeRunTranscriptInTx(runId: string, transcriptJson: string, now: number): void {
+    const parsed = parseStoredTranscript(transcriptJson);
+    if (!parsed) {
+      this.db
+        .insert(runTranscripts)
+        .values({ runId, transcriptJson, compactBlob: null, updatedAt: now })
+        .onConflictDoUpdate({
+          target: runTranscripts.runId,
+          set: { transcriptJson, compactBlob: null, updatedAt: now },
+        })
+        .run();
+      this.db.delete(runToolBlobs).where(eq(runToolBlobs.runId, runId)).run();
+      return;
+    }
+
+    const { hotJson, coldPayloads } = splitTranscriptForColdStorage(parsed);
+    const compactBlob = gzipSync(Buffer.from(hotJson, "utf8"), { level: 6 });
+    this.db
+      .insert(runTranscripts)
+      .values({
+        runId,
+        transcriptJson: "",
+        compactBlob,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: runTranscripts.runId,
+        set: { transcriptJson: "", compactBlob, updatedAt: now },
+      })
+      .run();
+
+    if (coldPayloads) {
+      const payloadGz = gzipSync(Buffer.from(JSON.stringify(coldPayloads), "utf8"), { level: 6 });
+      this.db
+        .insert(runToolBlobs)
+        .values({ runId, payloadGz, updatedAt: now })
+        .onConflictDoUpdate({
+          target: runToolBlobs.runId,
+          set: { payloadGz, updatedAt: now },
+        })
+        .run();
+    } else {
+      this.db.delete(runToolBlobs).where(eq(runToolBlobs.runId, runId)).run();
+    }
   }
 
   /**
@@ -213,20 +319,10 @@ export class ControlPlaneContext {
     }
     if (transcriptJson !== undefined) {
       if (transcriptJson !== null) {
-        this.db
-          .insert(runTranscripts)
-          .values({
-            runId: run.id,
-            transcriptJson,
-            updatedAt: Date.now(),
-          })
-          .onConflictDoUpdate({
-            target: runTranscripts.runId,
-            set: { transcriptJson, updatedAt: Date.now() },
-          })
-          .run();
+        this.writeRunTranscriptInTx(run.id, transcriptJson, Date.now());
       } else {
         this.db.delete(runTranscripts).where(eq(runTranscripts.runId, run.id)).run();
+        this.db.delete(runToolBlobs).where(eq(runToolBlobs.runId, run.id)).run();
       }
     }
     if (!isLiveRunStatus(to)) {
@@ -237,12 +333,12 @@ export class ControlPlaneContext {
         .set({ alive: 0, endedAt: Date.now() })
         .where(and(eq(processGroups.runId, run.id), eq(processGroups.alive, 1)))
         .run();
-      // The run's transcript is persisted with its settle/suspend patch: the journal is obsolete,
-      // and so are `run.delta` events (only runs from before the run stream still have them).
+      // The run's transcript is now persisted canonically in `run_transcripts` (+ `run_tool_blobs`),
+      // so the streaming journal and redundant per-tool / delta event rows are obsolete.
       this.db.delete(runJournal).where(eq(runJournal.runId, run.id)).run();
       this.sqlite
         .prepare(
-          `DELETE FROM events WHERE run_id = ? AND type = 'run.delta'
+          `DELETE FROM events WHERE run_id = ? AND type IN ('run.delta', 'run.tool_use', 'run.tool_result')
              AND (
                EXISTS (SELECT 1 FROM run_transcripts WHERE run_id = ?)
                OR EXISTS (SELECT 1 FROM runs WHERE id = ? AND transcript_json IS NOT NULL)

@@ -1,4 +1,5 @@
 import { HubMigrationSection } from "../HubMigrationSection.js";
+import { StorageMaintenanceSection } from "../StorageMaintenanceSection.js";
 import {
   SettingsPage,
   SettingsSection,
@@ -11,10 +12,15 @@ export function BackupMigrationSettings() {
 
   return (
     <SettingsPage
-      title="Backup & Migration"
-      subtitle="Move this Hub cleanly to another machine or export and restore self-contained snapshots."
+      title="Storage & Backup"
+      subtitle="Inspect Hub and node disk usage, compact SQLite, prune merged task branches, or migrate this Hub."
       scopeLabel="Control plane"
     >
+      <SettingsSection title="Storage & maintenance">
+        <SettingsSheet>
+          <StorageMaintenanceSection />
+        </SettingsSheet>
+      </SettingsSection>
       <SettingsSection title="Hub handoff & snapshots">
         <SettingsSheet>
           <HubMigrationSection highlightedId={highlightedId} />

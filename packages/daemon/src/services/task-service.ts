@@ -2341,20 +2341,38 @@ export class TaskService extends ControlPlaneService {
         for (const nodeId of nodeIds) {
           const nodeMounts = mounts
             .filter((m) => m.nodeId === nodeId)
-            .map((m) => ({
-              repoId: m.repoId,
-              sourceGitDir: this.services.repos.resolveSourceGitDir(nodeId, m.repoId),
-              worktreePath: m.worktreePath,
-              branchName: m.branchName,
-              mountMode: m.mountMode === "direct" ? ("direct" as const) : ("worktree" as const),
-            }));
+            .map((m) => {
+              const repoRow = this.ctx.db
+                .select({ defaultBranch: repos.defaultBranch })
+                .from(repos)
+                .where(eq(repos.id, m.repoId))
+                .get();
+              return {
+                repoId: m.repoId,
+                sourceGitDir: this.services.repos.resolveSourceGitDir(nodeId, m.repoId),
+                worktreePath: m.worktreePath,
+                branchName: m.branchName,
+                baseRef: m.baseRef,
+                defaultBranch: repoRow?.defaultBranch ?? null,
+                mountMode: m.mountMode === "direct" ? ("direct" as const) : ("worktree" as const),
+              };
+            });
           const nodePgids = pgs.filter((p) => p.nodeId === nodeId).map((p) => p.pgid);
+
+          const effectiveBranchPolicy =
+            input.branchCleanupPolicy ??
+            (input.mode === "killed" && input.deleteBranches
+              ? "delete_all"
+              : input.mode === "completed"
+                ? "prune_merged"
+                : "keep");
 
           const payload: NodeCleanupTaskRequest = {
             taskId,
             mode: input.mode,
             force: input.force,
             deleteBranches: input.deleteBranches,
+            branchCleanupPolicy: effectiveBranchPolicy,
             mounts: nodeMounts,
             pgids: nodePgids,
           };

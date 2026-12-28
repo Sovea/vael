@@ -8,6 +8,7 @@ import type {
   AttachmentRecord,
   AttachmentSource,
   AuthSessionState,
+  BranchCleanupPolicy,
   BrowseDirectoryResult,
   ConnectNodeInput,
   CounselOptions,
@@ -33,6 +34,7 @@ import type {
   NodeListTaskFilesResult,
   NodeProxyTestInput,
   NodeProxyTestResult,
+  NodePruneMergedBranchesResult,
   NodeReadTaskFileResult,
   NodeRecord,
   NodeRetargetMountResult,
@@ -64,6 +66,7 @@ import type {
   SeekCounselInput,
   StartAgentAuthInput,
   SteerTaskInput,
+  SystemStorageReport,
   SystemUpdateStatus,
   TaskDetail,
   TaskRepoDiff,
@@ -856,6 +859,34 @@ export const vaelApi = {
     apiFetch<{ update: SystemUpdateStatus }>("POST", "/api/system/update/check", {}),
   getSystemTls: () => apiFetch<{ tls: HubTlsStatus }>("GET", "/api/system/tls"),
   reloadSystemTls: () => apiFetch<{ tls: HubTlsStatus }>("POST", "/api/system/tls/reload", {}),
+  getSystemStorage: () => apiFetch<{ storage: SystemStorageReport }>("GET", "/api/system/storage"),
+  compactSystemDatabase: (forceVacuum = false) =>
+    apiFetch<{
+      result: {
+        pageSize: number;
+        pageCountBefore: number;
+        pageCountAfter: number;
+        freelistPagesBefore: number;
+        freelistPagesAfter: number;
+        logicalBytesBefore: number;
+        logicalBytesAfter: number;
+        autoVacuumBefore: number;
+        autoVacuumAfter: number;
+        vacuumed: boolean;
+        compactedTranscripts: number;
+        prunedToolEvents: number;
+        compactedEvents: number;
+        scrubbedOutbox: number;
+        deletedOutbox: number;
+      };
+      storage: SystemStorageReport;
+    }>("POST", "/api/system/compact-db", { forceVacuum }),
+  pruneNodeMergedBranches: (nodeId: string) =>
+    apiFetch<{ result: NodePruneMergedBranchesResult }>(
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeId)}/prune-merged-branches`,
+      {},
+    ),
   applyHubUpdate: (input?: { targetVersion?: string; force?: boolean }) =>
     apiFetch<{
       result: {
@@ -1437,11 +1468,18 @@ export const vaelApi = {
       `/api/decisions/${encodeURIComponent(decisionId)}/restore`,
       {},
     ),
-  closeTask: (taskId: string, mode: "completed" | "killed", deleteBranches = true, force = false) =>
+  closeTask: (
+    taskId: string,
+    mode: "completed" | "killed",
+    deleteBranches = true,
+    force = false,
+    branchCleanupPolicy?: BranchCleanupPolicy,
+  ) =>
     apiFetch<{ task: TaskDetail }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/close`, {
       mode,
       deleteBranches,
       force,
+      ...(branchCleanupPolicy ? { branchCleanupPolicy } : {}),
     }),
   reopenTask: (taskId: string) =>
     apiFetch<{

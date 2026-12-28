@@ -1,4 +1,4 @@
-import { integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { blob, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const nodes = sqliteTable("nodes", {
   id: text("id").primaryKey(),
@@ -526,5 +526,14 @@ export const runTranscripts = sqliteTable("run_transcripts", {
     .primaryKey()
     .references(() => runs.id, { onDelete: "cascade" }),
   transcriptJson: text("transcript_json").notNull(),
+  compactBlob: blob("compact_blob", { mode: "buffer" }),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+export const runToolBlobs = sqliteTable("run_tool_blobs", {
+  runId: text("run_id")
+    .primaryKey()
+    .references(() => runs.id, { onDelete: "cascade" }),
+  payloadGz: blob("payload_gz", { mode: "buffer" }).notNull(),
   updatedAt: integer("updated_at").notNull(),
 });

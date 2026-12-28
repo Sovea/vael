@@ -38,6 +38,8 @@ import {
   type NodeProxyConfig,
   type NodeProxyTestResult,
   type NodePruneCheckpointsRequest,
+  type NodePruneMergedBranchesRequest,
+  type NodePruneMergedBranchesResult,
   type NodeReadTaskFileRawRequest,
   type NodeReadTaskFileRawResult,
   type NodeReadTaskFileRequest,
@@ -50,6 +52,8 @@ import {
   type NodeRetargetMountResult,
   type NodeSelfUpdateRequest,
   type NodeSelfUpdateResult,
+  type NodeStorageUsageRequest,
+  type NodeStorageUsageResult,
   type NodeTerminalAttachResult,
   type NodeTerminalEventListener,
   type NodeUnmountRepoRequest,
@@ -121,6 +125,7 @@ export class LocalInProcessNode implements NodeExecutor {
   readonly acpRegistry: AcpRegistryManager;
   readonly acpAdapter: AcpAgentAdapter;
   readonly mockAdapter: MockProviderAdapter | null;
+  private readonly dataDir: string;
   private readonly enableMockAgent: boolean;
   private readonly adapters: AgentRuntimeAdapter[];
   private readonly checkpointLock = new KeyedAsyncLock();
@@ -133,6 +138,7 @@ export class LocalInProcessNode implements NodeExecutor {
     | null = null;
 
   constructor(options: LocalNodeOptions) {
+    this.dataDir = path.resolve(options.dataDir);
     this.enableMockAgent =
       options.enableMockAgent ??
       (Boolean(options.mockAdapter) || readBrandEnv("ENABLE_MOCK_AGENT") === "1");
@@ -609,5 +615,15 @@ export class LocalInProcessNode implements NodeExecutor {
 
   reconcile(input: NodeReconcileRequest): Promise<NodeReconcileResult> {
     return this.worktreeManager.reconcile(input);
+  }
+
+  getStorageUsage(input: NodeStorageUsageRequest): Promise<NodeStorageUsageResult> {
+    return this.worktreeManager.getStorageUsage(input, path.join(this.dataDir, "agents"));
+  }
+
+  pruneMergedBranches(
+    input: NodePruneMergedBranchesRequest,
+  ): Promise<NodePruneMergedBranchesResult> {
+    return this.worktreeManager.pruneMergedBranches(input);
   }
 }

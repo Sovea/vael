@@ -19,6 +19,7 @@ export const NODE_CAPABILITIES = [
   "node.self_update.v1",
   "mounts.direct.v1",
   "run.lazy_fallback_handoff.v1",
+  "node.storage_maintenance.v1",
 ] as const;
 
 export type NodeCapability = (typeof NODE_CAPABILITIES)[number];

@@ -13,6 +13,7 @@ import { RewindService } from "./rewind-service.js";
 import { RunQueueService } from "./run-queue-service.js";
 import { RunRecoveryService } from "./run-recovery-service.js";
 import { RunService } from "./run-service.js";
+import { StorageService } from "./storage-service.js";
 import { TaskService } from "./task-service.js";
 import { TaskTitleService } from "./task-title-service.js";
 
@@ -34,6 +35,7 @@ export interface ServiceRegistry {
   readonly stats: OrchestrationStatsService;
   readonly reviews: ReviewService;
   readonly counsel: CounselService;
+  readonly storage: StorageService;
 }
 
 export function createServices(ctx: ControlPlaneContext): ServiceRegistry {
@@ -54,5 +56,6 @@ export function createServices(ctx: ControlPlaneContext): ServiceRegistry {
     stats: new OrchestrationStatsService(ctx),
     reviews: new ReviewService(ctx),
     counsel: new CounselService(ctx),
+    storage: new StorageService(ctx),
   };
 }
