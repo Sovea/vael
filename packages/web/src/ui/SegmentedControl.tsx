@@ -8,6 +8,7 @@ export interface SegmentedOption<T extends string> {
   label: string;
   icon?: ReactNode;
   title?: string;
+  disabled?: boolean;
 }
 
 export function SegmentedControl<T extends string>({
@@ -15,30 +16,38 @@ export function SegmentedControl<T extends string>({
   options,
   onChange,
   disabled = false,
+  fullWidth = false,
   className,
 }: {
   value: T;
   options: Array<SegmentedOption<T>>;
   onChange: (value: T) => void;
   disabled?: boolean;
+  fullWidth?: boolean;
   className?: string;
 }) {
   const layoutId = useId();
 
   return (
-    <div className={className ? `${styles.root} ${className}` : styles.root}>
+    <div
+      className={className ? `${styles.root} ${className}` : styles.root}
+      data-full-width={fullWidth ? "true" : undefined}
+    >
       {options.map((opt) => {
         const active = opt.value === value;
+        const itemDisabled = disabled || Boolean(opt.disabled);
         return (
           <button
             key={opt.value}
             type="button"
             aria-pressed={active}
             title={opt.title}
-            disabled={disabled}
+            disabled={itemDisabled}
             className={styles.item}
             data-active={active ? "true" : "false"}
-            onClick={() => onChange(opt.value)}
+            onClick={() => {
+              if (!itemDisabled) onChange(opt.value);
+            }}
           >
             {active && (
               <m.span

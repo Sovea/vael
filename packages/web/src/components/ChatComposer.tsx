@@ -27,6 +27,7 @@ import {
   FolderOpen,
   FolderPlus,
   GitBranch,
+  Globe,
   Layers,
   Lock,
   MessageSquare,
@@ -91,12 +92,17 @@ import {
   getMachineBeaconState,
   getMachineTopologyLabel,
   getNodeLocalRepoCount,
-  groupReposForMachine,
-  nodeHasCapability,
   pruneRepoBaseOverridesForNode,
   resolveDefaultOnlineNodeId,
   summarizeReposForMachine,
 } from "../lib/machines.js";
+import {
+  classifyRepoPlacement,
+  describeDirectDisabledReason,
+  groupReposForMachineIsolation,
+  resolveAutoFollowNodeForRepo,
+  resolveRepoMountPolicy,
+} from "../lib/mount-policy.js";
 import {
   extractCitedAttachmentIds,
   type PromptReferenceCatalog,
@@ -113,7 +119,7 @@ import attStyles from "../styles/attachments.module.css";
 import styles from "../styles/composer.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
-import { CollapsibleMotion, toast, VAEL_SPRING_SNAPPY } from "../ui/index.js";
+import { CollapsibleMotion, SegmentedControl, toast, VAEL_SPRING_SNAPPY } from "../ui/index.js";
 import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import { AddRepoDialog } from "./AddRepoDialog.js";
 import { AgentIcon } from "./AgentIcon.js";
@@ -122,7 +128,12 @@ import {
   ComposerAttachmentStrip,
   formatAttachmentSize,
 } from "./AttachmentGallery.js";
-import { BranchPickerPanel, formatShortBaseRef, isNonDefaultBaseRef } from "./BranchPickerPanel.js";
+import {
+  BranchFetchSwitch,
+  BranchPickerPanel,
+  formatShortBaseRef,
+  isNonDefaultBaseRef,
+} from "./BranchPickerPanel.js";
 import {
   ComposerEditor,
   type ComposerEditorHandle,
@@ -153,6 +164,8 @@ function StagedRepoChip({
   onRemove,
   onOpenTask,
   onRefreshTasks,
+  onSwitchNode,
+  onLinkLocalFolder,
 }: {
   slug: string;
   repo: RepoWithLocations | undefined;
@@ -169,58 +182,34 @@ function StagedRepoChip({
   onRemove: () => void;
   onOpenTask: (taskId: string) => void;
   onRefreshTasks: () => Promise<void>;
+  onSwitchNode: (nodeId: string) => void;
+  onLinkLocalFolder: (repo: RepoWithLocations) => void;
 }) {
-  const [lockPopoverOpen, setLockPopoverOpen] = useState(false);
   const [releasingDirect, setReleasingDirect] = useState(false);
   const [releaseError, setReleaseError] = useState<string | null>(null);
 
   const effectiveFetch = override?.fetchRemote ?? settings.fetchRemoteOnMount;
-  const repoAvailability = repo
-    ? classifyRepoForMachine(repo, effectiveNodeId, nodes).availability
-    : "local";
-  const nodeSupportsDirect = nodeHasCapability(effectiveNode, "mounts.direct.v1");
-  const canEverUseDirect = repoAvailability === "local" && nodeSupportsDirect;
+  const policy = resolveRepoMountPolicy({
+    repo,
+    targetNode: effectiveNode,
+    targetNodeId: effectiveNodeId,
+    nodes,
+    tasks,
+    defaultMountMode: settings.defaultMountMode,
+    override,
+  });
 
-  let occupyingDirect: { task: TaskDetail; mount: TaskRepoRecord } | undefined;
-  if (repo && effectiveNodeId) {
-    for (const t of tasks) {
-      if (t.status === "completed" || t.status === "killed") continue;
-      const matchedMount = t.mounts.find(
-        (m) =>
-          m.status === "mounted" &&
-          m.mountMode === "direct" &&
-          m.repoId === repo.id &&
-          m.nodeId === effectiveNodeId,
-      );
-      if (matchedMount) {
-        occupyingDirect = { task: t, mount: matchedMount };
-        break;
-      }
-    }
-  }
-  const occupyingTask = occupyingDirect?.task;
-  const occupyingIsRunning = Boolean(
-    occupyingTask?.runs.some(
-      (r) => r.status === "queued" || r.status === "starting" || r.status === "running",
-    ),
-  );
-  const canUseDirect = canEverUseDirect && !occupyingDirect;
-  const effectiveMountMode: MountMode =
-    override?.mountMode === "direct" && canUseDirect
-      ? "direct"
-      : override?.mountMode === "worktree" || override?.baseRef
-        ? "worktree"
-        : settings.defaultMountMode === "direct" && canUseDirect
-          ? "direct"
-          : "worktree";
+  const { effectiveMountMode, occupyingDirect, canUseDirect, isRemoteClone, placement } = policy;
+  const disabledExplanation = describeDirectDisabledReason(policy, effectiveNode?.name);
 
   // Warm the shared SWR branch cache as soon as a repo is staged in worktree mode so the
-  // chip displays the actual checked-out branch and opening the branch picker is instant (0ms).
+  // chip displays the actual checked-out branch and opening the config popover is instant (0ms).
   const repoRefsEntry = useRepoRefs(repo?.id ?? slug, {
     nodeId: effectiveNodeId || undefined,
     enabled: Boolean(
       repo &&
         effectiveMountMode === "worktree" &&
+        placement !== "other_machine_only" &&
         (!effectiveNode || effectiveNode.status === "online"),
     ),
   });
@@ -229,7 +218,7 @@ function StagedRepoChip({
     data: repoRefsEntry.data,
     defaultBranch: repo?.defaultBranch,
     baseStrategy: settings.defaultBaseStrategy,
-    hasLocalCheckout: repoAvailability === "local",
+    hasLocalCheckout: placement === "local_checkout",
   });
 
   const effectiveBaseLabel = override?.baseRef
@@ -241,25 +230,22 @@ function StagedRepoChip({
       isNonDefaultBaseRef(override.baseRef, effectiveDefault.ref ?? repo?.defaultBranch),
   );
 
-  const worktreeFallbackNote =
-    settings.defaultMountMode === "direct" &&
-    effectiveMountMode === "worktree" &&
-    !override?.mountMode &&
-    !override?.baseRef
-      ? occupyingTask
-        ? `Local checkout in use by "${occupyingTask.title}" — will mount as worktree`
-        : repoAvailability === "remote_clone" && effectiveNode
-          ? `Will clone as worktree on ${effectiveNode.name}`
-          : "Will mount as isolated worktree"
-      : undefined;
+  const triggerTitle =
+    effectiveMountMode === "direct"
+      ? "Local folder mount — click to configure"
+      : (disabledExplanation ??
+        (override?.baseRef
+          ? `Worktree base: ${override.baseRef} — click to configure`
+          : effectiveDefault.isLocalCheckout && effectiveDefault.dirtyCount > 0
+            ? `Worktree base: ${effectiveBaseLabel} (${effectiveDefault.dirtyCount} uncommitted ${effectiveDefault.dirtyCount === 1 ? "file" : "files"} in local folder; worktrees use committed state)`
+            : `Worktree base: ${effectiveBaseLabel} — click to configure`));
 
-  const branchBtnTitle =
-    worktreeFallbackNote ??
-    (override?.baseRef
-      ? `Base branch: ${override.baseRef} — click to change`
-      : effectiveDefault.isLocalCheckout && effectiveDefault.dirtyCount > 0
-        ? `Worktree base: ${effectiveBaseLabel} (${effectiveDefault.dirtyCount} uncommitted ${effectiveDefault.dirtyCount === 1 ? "file" : "files"} in local checkout; worktrees use committed state)`
-        : `Worktree base: ${effectiveBaseLabel} — click to pick a branch`);
+  const calloutTone =
+    policy.directDisabledReason === "occupied_by_task"
+      ? "lock"
+      : placement === "other_machine_only"
+        ? "error"
+        : "default";
 
   async function handleReleaseAndUseLocal() {
     if (!occupyingDirect || releasingDirect) return;
@@ -273,7 +259,6 @@ function StagedRepoChip({
         mountMode: "direct",
         baseRef: undefined,
       });
-      setLockPopoverOpen(false);
     } catch (err) {
       setReleaseError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -285,136 +270,215 @@ function StagedRepoChip({
     <span
       className={ws.stagedChip}
       data-custom-base={effectiveMountMode === "worktree" && isCustomBase ? "true" : "false"}
-      title={
-        worktreeFallbackNote ??
-        (repoAvailability === "remote_clone" && effectiveNode
-          ? `Will clone from remote on ${effectiveNode.name}`
-          : undefined)
-      }
+      data-mount-mode={effectiveMountMode}
+      data-remote={isRemoteClone ? "true" : "false"}
+      title={triggerTitle}
     >
       <span className={ws.stagedChipSlug}>
         <FolderGit2 size={11} color="var(--ref-repo-fg)" />
         <span className="mono">{slug}</span>
       </span>
 
-      {effectiveMountMode === "direct" ? (
-        <button
-          type="button"
+      <AdaptiveOverlay.Root
+        open={open}
+        onOpenChange={(nextOpen) => {
+          onOpenChange(nextOpen);
+          if (nextOpen) setReleaseError(null);
+        }}
+      >
+        <AdaptiveOverlay.Trigger
           className={ws.stagedChipBranchBtn}
-          title="Using local directory directly — click to switch to an isolated worktree"
-          onClick={() => onUpdateOverride({ ...override, mountMode: "worktree" })}
+          data-custom-base={effectiveMountMode === "worktree" && isCustomBase ? "true" : "false"}
+          title={triggerTitle}
         >
-          <FolderOpen size={10} style={{ flexShrink: 0 }} />
-          <span className={`${ws.stagedChipBranchLabel} mono`}>local</span>
-        </button>
-      ) : (
-        <>
-          {canUseDirect ? (
-            <button
-              type="button"
-              className={ws.stagedChipBranchBtn}
-              title="Isolated worktree — click to switch to local directory"
-              onClick={() => {
-                onUpdateOverride({
-                  ...override,
-                  mountMode: "direct",
-                  baseRef: undefined,
-                });
-                onOpenChange(false);
+          {effectiveMountMode === "direct" ? (
+            <>
+              <FolderOpen size={10} style={{ flexShrink: 0, color: "var(--status-review)" }} />
+              <span className={`${ws.stagedChipBranchLabel} mono`}>local</span>
+            </>
+          ) : placement === "other_machine_only" ? (
+            <>
+              <AlertCircle size={10} style={{ flexShrink: 0, color: "var(--status-failed)" }} />
+              <span className={`${ws.stagedChipBranchLabel} mono`}>
+                {policy.primaryOwnerNode?.name ?? "other machine"}
+              </span>
+            </>
+          ) : (
+            <>
+              {occupyingDirect ? (
+                <Lock size={9.5} style={{ flexShrink: 0, opacity: 0.8 }} />
+              ) : isRemoteClone ? (
+                <Globe size={10} style={{ flexShrink: 0, opacity: 0.78 }} />
+              ) : (
+                <GitBranch size={10} style={{ flexShrink: 0 }} />
+              )}
+              <span className={`${ws.stagedChipBranchLabel} mono`}>{effectiveBaseLabel}</span>
+            </>
+          )}
+          <ChevronDown size={10} style={{ opacity: 0.65, flexShrink: 0 }} />
+        </AdaptiveOverlay.Trigger>
+
+        <AdaptiveOverlay.Content
+          title={slug}
+          side="top"
+          align="start"
+          sideOffset={8}
+          className={ws.mountConfigPopup}
+          initialFocus={skipTouchInitialFocus}
+        >
+          <div className={ws.mountModeSection}>
+            <SegmentedControl<MountMode>
+              value={effectiveMountMode}
+              fullWidth
+              onChange={(nextMode) => {
+                if (nextMode === "direct") {
+                  onUpdateOverride({
+                    ...override,
+                    mountMode: "direct",
+                    baseRef: undefined,
+                  });
+                } else {
+                  onUpdateOverride({
+                    ...override,
+                    mountMode: "worktree",
+                  });
+                }
               }}
-            >
-              <GitBranch size={10} style={{ flexShrink: 0 }} />
-              <span className={`${ws.stagedChipBranchLabel} mono`}>worktree</span>
-            </button>
-          ) : canEverUseDirect && occupyingDirect ? (
-            <AdaptiveOverlay.Root
-              open={lockPopoverOpen}
-              onOpenChange={(nextOpen) => {
-                setLockPopoverOpen(nextOpen);
-                if (nextOpen) setReleaseError(null);
-              }}
-            >
-              <AdaptiveOverlay.Trigger
-                className={ws.stagedChipBranchBtn}
-                title={`Local directory is in use by "${occupyingDirect.task.title}" — click for options`}
-              >
-                <Lock size={9.5} style={{ flexShrink: 0, opacity: 0.78 }} />
-                <span className={`${ws.stagedChipBranchLabel} mono`}>worktree</span>
-              </AdaptiveOverlay.Trigger>
-              <AdaptiveOverlay.Content
-                title="Local directory in use"
-                side="top"
-                align="start"
-                sideOffset={8}
-                className={ws.directLockPopup}
-                initialFocus={skipTouchInitialFocus}
-              >
-                <div className={ws.directLockLead}>
-                  <div className={ws.directLockTitle}>
-                    <span className="mono">{slug}</span> is locked in local mode
-                  </div>
-                  <div className={ws.directLockDesc}>
-                    {occupyingIsRunning
-                      ? "Only one open task can edit the local directory directly at a time. Continue with an isolated worktree, or wait for the active run to finish."
-                      : "Only one open task can edit the local directory directly at a time. Release it from the idle task below to switch to local mode."}
-                  </div>
+              options={[
+                {
+                  value: "direct",
+                  label: "Local folder",
+                  icon: <FolderOpen size={12} />,
+                  disabled: !canUseDirect,
+                  title:
+                    disabledExplanation ?? "Edit your local folder directly on its active branch",
+                },
+                {
+                  value: "worktree",
+                  label: "Worktree",
+                  icon: <GitBranch size={12} />,
+                  disabled: placement === "other_machine_only",
+                  title: "Create an isolated Git worktree and task branch",
+                },
+              ]}
+            />
+
+            {effectiveMountMode === "direct" && (
+              <>
+                <div className={ws.mountModeNote}>
+                  Edits your local folder directly on its active branch. Closing the task never
+                  deletes local files or branches.
                 </div>
-                <div className={ws.directLockTaskRow}>
-                  <span className={ws.directLockTaskName}>{occupyingDirect.task.title}</span>
-                  <span
-                    className={ws.directLockTaskState}
-                    data-running={occupyingIsRunning ? "true" : "false"}
-                  >
-                    {occupyingIsRunning ? "Running" : "Idle"}
-                  </span>
-                </div>
-                {releaseError && <div className={ws.directLockError}>{releaseError}</div>}
-                <div className={ws.directLockActions}>
-                  <button
-                    type="button"
-                    className={ui.btn}
-                    style={{ padding: "5px 10px", fontSize: 12 }}
-                    onClick={() => {
-                      setLockPopoverOpen(false);
-                      onOpenTask(occupyingDirect.task.id);
-                    }}
-                  >
-                    Open task
-                  </button>
-                  {!occupyingIsRunning && (
+                {policy.localPath && (
+                  <div className={ws.mountModePath} title={policy.localPath}>
+                    {policy.localPath}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          {effectiveMountMode !== "direct" && !canUseDirect && disabledExplanation && (
+            <div className={ws.mountModeCallout} data-tone={calloutTone}>
+              <span>{disabledExplanation}</span>
+
+              {policy.directDisabledReason === "occupied_by_task" && occupyingDirect && (
+                <>
+                  <div className={ws.directLockTaskRow}>
+                    <span className={ws.directLockTaskName}>{occupyingDirect.task.title}</span>
+                    <span
+                      className={ws.directLockTaskState}
+                      data-running={occupyingDirect.isRunning ? "true" : "false"}
+                    >
+                      {occupyingDirect.isRunning ? "Running" : "Idle"}
+                    </span>
+                  </div>
+                  {releaseError && <div className={ws.directLockError}>{releaseError}</div>}
+                  <div className={ws.mountModeActions}>
                     <button
                       type="button"
-                      className={`${ui.btn} ${ui.btnPrimary}`}
-                      style={{ padding: "5px 10px", fontSize: 12 }}
-                      disabled={releasingDirect}
-                      onClick={() => void handleReleaseAndUseLocal()}
+                      className={ui.btn}
+                      style={{ padding: "4px 9px", fontSize: 11.5 }}
+                      onClick={() => {
+                        onOpenChange(false);
+                        onOpenTask(occupyingDirect.task.id);
+                      }}
                     >
-                      {releasingDirect ? "Releasing…" : "Release & use local"}
+                      Open task
                     </button>
-                  )}
-                </div>
-              </AdaptiveOverlay.Content>
-            </AdaptiveOverlay.Root>
-          ) : null}
-          <AdaptiveOverlay.Root open={open} onOpenChange={onOpenChange}>
-            <AdaptiveOverlay.Trigger
-              className={ws.stagedChipBranchBtn}
-              data-custom-base={isCustomBase ? "true" : "false"}
-              title={branchBtnTitle}
-            >
-              {!canEverUseDirect && <GitBranch size={10} style={{ flexShrink: 0 }} />}
-              <span className={`${ws.stagedChipBranchLabel} mono`}>{effectiveBaseLabel}</span>
-              <ChevronDown size={10} style={{ opacity: 0.65, flexShrink: 0 }} />
-            </AdaptiveOverlay.Trigger>
-            <AdaptiveOverlay.Content
-              title={slug}
-              side="top"
-              align="start"
-              sideOffset={8}
-              className={ws.repoPickerPopup}
-              style={{ width: "auto", maxHeight: "none" }}
-              initialFocus={skipTouchInitialFocus}
-            >
+                    {!occupyingDirect.isRunning && (
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${ui.btnPrimary}`}
+                        style={{ padding: "4px 9px", fontSize: 11.5 }}
+                        disabled={releasingDirect}
+                        onClick={() => void handleReleaseAndUseLocal()}
+                      >
+                        {releasingDirect ? "Releasing…" : "Release & use local"}
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {policy.directDisabledReason !== "occupied_by_task" &&
+                ((policy.primaryOwnerNode && policy.primaryOwnerNode.id !== effectiveNodeId) ||
+                  (policy.directDisabledReason === "no_local_checkout" &&
+                    repo &&
+                    effectiveNode?.status === "online")) && (
+                  <div className={ws.mountModeActions}>
+                    {policy.primaryOwnerNode && policy.primaryOwnerNode.id !== effectiveNodeId && (
+                      <button
+                        type="button"
+                        className={`${ui.btn} ${placement === "other_machine_only" ? ui.btnPrimary : ""}`}
+                        style={{ padding: "4px 9px", fontSize: 11.5 }}
+                        onClick={() => {
+                          onOpenChange(false);
+                          if (policy.primaryOwnerNode) {
+                            onSwitchNode(policy.primaryOwnerNode.id);
+                          }
+                        }}
+                      >
+                        Switch to {policy.primaryOwnerNode.name}
+                      </button>
+                    )}
+                    {policy.directDisabledReason === "no_local_checkout" &&
+                      repo &&
+                      effectiveNode?.status === "online" && (
+                        <button
+                          type="button"
+                          className={ui.btn}
+                          style={{ padding: "4px 9px", fontSize: 11.5 }}
+                          onClick={() => {
+                            onOpenChange(false);
+                            onLinkLocalFolder(repo);
+                          }}
+                        >
+                          <FolderPlus size={11.5} />
+                          Link local folder
+                        </button>
+                      )}
+                  </div>
+                )}
+            </div>
+          )}
+
+          {effectiveMountMode === "direct" ? (
+            <div className={ws.mountModeFooter}>
+              <BranchFetchSwitch
+                checked={effectiveFetch}
+                onChange={(next) =>
+                  onUpdateOverride({
+                    ...override,
+                    mountMode: "direct",
+                    fetchRemote: next,
+                  })
+                }
+                label="Fetch latest remote refs before mounting"
+              />
+            </div>
+          ) : placement !== "other_machine_only" ? (
+            <div className={ws.mountBranchWrap}>
               <BranchPickerPanel
                 repoRef={repo?.id ?? slug}
                 repoLabel={slug}
@@ -446,10 +510,10 @@ function StagedRepoChip({
                 }}
                 onClose={() => onOpenChange(false)}
               />
-            </AdaptiveOverlay.Content>
-          </AdaptiveOverlay.Root>
-        </>
-      )}
+            </div>
+          ) : null}
+        </AdaptiveOverlay.Content>
+      </AdaptiveOverlay.Root>
 
       <button
         type="button"
@@ -646,10 +710,13 @@ export function ChatComposer({
   const [nodePickerOpen, setNodePickerOpen] = useState(false);
   const [reconnectingNode, setReconnectingNode] = useState(false);
   const [pendingSwitchRepo, setPendingSwitchRepo] = useState<{
-    repoSlug: string;
+    repo: RepoWithLocations;
     ownerNodeId: string;
     ownerNodeName: string;
+    canCloneRemote: boolean;
   } | null>(null);
+  const [linkTargetRepo, setLinkTargetRepo] = useState<RepoWithLocations | null>(null);
+  const [confirmedRemoteRepos, setConfirmedRemoteRepos] = useState<Record<string, true>>({});
   const [savePresetOpen, setSavePresetOpen] = useState(false);
   const [savePresetName, setSavePresetName] = useState("");
   const [savePresetUseFor, setSavePresetUseFor] = useState("");
@@ -2181,18 +2248,28 @@ export function ChatComposer({
             r.summary.toLowerCase().includes(q),
         )
         .map((r) => {
-          const info = classifyRepoForMachine(r, effectiveNodeId, nodes);
+          const placement = classifyRepoPlacement(r, effectiveNodeId, nodes);
           const availabilityOrder =
-            info.availability === "local" ? 0 : info.availability === "remote_clone" ? 1 : 2;
+            placement.placement === "local_checkout"
+              ? 0
+              : placement.placement === "bare_pool_cached"
+                ? 1
+                : placement.placement === "remote_unprovisioned"
+                  ? 2
+                  : 3;
           const locationNote =
             nodes.length >= 2 && effectiveNode
-              ? info.availability === "local"
+              ? placement.placement === "local_checkout"
                 ? `On ${effectiveNode.name}`
-                : info.availability === "remote_clone"
-                  ? "Clone remote"
-                  : info.localNodes[0]
-                    ? `Only on ${info.localNodes[0].name}`
-                    : "repo"
+                : placement.placement === "bare_pool_cached"
+                  ? `Cached on ${effectiveNode.name}`
+                  : placement.placement === "remote_unprovisioned"
+                    ? placement.primaryOwnerNode
+                      ? `On ${placement.primaryOwnerNode.name}`
+                      : "Remote"
+                    : placement.primaryOwnerNode
+                      ? `Only on ${placement.primaryOwnerNode.name}`
+                      : "repo"
               : "repo";
           return {
             order: availabilityOrder,
@@ -2463,6 +2540,20 @@ export function ChatComposer({
 
     if (candidate.kind === "repo" && candidate.repoSlugs) {
       if (mode === "draft") {
+        if (candidate.repoSlugs.length === 1 && candidate.repoSlugs[0]) {
+          const matchedRepo = repos.find((r) => r.slug === candidate.repoSlugs?.[0]);
+          const autoNode = resolveAutoFollowNodeForRepo({
+            selectedNodeId,
+            effectiveNodeId,
+            selectedRepos,
+            repo: matchedRepo,
+            nodes,
+          });
+          if (autoNode && matchedRepo) {
+            handleSelectTargetNode(autoNode.id);
+            toast.info(`Switched machine to ${autoNode.name} for @${matchedRepo.slug}`);
+          }
+        }
         addInitialRepos(candidate.repoSlugs, { fromMention: true });
       } else if (mode === "reply") {
         const mountedSlugs = new Set(mountedRepos.map((m) => m.mountSlug));
@@ -2538,7 +2629,6 @@ export function ChatComposer({
       return;
     }
 
-    const nodeSupportsDirect = nodeHasCapability(effectiveNode, "mounts.direct.v1");
     const payload: ChatComposerSubmitPayload = {
       prompt: trimmed,
       attachmentIds: readyAttachmentIds,
@@ -2554,11 +2644,17 @@ export function ChatComposer({
       initialRepos: selectedRepos.map((slug) => {
         const override = selectedRepoBases[slug];
         const repo = repos.find((r) => r.slug === slug);
-        const isLocalOnTarget = repo
-          ? classifyRepoForMachine(repo, effectiveNodeId, nodes).availability === "local"
-          : false;
+        const policy = resolveRepoMountPolicy({
+          repo,
+          targetNode: effectiveNode,
+          targetNodeId: effectiveNodeId,
+          nodes,
+          tasks,
+          defaultMountMode: settings.defaultMountMode,
+          override,
+        });
         const sanitizedMountMode: MountMode | undefined =
-          override?.mountMode === "direct" && (!isLocalOnTarget || !nodeSupportsDirect)
+          override?.mountMode === "direct" && !policy.canEverUseDirect
             ? undefined
             : override?.mountMode;
         if (
@@ -2740,8 +2836,8 @@ export function ChatComposer({
     [repos, normalizedRepoSearch],
   );
 
-  const groupedReposForPicker = useMemo(
-    () => groupReposForMachine(filteredReposForPicker, effectiveNodeId, nodes),
+  const isolatedReposForPicker = useMemo(
+    () => groupReposForMachineIsolation(filteredReposForPicker, effectiveNodeId, nodes),
     [filteredReposForPicker, effectiveNodeId, nodes],
   );
 
@@ -2756,17 +2852,61 @@ export function ChatComposer({
     for (const slug of selectedRepos) {
       const repo = repos.find((r) => r.slug === slug);
       if (!repo) continue;
-      const info = classifyRepoForMachine(repo, effectiveNodeId, nodes);
-      if (info.availability === "other_local_only" && info.localNodes[0]) {
+      const placement = classifyRepoPlacement(repo, effectiveNodeId, nodes);
+      if (placement.placement === "other_machine_only" && placement.primaryOwnerNode) {
         out.push({
           slug,
-          ownerNodeId: info.localNodes[0].id,
-          ownerNodeName: info.localNodes[0].name,
+          ownerNodeId: placement.primaryOwnerNode.id,
+          ownerNodeName: placement.primaryOwnerNode.name,
         });
       }
     }
     return out;
   }, [mode, nodes, effectiveNodeId, selectedRepos, repos]);
+
+  const unprovisionedCrossMachineRepos = useMemo(() => {
+    if (mode !== "draft" || nodes.length < 2 || !effectiveNodeId) return [];
+    const out: Array<{
+      repo: RepoWithLocations;
+      slug: string;
+      ownerNodeId: string;
+      ownerNodeName: string;
+    }> = [];
+    for (const slug of selectedRepos) {
+      if (confirmedRemoteRepos[`${effectiveNodeId}:${slug}`]) continue;
+      const repo = repos.find((r) => r.slug === slug);
+      if (!repo) continue;
+      const placement = classifyRepoPlacement(repo, effectiveNodeId, nodes);
+      if (placement.placement === "remote_unprovisioned" && placement.primaryOwnerNode) {
+        out.push({
+          repo,
+          slug,
+          ownerNodeId: placement.primaryOwnerNode.id,
+          ownerNodeName: placement.primaryOwnerNode.name,
+        });
+      }
+    }
+    return out;
+  }, [mode, nodes, effectiveNodeId, selectedRepos, repos, confirmedRemoteRepos]);
+
+  function confirmRemoteReposForCurrentNode(slugs: string[]) {
+    if (!effectiveNodeId || slugs.length === 0) return;
+    setConfirmedRemoteRepos((prev) => {
+      const next = { ...prev };
+      for (const slug of slugs) {
+        next[`${effectiveNodeId}:${slug}`] = true;
+      }
+      return next;
+    });
+  }
+
+  function openLinkRepoDialog(repo: RepoWithLocations) {
+    setRepoPickerOpen(false);
+    setPendingSwitchRepo(null);
+    setOpenBranchPickerSlug(null);
+    setLinkTargetRepo(repo);
+    setAddRepoDialogOpen(true);
+  }
 
   const effectiveNodeLocalRepoCount = useMemo(
     () => (effectiveNodeId ? getNodeLocalRepoCount(effectiveNodeId, repos) : 0),
@@ -3437,6 +3577,74 @@ export function ChatComposer({
             );
           })()}
 
+        {incompatibleStagedRepos.length === 0 &&
+          unprovisionedCrossMachineRepos.length > 0 &&
+          effectiveNode &&
+          (() => {
+            const first = unprovisionedCrossMachineRepos[0];
+            if (!first) return null;
+            const uniqueOwners = new Set(
+              unprovisionedCrossMachineRepos.map((item) => item.ownerNodeId),
+            );
+            const sameOwner = uniqueOwners.size === 1;
+            const isSingle = unprovisionedCrossMachineRepos.length === 1;
+            return (
+              <div className={styles.composerBanner}>
+                <span style={{ fontSize: 12 }}>
+                  {isSingle ? (
+                    <>
+                      <span className="mono">{first.slug}</span> isn&apos;t on{" "}
+                      <strong>{effectiveNode.name}</strong> locally. It will clone from remote as a
+                      worktree.
+                    </>
+                  ) : (
+                    <>
+                      {unprovisionedCrossMachineRepos.length} repositories aren&apos;t on{" "}
+                      <strong>{effectiveNode.name}</strong> locally. They will clone from remote as
+                      worktrees.
+                    </>
+                  )}
+                </span>
+                <span className={ui.row} style={{ gap: 6, flexWrap: "wrap" }}>
+                  {sameOwner && (
+                    <button
+                      type="button"
+                      className={ui.btn}
+                      style={{ padding: "3px 9px", fontSize: 11.5 }}
+                      onClick={() => handleSelectTargetNode(first.ownerNodeId)}
+                    >
+                      Switch to {first.ownerNodeName}
+                    </button>
+                  )}
+                  {isSingle && effectiveNode.status === "online" && (
+                    <button
+                      type="button"
+                      className={ui.btn}
+                      style={{ padding: "3px 9px", fontSize: 11.5 }}
+                      onClick={() => openLinkRepoDialog(first.repo)}
+                    >
+                      Link local folder
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={`${ui.btn} ${ui.btnGhost}`}
+                    style={{ padding: "3px 6px", fontSize: 11.5 }}
+                    aria-label="Continue with remote worktree"
+                    title="Continue with remote worktree"
+                    onClick={() =>
+                      confirmRemoteReposForCurrentNode(
+                        unprovisionedCrossMachineRepos.map((item) => item.slug),
+                      )
+                    }
+                  >
+                    <X size={12} />
+                  </button>
+                </span>
+              </div>
+            );
+          })()}
+
         {isProviderLocked && enabledProviders.length > 0 && (
           <div className={styles.composerBanner}>
             <span>
@@ -3536,6 +3744,8 @@ export function ChatComposer({
                 }}
                 onOpenTask={selectTask}
                 onRefreshTasks={refreshTasks}
+                onSwitchNode={handleSelectTargetNode}
+                onLinkLocalFolder={openLinkRepoDialog}
               />
             ))}
 
@@ -4196,22 +4406,25 @@ export function ChatComposer({
                     ) : nodes.length >= 2 && effectiveNode ? (
                       <>
                         {!normalizedRepoSearch &&
-                          groupedReposForPicker.local.length === 0 &&
-                          groupedReposForPicker.remoteClone.length === 0 && (
+                          isolatedReposForPicker.readyOnMachine.length === 0 &&
+                          isolatedReposForPicker.remoteOnly.length === 0 && (
                             <div className={ws.repoPickerNote}>
-                              No repositories are available on <strong>{effectiveNode.name}</strong>{" "}
-                              yet. Add one below or pick a repository from another machine to
-                              switch.
+                              No repositories are linked on <strong>{effectiveNode.name}</strong>{" "}
+                              yet. Add a local folder below or pick a repository from another
+                              machine.
                             </div>
                           )}
-                        {groupedReposForPicker.local.length > 0 && (
+                        {isolatedReposForPicker.readyOnMachine.length > 0 && (
                           <>
                             <div className={ws.repoPickerSection}>
                               <span>On {effectiveNode.name}</span>
-                              <span className="mono">{groupedReposForPicker.local.length}</span>
+                              <span className="mono">
+                                {isolatedReposForPicker.readyOnMachine.length}
+                              </span>
                             </div>
-                            {groupedReposForPicker.local.map((r) => {
+                            {isolatedReposForPicker.readyOnMachine.map(({ repo: r, placement }) => {
                               const checked = selectedRepos.includes(r.slug);
+                              const isBareCached = placement === "bare_pool_cached";
                               return (
                                 <button
                                   key={r.id}
@@ -4226,7 +4439,7 @@ export function ChatComposer({
                                   <span className={ws.repoPickerItemLeading}>
                                     <span
                                       className={ws.repoAvailDot}
-                                      data-kind="local"
+                                      data-kind={isBareCached ? "remote" : "local"}
                                       aria-hidden="true"
                                     />
                                     <span className={ws.repoPickerItemText}>
@@ -4238,22 +4451,29 @@ export function ChatComposer({
                                       )}
                                     </span>
                                   </span>
-                                  {checked && <Check size={13} color="var(--accent-interactive)" />}
+                                  <span className={ws.repoPickerRight}>
+                                    {!checked && isBareCached && (
+                                      <span className={ws.repoAvailHint}>Remote mirror</span>
+                                    )}
+                                    {checked && (
+                                      <Check size={13} color="var(--accent-interactive)" />
+                                    )}
+                                  </span>
                                 </button>
                               );
                             })}
                           </>
                         )}
 
-                        {groupedReposForPicker.remoteClone.length > 0 && (
+                        {isolatedReposForPicker.remoteOnly.length > 0 && (
                           <>
                             <div className={ws.repoPickerSection}>
-                              <span>Remote clone on {effectiveNode.name}</span>
+                              <span>Remote repositories</span>
                               <span className="mono">
-                                {groupedReposForPicker.remoteClone.length}
+                                {isolatedReposForPicker.remoteOnly.length}
                               </span>
                             </div>
-                            {groupedReposForPicker.remoteClone.map((r) => {
+                            {isolatedReposForPicker.remoteOnly.map((r) => {
                               const checked = selectedRepos.includes(r.slug);
                               return (
                                 <button
@@ -4295,16 +4515,16 @@ export function ChatComposer({
                           </>
                         )}
 
-                        {groupedReposForPicker.otherLocalOnly.length > 0 && (
+                        {isolatedReposForPicker.onOtherMachines.length > 0 && (
                           <>
                             <div className={ws.repoPickerSection}>
-                              <span>Only on other machines</span>
+                              <span>On other machines</span>
                               <span className="mono">
-                                {groupedReposForPicker.otherLocalOnly.length}
+                                {isolatedReposForPicker.onOtherMachines.length}
                               </span>
                             </div>
-                            {groupedReposForPicker.otherLocalOnly.map(
-                              ({ repo: r, ownerNodeId, ownerNodeName }) => {
+                            {isolatedReposForPicker.onOtherMachines.map(
+                              ({ repo: r, ownerNodeId, ownerNodeName, canCloneRemote }) => {
                                 const checked = selectedRepos.includes(r.slug);
                                 return (
                                   <button
@@ -4318,9 +4538,10 @@ export function ChatComposer({
                                         setPendingSwitchRepo(null);
                                       } else {
                                         setPendingSwitchRepo({
-                                          repoSlug: r.slug,
+                                          repo: r,
                                           ownerNodeId,
                                           ownerNodeName,
+                                          canCloneRemote,
                                         });
                                       }
                                     }}
@@ -4328,7 +4549,7 @@ export function ChatComposer({
                                     <span className={ws.repoPickerItemLeading}>
                                       <span
                                         className={ws.repoAvailDot}
-                                        data-kind="other"
+                                        data-kind={canCloneRemote ? "remote" : "other"}
                                         aria-hidden="true"
                                       />
                                       <span className={ws.repoPickerItemText}>
@@ -4382,33 +4603,74 @@ export function ChatComposer({
                       </>
                     )}
 
-                    {pendingSwitchRepo && (
+                    {pendingSwitchRepo && effectiveNode && (
                       <div className={ws.repoSwitchConfirm}>
-                        <div className={ws.repoSwitchConfirmText}>
-                          <span className="mono">{pendingSwitchRepo.repoSlug}</span> is only
-                          available on <strong>{pendingSwitchRepo.ownerNodeName}</strong>. Switch
-                          machine to attach it?
+                        <div className={ws.repoSwitchConfirmHead}>
+                          <div className={ws.repoSwitchConfirmText}>
+                            {pendingSwitchRepo.canCloneRemote ? (
+                              <>
+                                <span className="mono">{pendingSwitchRepo.repo.slug}</span> is
+                                checked out on <strong>{pendingSwitchRepo.ownerNodeName}</strong>,
+                                not locally on <strong>{effectiveNode.name}</strong>.
+                              </>
+                            ) : (
+                              <>
+                                <span className="mono">{pendingSwitchRepo.repo.slug}</span> is only
+                                available on <strong>{pendingSwitchRepo.ownerNodeName}</strong>.
+                                Switch machine to attach it?
+                              </>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            className={ws.repoSwitchConfirmClose}
+                            aria-label="Close"
+                            onClick={() => setPendingSwitchRepo(null)}
+                          >
+                            <X size={12} />
+                          </button>
                         </div>
                         <div className={ws.repoSwitchConfirmActions}>
                           <button
                             type="button"
-                            className={`${ui.btn} ${ui.btnGhost}`}
-                            style={{ padding: "3px 8px", fontSize: 11.5 }}
-                            onClick={() => setPendingSwitchRepo(null)}
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            type="button"
                             className={`${ui.btn} ${ui.btnPrimary}`}
-                            style={{ padding: "3px 9px", fontSize: 11.5 }}
+                            style={{ padding: "5px 10px", fontSize: 11.5, width: "100%" }}
                             onClick={() => {
                               handleSelectTargetNode(pendingSwitchRepo.ownerNodeId);
-                              addInitialRepos([pendingSwitchRepo.repoSlug]);
+                              addInitialRepos([pendingSwitchRepo.repo.slug]);
                             }}
                           >
-                            Switch &amp; attach
+                            Switch to {pendingSwitchRepo.ownerNodeName}
                           </button>
+                          {(pendingSwitchRepo.canCloneRemote ||
+                            effectiveNode.status === "online") && (
+                            <div className={ws.repoSwitchConfirmSecondary}>
+                              {pendingSwitchRepo.canCloneRemote && (
+                                <button
+                                  type="button"
+                                  className={ui.btn}
+                                  style={{ padding: "4px 9px", fontSize: 11.5, flex: 1 }}
+                                  onClick={() => {
+                                    confirmRemoteReposForCurrentNode([pendingSwitchRepo.repo.slug]);
+                                    addInitialRepos([pendingSwitchRepo.repo.slug]);
+                                    setPendingSwitchRepo(null);
+                                  }}
+                                >
+                                  Clone on {effectiveNode.name}
+                                </button>
+                              )}
+                              {effectiveNode.status === "online" && (
+                                <button
+                                  type="button"
+                                  className={ui.btn}
+                                  style={{ padding: "4px 9px", fontSize: 11.5, flex: 1 }}
+                                  onClick={() => openLinkRepoDialog(pendingSwitchRepo.repo)}
+                                >
+                                  Link local folder
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </div>
                     )}
@@ -4639,10 +4901,18 @@ export function ChatComposer({
       {mode === "draft" && (
         <AddRepoDialog
           open={addRepoDialogOpen}
-          onOpenChange={setAddRepoDialogOpen}
+          onOpenChange={(nextOpen) => {
+            setAddRepoDialogOpen(nextOpen);
+            if (!nextOpen) setLinkTargetRepo(null);
+          }}
           defaultNodeId={effectiveNodeId}
-          onAdded={(repo, _message, addedNodeId) => {
-            if (
+          linkRepo={linkTargetRepo}
+          onAdded={(repo, message, addedNodeId) => {
+            const wasLinking = Boolean(linkTargetRepo);
+            setLinkTargetRepo(null);
+            if (wasLinking) {
+              toast.success(message);
+            } else if (
               addedNodeId &&
               addedNodeId !== effectiveNodeId &&
               selectedRepos.length === 0 &&

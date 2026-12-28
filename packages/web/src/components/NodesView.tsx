@@ -9,6 +9,7 @@ import {
   Check,
   Cpu,
   Globe,
+  KeyRound,
   Network,
   PauseCircle,
   Pencil,
@@ -20,6 +21,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
+import { getNodeLocalRepoCount } from "../lib/machines.js";
 import { useVaelStore } from "../store/vael-store.js";
 import layout from "../styles/layout.module.css";
 import styles from "../styles/machines.module.css";
@@ -75,6 +77,7 @@ function proxyDetailSummary(node: NodeRecord): string | null {
 
 export function NodesView() {
   const nodes = useVaelStore((s) => s.nodes);
+  const repos = useVaelStore((s) => s.repos);
   const refreshNodes = useVaelStore((s) => s.refreshNodes);
   const systemUpdate = useVaelStore((s) => s.systemUpdate);
   const serverVersion = useVaelStore((s) => s.serverVersion);
@@ -84,6 +87,7 @@ export function NodesView() {
 
   const [connectOpen, setConnectOpen] = useState(false);
   const [connectTab, setConnectTab] = useState<ConnectDialogTab>("direct");
+  const [repairNode, setRepairNode] = useState<NodeRecord | null>(null);
   const [busyAction, setBusyAction] = useState<{
     nodeId: string;
     action: "update" | "reconnect" | "drain" | "remove";
@@ -125,7 +129,14 @@ export function NodesView() {
   );
 
   function openConnect(tab: ConnectDialogTab) {
+    setRepairNode(null);
     setConnectTab(tab);
+    setConnectOpen(true);
+  }
+
+  function openRepair(node: NodeRecord) {
+    setRepairNode(node);
+    setConnectTab(node.connectionMode === "node_outbound" ? "nat" : "direct");
     setConnectOpen(true);
   }
 
@@ -468,17 +479,30 @@ export function NodesView() {
                 {node.lastError && node.status !== "online" && (
                   <div className={styles.diagnostic}>
                     <span className={styles.diagnosticText}>{node.lastError}</span>
-                    {isDirect && (
-                      <button
-                        type="button"
-                        className={ui.btn}
-                        disabled={isBusy}
-                        onClick={() => void handleReconnect(node.id)}
-                      >
-                        <RefreshCw size={12} />
-                        Retry now
-                      </button>
-                    )}
+                    <div className={ui.row} style={{ gap: 6 }}>
+                      {!isLocal && (
+                        <button
+                          type="button"
+                          className={ui.btn}
+                          disabled={isBusy}
+                          onClick={() => openRepair(node)}
+                        >
+                          <KeyRound size={12} />
+                          Re-pair
+                        </button>
+                      )}
+                      {isDirect && (
+                        <button
+                          type="button"
+                          className={ui.btn}
+                          disabled={isBusy}
+                          onClick={() => void handleReconnect(node.id)}
+                        >
+                          <RefreshCw size={12} />
+                          Retry now
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -772,33 +796,52 @@ export function NodesView() {
                   </div>
                 )}
 
-                {isConfirmingRemove && (
-                  <div className={styles.inlineConfirm}>
-                    <span className={styles.inlineConfirmCopy}>
-                      Unpairing <strong>{node.name}</strong> revokes its credentials immediately.
-                      Past task history stays intact, and you can pair this machine again later.
-                    </span>
-                    <div className={ui.row}>
-                      <button
-                        type="button"
-                        className={ui.btn}
-                        disabled={isBusy}
-                        onClick={() => setConfirmRemoveId(null)}
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        className={`${ui.btn} ${ui.btnDanger}`}
-                        disabled={isBusy}
-                        onClick={() => void handleRemove(node.id)}
-                      >
-                        <Trash2 size={12} />
-                        {busyKind === "remove" ? "Unpairing..." : "Confirm unpair"}
-                      </button>
-                    </div>
-                  </div>
-                )}
+                {isConfirmingRemove &&
+                  (() => {
+                    const localRepoCount = getNodeLocalRepoCount(node.id, repos);
+                    return (
+                      <div className={styles.inlineConfirm}>
+                        <span className={styles.inlineConfirmCopy}>
+                          Unpairing <strong>{node.name}</strong> revokes its credentials
+                          {localRepoCount > 0
+                            ? ` and clears ${localRepoCount} local repo ${localRepoCount === 1 ? "binding" : "bindings"} on this machine`
+                            : ""}
+                          . Task history stays intact.
+                        </span>
+                        <div className={ui.row}>
+                          <button
+                            type="button"
+                            className={ui.btn}
+                            disabled={isBusy}
+                            onClick={() => {
+                              setConfirmRemoveId(null);
+                              openRepair(node);
+                            }}
+                          >
+                            <KeyRound size={12} />
+                            Re-pair instead
+                          </button>
+                          <button
+                            type="button"
+                            className={`${ui.btn} ${ui.btnDanger}`}
+                            disabled={isBusy}
+                            onClick={() => void handleRemove(node.id)}
+                          >
+                            <Trash2 size={12} />
+                            {busyKind === "remove" ? "Unpairing..." : "Confirm unpair"}
+                          </button>
+                          <button
+                            type="button"
+                            className={`${ui.btn} ${ui.btnGhost}`}
+                            disabled={isBusy}
+                            onClick={() => setConfirmRemoveId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
               </div>
             );
           })}
@@ -847,8 +890,13 @@ export function NodesView() {
       <ConnectMachineDialog
         open={connectOpen}
         initialTab={connectTab}
-        onOpenChange={setConnectOpen}
+        repairNode={repairNode}
+        onOpenChange={(nextOpen) => {
+          setConnectOpen(nextOpen);
+          if (!nextOpen) setRepairNode(null);
+        }}
         onConnected={() => {
+          setRepairNode(null);
           void refreshNodes();
         }}
       />

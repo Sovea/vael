@@ -76,11 +76,13 @@ export function AddRepoDialog({
   open,
   onOpenChange,
   defaultNodeId,
+  linkRepo = null,
   onAdded,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   defaultNodeId?: string | null;
+  linkRepo?: RepoWithLocations | null;
   onAdded?: (repo: RepoWithLocations, message: string, nodeId?: string) => void;
 }) {
   const nodes = useVaelStore((s) => s.nodes);
@@ -132,6 +134,7 @@ export function AddRepoDialog({
     if (!justOpened) return;
 
     setError(null);
+    setMode("local");
     const requestedNode = defaultNodeId ? nodes.find((n) => n.id === defaultNodeId) : undefined;
     const preferredOnline =
       requestedNode && requestedNode.status === "online"
@@ -151,9 +154,13 @@ export function AddRepoDialog({
     const saved = getSavedBrowseDir(preferredOnline, preferredOnline === defaultOnlineNodeId);
     setInitialBrowseDir(saved);
     setCurrentDir(null);
+    setCloneUrl(linkRepo?.remoteUrl ?? "");
+    setCloneFolderName("");
+    setCloneFolderEdited(false);
+    setShowCloneBrowser(false);
     setCloneParentDir(saved);
     setCreateParentDir(saved);
-  }, [open, defaultNodeId, defaultOnlineNodeId, nodes, onlineNodes]);
+  }, [open, defaultNodeId, defaultOnlineNodeId, linkRepo, nodes, onlineNodes]);
 
   // Recover cleanly if the currently chosen machine goes offline while the dialog stays open
   useEffect(() => {
@@ -206,6 +213,7 @@ export function AddRepoDialog({
     setError(null);
     try {
       const { repo } = await vaelApi.registerRepo({
+        repoId: linkRepo?.id,
         localPath: localPath.trim(),
         nodeId: targetNodeId,
       });
@@ -216,7 +224,13 @@ export function AddRepoDialog({
         repo.name && repo.name.toLowerCase() !== repo.slug.toLowerCase()
           ? `${repo.name} (${repo.slug} · ${repo.defaultBranch})`
           : `${repo.slug} (${repo.defaultBranch})`;
-      onAdded?.(repo, `Added repository ${label}.`, targetNodeId);
+      onAdded?.(
+        repo,
+        linkRepo
+          ? `Linked local folder for ${repo.slug} on ${selectedTargetNode?.name ?? "target machine"}.`
+          : `Added repository ${label}.`,
+        targetNodeId,
+      );
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -294,9 +308,13 @@ export function AddRepoDialog({
         >
           <div className={ui.rowBetween} style={{ flexWrap: "nowrap", alignItems: "flex-start" }}>
             <div style={{ flex: 1, minWidth: 0 }}>
-              <Dialog.Title className={ui.dialogTitle}>Add repository</Dialog.Title>
+              <Dialog.Title className={ui.dialogTitle}>
+                {linkRepo ? `Link local folder for ${linkRepo.slug}` : "Add repository"}
+              </Dialog.Title>
               <Dialog.Description className={ui.dialogDesc}>
-                Add a local Git repository, clone one, or create a new one.
+                {linkRepo
+                  ? `Select an existing Git checkout on ${selectedTargetNode?.name ?? "this machine"} to enable local directory mounts${linkRepo.remoteUrl ? ", or clone it locally." : "."}`
+                  : "Add a local Git repository, clone one, or create a new one."}
               </Dialog.Description>
             </div>
             <Dialog.Close
@@ -371,14 +389,18 @@ export function AddRepoDialog({
                 <FolderOpen size={13} style={{ marginRight: 6, verticalAlign: "-2px" }} />
                 Local folder
               </Tabs.Tab>
-              <Tabs.Tab value="clone" className={ui.tabTrigger}>
-                <GitBranch size={13} style={{ marginRight: 6, verticalAlign: "-2px" }} />
-                Clone URL
-              </Tabs.Tab>
-              <Tabs.Tab value="create" className={ui.tabTrigger}>
-                <FolderPlus size={13} style={{ marginRight: 6, verticalAlign: "-2px" }} />
-                Create new
-              </Tabs.Tab>
+              {(!linkRepo || Boolean(linkRepo.remoteUrl)) && (
+                <Tabs.Tab value="clone" className={ui.tabTrigger}>
+                  <GitBranch size={13} style={{ marginRight: 6, verticalAlign: "-2px" }} />
+                  Clone URL
+                </Tabs.Tab>
+              )}
+              {!linkRepo && (
+                <Tabs.Tab value="create" className={ui.tabTrigger}>
+                  <FolderPlus size={13} style={{ marginRight: 6, verticalAlign: "-2px" }} />
+                  Create new
+                </Tabs.Tab>
+              )}
             </Tabs.List>
 
             <Tabs.Panel
@@ -419,7 +441,7 @@ export function AddRepoDialog({
                 key={targetNodeId ?? "default"}
                 nodeId={targetNodeId}
                 initialPath={initialBrowseDir || undefined}
-                quickSelectLabel="Add"
+                quickSelectLabel={linkRepo ? "Link" : "Add"}
                 quickSelectGitOnly={true}
                 onDirectoryLoaded={(res) => {
                   setCurrentDir(res);
@@ -469,10 +491,14 @@ export function AddRepoDialog({
                 >
                   <FolderGit2 size={13} />
                   {busy
-                    ? "Adding..."
+                    ? linkRepo
+                      ? "Linking..."
+                      : "Adding..."
                     : currentDir
-                      ? `Add "${getBasename(currentDir.currentPath)}"`
-                      : "Add folder"}
+                      ? `${linkRepo ? "Link" : "Add"} "${getBasename(currentDir.currentPath)}"`
+                      : linkRepo
+                        ? "Link folder"
+                        : "Add folder"}
                 </button>
               </div>
             </Tabs.Panel>

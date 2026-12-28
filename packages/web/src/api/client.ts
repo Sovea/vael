@@ -993,6 +993,7 @@ export const vaelApi = {
   browseDirectory: (input?: { nodeId?: string; path?: string; showHidden?: boolean }) =>
     apiFetch<BrowseDirectoryResult>("POST", "/api/fs/browse", input ?? {}),
   registerRepo: (input: {
+    repoId?: string;
     localPath?: string;
     remoteUrl?: string;
     slug?: string;

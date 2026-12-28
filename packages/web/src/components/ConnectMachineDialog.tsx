@@ -69,11 +69,13 @@ function transportBadgeLabel(kind: ProbeNodeEndpointResult["transportKind"]): st
 export function ConnectMachineDialog({
   open,
   initialTab = "direct",
+  repairNode = null,
   onOpenChange,
   onConnected,
 }: {
   open: boolean;
   initialTab?: ConnectDialogTab;
+  repairNode?: NodeRecord | null;
   onOpenChange: (open: boolean) => void;
   onConnected: (node: NodeRecord) => void;
 }) {
@@ -155,11 +157,28 @@ export function ConnectMachineDialog({
 
   useEffect(() => {
     if (!open) return;
-    setTab(initialTab);
+    const nextTab: ConnectDialogTab = repairNode
+      ? repairNode.connectionMode === "node_outbound"
+        ? "nat"
+        : "direct"
+      : initialTab;
+    setTab(nextTab);
     setDirectError(null);
     setNatError(null);
     setShowScanner(false);
     setJoinedNode(null);
+    if (repairNode) {
+      setSmartInput("");
+      setPairingCode("");
+      if (repairNode.connectionMode === "hub_outbound" && repairNode.endpointUrl) {
+        setSelectedUrl(repairNode.endpointUrl);
+        setCandidateUrls([repairNode.endpointUrl]);
+        setShowManual(true);
+      }
+      setAlias(repairNode.name);
+      setTagsText(repairNode.tags.join(", "));
+      setSshHost(repairNode.sshHost ?? "");
+    }
 
     let cancelled = false;
     void vaelApi
@@ -173,7 +192,7 @@ export function ConnectMachineDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, initialTab]);
+  }, [open, initialTab, repairNode]);
 
   // Keep selectedHubOption synced to the best available reachable option
   useEffect(() => {
@@ -408,9 +427,13 @@ export function ConnectMachineDialog({
         <Dialog.Popup className={ui.dialogPopup}>
           <div className={styles.dialogHeader}>
             <div>
-              <Dialog.Title className={ui.dialogTitle}>Connect machine</Dialog.Title>
+              <Dialog.Title className={ui.dialogTitle}>
+                {repairNode ? `Re-pair ${repairNode.name}` : "Connect machine"}
+              </Dialog.Title>
               <Dialog.Description className={ui.dialogDesc}>
-                Pair a remote workstation with this hub using a one-time code or QR.
+                {repairNode
+                  ? `Refresh credentials for ${repairNode.name} in place without unpairing. Local repository path bindings and task history stay intact.`
+                  : "Pair a remote workstation with this hub using a one-time code or QR."}
               </Dialog.Description>
             </div>
             <button

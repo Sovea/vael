@@ -191,6 +191,10 @@
   border-color: color-mix(in srgb, var(--accent-interactive) 48%, var(--border-subtle));
 }
 
+.stagedChip[data-remote="true"] {
+  border-style: dashed;
+}
+
 .stagedChipSlug {
   display: inline-flex;
   align-items: center;
@@ -201,7 +205,7 @@
 .stagedChipBranchBtn {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   height: 19px;
   padding: 0 6px;
   margin-right: 2px;
@@ -213,7 +217,7 @@
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
-  max-width: 148px;
+  max-width: 176px;
   transition:
     color 120ms var(--ease-out),
     background-color 120ms var(--ease-out);
@@ -826,6 +830,33 @@
   gap: 8px;
 }
 
+.repoSwitchConfirmHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.repoSwitchConfirmClose {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  flex-shrink: 0;
+  margin: -2px -3px 0 0;
+}
+
+.repoSwitchConfirmClose:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
 .repoSwitchConfirmText {
   font-size: 12px;
   line-height: 1.45;
@@ -834,9 +865,15 @@
 
 .repoSwitchConfirmActions {
   display: flex;
-  align-items: center;
-  justify-content: flex-end;
+  flex-direction: column;
   gap: 6px;
+}
+
+.repoSwitchConfirmSecondary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 /* Structured Workspace Mount Event Card in Timeline */
@@ -986,6 +1023,130 @@
   justify-content: flex-end;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+/* Unified Staged Repo Mount Mode + Branch Config Popover */
+.mountConfigPopup {
+  width: 344px;
+  max-width: min(380px, calc(100vw - 24px));
+  max-height: min(460px, calc(100dvh - 110px));
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-popup);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  z-index: 65;
+}
+
+.mountModeSection {
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.mountModeSection:last-child {
+  border-bottom: 0;
+}
+
+.mountModeNote {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.mountModePath {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-rail);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mountModeCallout {
+  padding: 8px 11px;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border-hairline);
+  border-left: 2px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.mountModeCallout:last-child {
+  border-bottom: 0;
+}
+
+.mountModeCallout[data-tone="lock"] {
+  border-left-color: var(--brand-gold);
+}
+
+.mountModeCallout[data-tone="error"] {
+  border-left-color: var(--status-failed);
+}
+
+.mountModeCalloutCard {
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-rail);
+  border-left: 2px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.mountModeCalloutCard[data-tone="lock"] {
+  border-left-color: var(--brand-gold);
+}
+
+.mountModeCalloutCard[data-tone="error"] {
+  border-left-color: var(--status-failed);
+}
+
+.mountModeActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mountModeFooter {
+  padding: 5px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-rail);
+  flex-shrink: 0;
+}
+
+.mountBranchWrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+@media (max-width: 640px) {
+  .mountConfigPopup {
+    width: 100%;
+    max-width: none;
+    max-height: min(76dvh, 520px);
+  }
 }
 
 @media (max-width: 900px) {

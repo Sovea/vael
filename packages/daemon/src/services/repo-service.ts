@@ -245,9 +245,39 @@ export class RepoService extends ControlPlaneService {
     let allocatedSlug!: string;
 
     this.ctx.uow.run(() => {
-      // 1. Identity match: exact (nodeId, normalized localPath) -> same local checkout
+      // 0. Explicit link to an existing logical repo (e.g. binding a local checkout on another machine)
       let existing: typeof repos.$inferSelect | undefined;
-      if (normLocalPath) {
+      if (input.repoId) {
+        const target = this.ctx.db.select().from(repos).where(eq(repos.id, input.repoId)).get();
+        if (!target) {
+          throw new VaelError("NOT_FOUND", `Repository '${input.repoId}' not found`);
+        }
+        if (normLocalPath) {
+          const nodeLocs = this.ctx.db
+            .select()
+            .from(nodeRepos)
+            .where(eq(nodeRepos.nodeId, nodeId))
+            .all();
+          const samePathLoc = nodeLocs.find(
+            (loc) => normalizeLocalPath(loc.localPath) === normLocalPath,
+          );
+          if (samePathLoc && samePathLoc.repoId !== target.id) {
+            const conflictingRepo = this.ctx.db
+              .select({ slug: repos.slug })
+              .from(repos)
+              .where(eq(repos.id, samePathLoc.repoId))
+              .get();
+            throw new VaelError(
+              "CONFLICT",
+              `Local path '${normLocalPath}' is already linked to repository '${conflictingRepo?.slug ?? samePathLoc.repoId}' on this machine.`,
+            );
+          }
+        }
+        existing = target;
+      }
+
+      // 1. Identity match: exact (nodeId, normalized localPath) -> same local checkout
+      if (!existing && normLocalPath) {
         const nodeLocs = this.ctx.db
           .select()
           .from(nodeRepos)
@@ -289,14 +319,20 @@ export class RepoService extends ControlPlaneService {
       if (existing) {
         repoId = existing.id;
         allocatedSlug = existing.slug;
+        const explicitLink = Boolean(input.repoId);
         this.ctx.db
           .update(repos)
           .set({
-            name: input.name?.trim() || existing.name,
-            remoteUrl: normRemote ?? existing.remoteUrl,
-            defaultBranch:
-              input.defaultBranch !== undefined ? input.defaultBranch : existing.defaultBranch,
-            summary: input.summary ?? existing.summary,
+            name: explicitLink ? existing.name : input.name?.trim() || existing.name,
+            remoteUrl: explicitLink
+              ? (existing.remoteUrl ?? normRemote)
+              : (normRemote ?? existing.remoteUrl),
+            defaultBranch: explicitLink
+              ? existing.defaultBranch
+              : input.defaultBranch !== undefined
+                ? input.defaultBranch
+                : existing.defaultBranch,
+            summary: explicitLink ? existing.summary : (input.summary ?? existing.summary),
             envCopyPatterns: input.envCopyPatterns
               ? JSON.stringify(input.envCopyPatterns)
               : existing.envCopyPatterns,

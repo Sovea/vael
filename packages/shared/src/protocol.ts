@@ -138,6 +138,7 @@ export const CreateRepoInputSchema = z.object({
 export type CreateRepoInput = z.infer<typeof CreateRepoInputSchema>;
 
 export const RegisterRepoInputSchema = z.object({
+  repoId: z.string().min(1).optional(),
   name: z.string().min(1).optional(),
   slug: z.string().min(1).optional(),
   localPath: z.string().min(1).optional(),
