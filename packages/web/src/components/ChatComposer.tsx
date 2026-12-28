@@ -4842,16 +4842,7 @@ export function ChatComposer({
                   style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
                 >
                   {isLiveRemoteRun && supportsQueueAndSteer && !isCompact && (
-                    <span
-                      style={{
-                        fontSize: 11,
-                        color: "var(--text-muted)",
-                        whiteSpace: "nowrap",
-                        userSelect: "none",
-                      }}
-                    >
-                      Type to Queue or Steer
-                    </span>
+                    <span className={styles.liveFollowUpHint}>Type to queue or steer</span>
                   )}
                   <button
                     type="button"

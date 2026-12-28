@@ -18,7 +18,7 @@ export function BackupMigrationSettings() {
     >
       <SettingsSection title="Storage & maintenance">
         <SettingsSheet>
-          <StorageMaintenanceSection />
+          <StorageMaintenanceSection highlightedId={highlightedId} />
         </SettingsSheet>
       </SettingsSection>
       <SettingsSection title="Hub handoff & snapshots">

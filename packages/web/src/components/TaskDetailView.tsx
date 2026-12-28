@@ -3431,6 +3431,20 @@ export function TaskDetailView({
                   <span className={ui.row} style={{ gap: 8 }}>
                     <GitFork size={13} /> Continue in new task…
                   </span>
+                  {(() => {
+                    const turnCount = task.runs.filter(
+                      (r) => !r.parentRunId && !isSideRunTrigger(r.triggerKind),
+                    ).length;
+                    if (turnCount < 20) return null;
+                    return (
+                      <span
+                        className="mono"
+                        style={{ fontSize: 11, color: "var(--text-muted)", marginLeft: "auto" }}
+                      >
+                        {turnCount} turns
+                      </span>
+                    );
+                  })()}
                 </button>
                 {settings.utilityModel.mode !== "off" && (
                   <button
@@ -4241,38 +4255,50 @@ export function TaskDetailView({
               </div>
             ) : (
               <>
-                {!editingTurn && undoSendState && undoSendState.taskId === task.id && (
-                  <div className={styles.editingBanner}>
-                    <div className={styles.editingBannerLeft}>
-                      <Undo2 size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
-                      <span className={styles.editingBannerTitle}>Message sent</span>
-                      <span className={styles.editingBannerHint}>
-                        Undo within {undoSendSecondsLeft}s to edit cleanly without leaving a
-                        cancelled turn
+                <AnimatePresence initial={false}>
+                  {!editingTurn && undoSendState && undoSendState.taskId === task.id && (
+                    <m.div
+                      key={`undo-send-${undoSendState.runId}`}
+                      className={styles.undoSendBar}
+                      initial={{ opacity: 0, y: 6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: 4 }}
+                      transition={VAEL_SPRING_SNAPPY}
+                      role="status"
+                      aria-live="polite"
+                    >
+                      <div className={styles.undoSendLeft}>
+                        <Undo2 size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
+                        <span className={styles.undoSendTitle}>Message sent</span>
+                        <span className={`${styles.undoSendCountdown} mono`}>
+                          {undoSendSecondsLeft}s
+                        </span>
+                      </div>
+                      <div className={styles.undoSendActions}>
+                        <button
+                          type="button"
+                          className={styles.undoSendBtn}
+                          disabled={undoingSend}
+                          onClick={() => void handleUndoSend()}
+                        >
+                          {undoingSend ? "Undoing…" : "Undo"}
+                        </button>
+                        <button
+                          type="button"
+                          className={`${ui.btn} ${ui.btnGhost}`}
+                          style={{ padding: "2px 5px" }}
+                          aria-label="Dismiss undo"
+                          onClick={() => setUndoSendState(null)}
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+                      <span className={styles.undoSendTrack} aria-hidden="true">
+                        <span className={styles.undoSendFill} />
                       </span>
-                    </div>
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <button
-                        type="button"
-                        className={`${ui.btn} ${ui.btnPrimary}`}
-                        style={{ fontSize: 11.5, padding: "2px 9px" }}
-                        disabled={undoingSend}
-                        onClick={() => void handleUndoSend()}
-                      >
-                        <Undo2 size={12} /> {undoingSend ? "Undoing…" : "Undo send"}
-                      </button>
-                      <button
-                        type="button"
-                        className={`${ui.btn} ${ui.btnGhost}`}
-                        style={{ fontSize: 11.5, padding: "2px 6px" }}
-                        aria-label="Dismiss undo send"
-                        onClick={() => setUndoSendState(null)}
-                      >
-                        <X size={12} />
-                      </button>
-                    </div>
-                  </div>
-                )}
+                    </m.div>
+                  )}
+                </AnimatePresence>
                 {editingTurn && (
                   <div className={styles.editingBanner}>
                     <div className={styles.editingBannerLeft}>

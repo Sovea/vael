@@ -29,7 +29,7 @@ import { useVaelStore } from "../../store/vael-store.js";
 import generalStyles from "../../styles/general.module.css";
 import styles from "../../styles/settings-shell.module.css";
 import ui from "../../styles/ui.module.css";
-import { Button } from "../../ui/index.js";
+import { AlertDialog, Button } from "../../ui/index.js";
 import {
   SettingsPage,
   SettingsRowStack,
@@ -82,6 +82,7 @@ export function SystemSecuritySettings() {
   const [updatingServer, setUpdatingServer] = useState(false);
   const [drainStatus, setDrainStatus] = useState<HubDrainStatus | null>(null);
   const [drainBusy, setDrainBusy] = useState(false);
+  const [confirmRestartOpen, setConfirmRestartOpen] = useState(false);
   const [updateNotice, setUpdateNotice] = useState<{
     kind: "ok" | "error" | "info";
     text: string;
@@ -128,6 +129,14 @@ export function SystemSecuritySettings() {
       void refreshSystemUpdate();
     }
   }, [loadTlsStatus, loadDrainStatus, refreshSystemUpdate, systemUpdate]);
+
+  useEffect(() => {
+    if (!drainStatus?.draining) return;
+    const timer = window.setInterval(() => {
+      void loadDrainStatus();
+    }, 2_500);
+    return () => window.clearInterval(timer);
+  }, [drainStatus?.draining, loadDrainStatus]);
 
   const fleetVersionSummary = useMemo(() => {
     const current = systemUpdate?.currentVersion ?? serverVersion;
@@ -219,17 +228,18 @@ export function SystemSecuritySettings() {
     try {
       const { drain } = await vaelApi.scheduleHubDrainRestart({ waitForIdle: true });
       setDrainStatus(drain);
+      setConfirmRestartOpen(false);
       setUpdateNotice({
         kind: "info",
         text:
           drain.activeRuns > 0
-            ? `Restart scheduled: draining ${drain.activeRuns} active run(s) before restarting server.`
+            ? `Restart scheduled — waiting for ${drain.activeRuns} active run${drain.activeRuns === 1 ? "" : "s"} to finish.`
             : "Server is idle and restarting now…",
       });
     } catch (err) {
       setUpdateNotice({
         kind: "error",
-        text: err instanceof Error ? err.message : "Failed to schedule server restart.",
+        text: err instanceof Error ? err.message : "Could not schedule server restart.",
       });
     } finally {
       setDrainBusy(false);
@@ -431,7 +441,10 @@ export function SystemSecuritySettings() {
                   variant="default"
                   size="sm"
                   disabled={drainBusy || updatingServer}
-                  onClick={() => void handleScheduleRestart()}
+                  onClick={() => {
+                    void loadDrainStatus();
+                    setConfirmRestartOpen(true);
+                  }}
                   title="Stop accepting new runs and restart cleanly once all active turns finish"
                 >
                   <Power size={13} />
@@ -777,6 +790,22 @@ export function SystemSecuritySettings() {
           </SettingsRowStack>
         </SettingsSheet>
       </SettingsSection>
+      <AlertDialog
+        open={confirmRestartOpen}
+        onOpenChange={(next) => {
+          if (!drainBusy) setConfirmRestartOpen(next);
+        }}
+        title="Restart server when idle?"
+        description={
+          (drainStatus?.activeRuns ?? 0) > 0
+            ? `${drainStatus?.activeRuns} active run${drainStatus?.activeRuns === 1 ? "" : "s"} in progress. New turns will pause until they finish, then the server will restart cleanly.`
+            : "No runs are active right now. The server will restart immediately and briefly disconnect active browser tabs."
+        }
+        confirmLabel={(drainStatus?.activeRuns ?? 0) > 0 ? "Schedule restart" : "Restart now"}
+        busy={drainBusy}
+        busyLabel="Scheduling…"
+        onConfirm={() => void handleScheduleRestart()}
+      />
     </SettingsPage>
   );
 }

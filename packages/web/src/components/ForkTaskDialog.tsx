@@ -3,6 +3,7 @@ import { GitFork, RefreshCw, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import { useVaelStore } from "../store/vael-store.js";
+import styles from "../styles/fork-task-dialog.module.css";
 import {
   Button,
   Dialog,
@@ -44,7 +45,7 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
       setSummaryMd(summary.summaryMd);
       setMountStrategy(summary.mountedRepos.length > 0 ? "fresh_branch" : "none");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to summarize conversation.");
+      setError(err instanceof Error ? err.message : "Could not summarize this conversation.");
     } finally {
       setLoading(false);
     }
@@ -62,7 +63,7 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
   async function handleConfirmFork() {
     const trimmedTitle = title.trim();
     if (!trimmedTitle) {
-      setError("Please enter a title for the new task.");
+      setError("Enter a title for the new task.");
       return;
     }
     setSubmitting(true);
@@ -78,12 +79,14 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
       onOpenChange(false);
       selectTask(res.task.id);
       if (res.skippedRepos.length > 0) {
-        toast.info(`Created "${res.task.title}" (${res.skippedRepos.length} repo mount skipped).`);
+        toast.info(
+          `Continued in "${res.task.title}" (${res.skippedRepos.length} repository mount skipped)`,
+        );
       } else {
-        toast.success(`Continued in new task "${res.task.title}".`);
+        toast.success(`Continued in "${res.task.title}"`);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create forked task.");
+      setError(err instanceof Error ? err.message : "Could not create the new task.");
     } finally {
       setSubmitting(false);
     }
@@ -97,19 +100,11 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
       onOpenChange={(next) => {
         if (!submitting) onOpenChange(next);
       }}
-      title="Summarize & continue in new task"
-      description="Distill this thread into a clean handoff brief so the next agent session starts fast with a fresh context window."
+      title="Continue in new task"
+      description="Carry forward a concise handoff brief into a fresh thread with a clean context window."
       maxWidth={640}
       footer={
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            width: "100%",
-            gap: 10,
-          }}
-        >
+        <div className={styles.footer}>
           <Button
             type="button"
             variant="ghost"
@@ -118,9 +113,9 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
             onClick={() => void loadPreview()}
           >
             <RefreshCw size={13} />
-            <span>Regenerate summary</span>
+            <span>Regenerate brief</span>
           </Button>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div className={styles.footerRight}>
             <Button
               type="button"
               variant="ghost"
@@ -131,98 +126,103 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
               Cancel
             </Button>
             <Button
-              type="button"
+              type="submit"
+              form="vael-fork-task-form"
               variant="primary"
               size="sm"
               loading={submitting}
               disabled={loading || !title.trim()}
-              onClick={() => void handleConfirmFork()}
             >
               <GitFork size={13} />
-              <span>Create forked task</span>
+              <span>Continue in new task</span>
             </Button>
           </div>
         </div>
       }
     >
-      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      <form
+        id="vael-fork-task-form"
+        className={styles.body}
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!loading && !submitting && title.trim()) {
+            void handleConfirmFork();
+          }
+        }}
+      >
         {error && (
-          <div
-            role="alert"
-            style={{
-              padding: "8px 10px",
-              borderRadius: "var(--radius-sm)",
-              border: "1px solid var(--status-failed)",
-              color: "var(--status-failed)",
-              fontSize: 12.5,
-            }}
-          >
+          <div className={styles.errorBox} role="alert">
             {error}
           </div>
         )}
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-            New task title
-          </span>
+        <div className={styles.field}>
+          <span className={styles.label}>Title</span>
           <Input
             value={title}
             disabled={loading || submitting}
             onChange={(e) => setTitle(e.target.value)}
-            placeholder="Concise continuation title"
+            placeholder="Concise title for the new task"
           />
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-            }}
-          >
-            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-              Distilled handoff brief (editable)
-            </span>
+        <div className={styles.field}>
+          <div className={styles.fieldHead}>
+            <span className={styles.label}>Handoff brief</span>
             {preview && (
-              <span
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 4,
-                  fontSize: 11,
-                  color: "var(--text-muted)",
-                }}
-              >
+              <span className={styles.meta}>
                 <Sparkles size={11} />
                 {preview.usedUtilityModel
-                  ? `Summarized ${preview.sourceRunCount} turn(s) via utility model`
-                  : `Structured handoff from ${preview.sourceRunCount} turn(s)`}
+                  ? `Distilled from ${preview.sourceRunCount} turn${preview.sourceRunCount === 1 ? "" : "s"}`
+                  : `Structured from ${preview.sourceRunCount} turn${preview.sourceRunCount === 1 ? "" : "s"}`}
               </span>
             )}
           </div>
-          <Textarea
-            rows={10}
-            value={loading ? "Distilling conversation context..." : summaryMd}
-            disabled={loading || submitting}
-            onChange={(e) => setSummaryMd(e.target.value)}
-            placeholder="Key decisions, completed changes, relevant files, and next steps..."
-          />
+          {loading ? (
+            <div
+              className={styles.skeletonBox}
+              role="status"
+              aria-busy="true"
+              aria-label="Summarizing thread"
+            >
+              <div className={styles.skeletonLine} style={{ width: "42%" }} />
+              <div className={styles.skeletonLine} style={{ width: "92%" }} />
+              <div className={styles.skeletonLine} style={{ width: "86%" }} />
+              <div className={styles.skeletonLine} style={{ width: "64%" }} />
+              <div className={styles.skeletonLine} style={{ width: "78%" }} />
+              <span className={styles.skeletonCaption}>
+                Summarizing decisions, changes, and next steps…
+              </span>
+            </div>
+          ) : (
+            <Textarea
+              rows={10}
+              value={summaryMd}
+              disabled={submitting}
+              onChange={(e) => setSummaryMd(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !submitting && title.trim()) {
+                  e.preventDefault();
+                  void handleConfirmFork();
+                }
+              }}
+              placeholder="Goal, completed work, key files, and next steps…"
+            />
+          )}
         </div>
 
         {hasMountedRepos && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-              Mounted repositories ({preview?.mountedRepos.map((r) => r.repoSlug).join(", ")})
+          <div className={styles.field}>
+            <span className={styles.label}>
+              Repositories ({preview?.mountedRepos.map((r) => r.repoSlug).join(", ")})
             </span>
             <SegmentedControl
               value={mountStrategy}
               onChange={(val) => setMountStrategy(val as ForkTaskMountStrategy)}
               options={[
                 { value: "fresh_branch", label: "Fresh branch" },
-                { value: "reuse_branch", label: "Continue from current branch" },
-                { value: "none", label: "No repos" },
+                { value: "reuse_branch", label: "Continue current branch" },
+                { value: "none", label: "None" },
               ]}
             />
           </div>
@@ -230,12 +230,12 @@ export function ForkTaskDialog({ taskId, taskTitle, open, onOpenChange }: ForkTa
 
         <SwitchRow
           label="Archive original task"
-          description="Close the current long task and clean up its temporary worktrees after creating the forked task."
+          description="Close the current thread and release its worktrees once the new task is ready."
           checked={archiveSource}
           disabled={loading || submitting}
           onCheckedChange={setArchiveSource}
         />
-      </div>
+      </form>
     </Dialog>
   );
 }
