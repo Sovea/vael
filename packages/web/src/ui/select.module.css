@@ -81,6 +81,11 @@
   flex: 1;
 }
 
+.triggerLeft > svg {
+  flex-shrink: 0;
+  display: block;
+}
+
 .triggerValue {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -97,9 +102,22 @@
 }
 
 .chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  line-height: 0;
   color: var(--text-muted);
   flex-shrink: 0;
-  transition: transform var(--motion-normal) var(--ease-out);
+  transform-origin: center;
+  transition:
+    transform var(--motion-normal) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
+}
+
+.chevron svg {
+  display: block;
 }
 
 .trigger[data-popup-open] .chevron {

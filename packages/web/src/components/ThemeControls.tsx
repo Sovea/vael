@@ -3,7 +3,7 @@ import { Radio } from "@base-ui/react/radio";
 import { RadioGroup } from "@base-ui/react/radio-group";
 import { useT } from "@vael/i18n/react";
 import { Check, Copy, Download, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
-import { useId, useState } from "react";
+import { useState } from "react";
 import {
   CURATED_PALETTE_PRESETS,
   contrastRatio,
@@ -39,92 +39,37 @@ export function themePreferenceLabel(preference: ThemePreference): string {
 
 declare const __VAEL_BRAND_MARK_URL__: string | null | undefined;
 
+const DEFAULT_BRAND_MARK_URL = "/icons/icon-192-v4.png";
+
 /**
- * Dynamic inline Astral Veil brand mark synchronized with `--accent-theme` and `--accent-companion`.
+ * Astral Surge brand mark used in the sidebar header, auth gate, and compact top bar.
  * When a rebranded build provides custom icons via `brand.json` (`iconsDir`), renders that brand mark instead.
  */
 export function VaelBrandMark({ size = 20, className }: { size?: number; className?: string }) {
-  const uid = useId();
-  const customMarkUrl =
+  const src =
     typeof __VAEL_BRAND_MARK_URL__ === "string" && __VAEL_BRAND_MARK_URL__.length > 0
       ? __VAEL_BRAND_MARK_URL__
-      : null;
-
-  if (customMarkUrl) {
-    return (
-      <img
-        src={customMarkUrl}
-        width={size}
-        height={size}
-        alt=""
-        aria-hidden="true"
-        className={className}
-        style={
-          className
-            ? undefined
-            : { display: "block", borderRadius: Math.max(4, Math.round(size * 0.25)) }
-        }
-      />
-    );
-  }
-
-  const bgId = `${uid}-bg`;
-  const glowId = `${uid}-glow`;
-  const wlId = `${uid}-wl`;
-  const wrId = `${uid}-wr`;
-  const riftId = `${uid}-rift`;
+      : DEFAULT_BRAND_MARK_URL;
 
   return (
-    <svg
+    <img
+      src={src}
       width={size}
       height={size}
-      viewBox="0 0 32 32"
-      fill="none"
-      className={className}
+      alt=""
       aria-hidden="true"
-    >
-      <defs>
-        <linearGradient id={bgId} x1="4" y1="0" x2="28" y2="32" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#191B30" />
-          <stop offset="100%" stopColor="#0B0C17" />
-        </linearGradient>
-        <radialGradient id={glowId} cx="50%" cy="50%" r="48%">
-          <stop offset="0%" stopColor="var(--accent-companion)" stopOpacity="0.78" />
-          <stop offset="52%" stopColor="var(--accent-theme)" stopOpacity="0.36" />
-          <stop offset="100%" stopColor="var(--accent-theme)" stopOpacity="0" />
-        </radialGradient>
-        <linearGradient id={wlId} x1="5" y1="7" x2="15" y2="25" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#ECECFA" />
-          <stop offset="100%" stopColor="#9CA0C6" />
-        </linearGradient>
-        <linearGradient id={wrId} x1="27" y1="25" x2="17" y2="7" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#D2D3F0" />
-          <stop offset="100%" stopColor="#7B7FA8" />
-        </linearGradient>
-        <linearGradient id={riftId} x1="20" y1="7" x2="12" y2="25" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="var(--accent-theme)" />
-          <stop offset="50%" stopColor="#FFFFFF" />
-          <stop offset="100%" stopColor="var(--accent-companion)" />
-        </linearGradient>
-      </defs>
-      <rect width="32" height="32" rx="8" fill={`url(#${bgId})`} />
-      <circle cx="16" cy="16" r="13.5" fill={`url(#${glowId})`} />
-      <path
-        d="M5.6 10.6 C5.1 11.4 5.1 12.4 5.5 13.6 L8.4 23.0 C8.9 24.6 10.9 24.9 11.6 23.4 C12.9 19.2 14.9 13.6 16.5 7.9 C16.9 6.5 15.5 5.4 14.2 6.0 L6.7 9.7 C6.2 9.9 5.9 10.2 5.6 10.6 Z"
-        fill={`url(#${wlId})`}
-      />
-      <path
-        d="M26.4 21.4 C26.9 20.6 26.9 19.6 26.5 18.4 L23.6 9.0 C23.1 7.4 21.1 7.1 20.4 8.6 C19.1 12.8 17.1 18.4 15.5 24.1 C15.1 25.5 16.5 26.6 17.8 26.0 L25.3 22.3 C25.8 22.1 26.1 21.8 26.4 21.4 Z"
-        fill={`url(#${wrId})`}
-      />
-      <path
-        d="M19.8 8.2 L12.2 23.8"
-        stroke={`url(#${riftId})`}
-        strokeWidth="2.5"
-        strokeLinecap="round"
-      />
-      <circle cx="16" cy="16" r="2.2" fill="#FFFFFF" />
-    </svg>
+      decoding="async"
+      className={className}
+      style={
+        className
+          ? undefined
+          : {
+              display: "block",
+              borderRadius: Math.max(4, Math.round(size * 0.25)),
+              objectFit: "cover",
+            }
+      }
+    />
   );
 }
 

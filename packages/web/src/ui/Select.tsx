@@ -101,7 +101,9 @@ export function Select({
               {selected ? selected.label : value || placeholder}
             </span>
           </span>
-          <ChevronDown size={13} className={styles.chevron} aria-hidden="true" />
+          <span className={styles.chevron} aria-hidden="true">
+            <ChevronDown size={13} aria-hidden="true" />
+          </span>
         </AdaptiveOverlay.Trigger>
 
         <AdaptiveOverlay.Content
