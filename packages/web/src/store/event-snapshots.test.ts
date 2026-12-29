@@ -5,6 +5,7 @@ import {
   appendEventBounded,
   appendOptimisticRun,
   appendOptimisticTask,
+  applyClientSyncDelta,
   applyEventSnapshot,
   applyRunUpdate,
   buildOptimisticTaskId,
@@ -708,5 +709,93 @@ describe("optimistic task launch and reconciliation", () => {
     );
     expect(fromEvent.complete).toBe(true);
     expect(fromEvent.tasks[0]?.runs[0]?.permissionMode).toBe("auto_edits");
+  });
+
+  it("folds coalesced protocol v3 delta without dropping cached historical runs and reconciles pendingPermissions", () => {
+    const oldRun = run("run_1", {
+      status: "completed",
+      createdAt: 1,
+      prompt: "old prompt",
+      transcript: { assistantText: "old transcript" } as RunRecord["transcript"],
+    });
+    const activeRun = run("run_2", {
+      status: "running",
+      createdAt: 2,
+      prompt: "second prompt",
+      transcript: null,
+    });
+    const selected = task({
+      id: "tsk_1",
+      title: "Selected",
+      status: "active",
+      runs: [oldRun, activeRun],
+      totalRuns: 2,
+    });
+    const bgTask = task({ id: "tsk_2", title: "Background", status: "active" });
+    const deletedTask = task({ id: "tsk_3", title: "To delete", status: "active" });
+
+    // No-op delta with matching permissions preserves exact reference equality.
+    const noop = applyClientSyncDelta({
+      tasks: [selected, bgTask, deletedTask],
+      loadedTaskDetails: { tsk_1: true, tsk_2: true },
+      selectedTaskId: "tsk_1",
+      pendingPermissions: [],
+    });
+    expect(noop.tasks).toEqual([selected, bgTask, deletedTask]);
+    expect(noop.needSelectedDetailRefresh).toBe(false);
+
+    // Surgical delta: run_2 settles with transcript, tsk_2 title changes, tsk_3 deleted, permission added.
+    const settledRun2 = run("run_2", {
+      status: "completed",
+      createdAt: 2,
+      prompt: "second prompt",
+      transcript: { assistantText: "done!" } as RunRecord["transcript"],
+    });
+    const perm: PendingPermissionRequest = {
+      requestId: "perm_delta",
+      taskId: "tsk_2",
+      runId: "run_bg",
+      nodeId: "node_local",
+      toolTitle: "Approve",
+      options: [],
+      createdAt: 50,
+    };
+
+    const applied = applyClientSyncDelta({
+      tasks: [selected, bgTask, deletedTask],
+      loadedTaskDetails: { tsk_1: true, tsk_2: true, tsk_3: true },
+      selectedTaskId: "tsk_1",
+      pendingPermissions: [perm],
+      delta: {
+        changedTasks: [
+          task({ id: "tsk_2", title: "Background Updated", status: "active", updatedAt: 99 }),
+        ],
+        deletedTaskIds: ["tsk_3"],
+        selectedTask: {
+          taskId: "tsk_1",
+          taskSummary: task({ id: "tsk_1", title: "Selected", status: "active", totalRuns: 2 }),
+          updatedRuns: [settledRun2],
+          detailInvalidated: false,
+        },
+        staleDomains: {},
+      },
+    });
+
+    expect(applied.deletedTaskIds).toEqual(["tsk_3"]);
+    expect(applied.selectedTaskDeleted).toBe(false);
+    expect(applied.needSelectedDetailRefresh).toBe(false);
+    expect(applied.tasks.map((t) => t.id)).toEqual(["tsk_1", "tsk_2"]);
+
+    const updatedSelected = applied.tasks.find((t) => t.id === "tsk_1");
+    expect(updatedSelected?.runs.map((r) => r.id)).toEqual(["run_1", "run_2"]);
+    expect(updatedSelected?.runs[0]?.transcript?.assistantText).toBe("old transcript");
+    expect(updatedSelected?.runs[1]?.status).toBe("completed");
+    expect(updatedSelected?.runs[1]?.transcript?.assistantText).toBe("done!");
+
+    const updatedBg = applied.tasks.find((t) => t.id === "tsk_2");
+    expect(updatedBg?.title).toBe("Background Updated");
+    expect(updatedBg?.pendingPermissions).toEqual([perm]);
+    expect(applied.loadedTaskDetails.tsk_2).toBe("stale");
+    expect(applied.loadedTaskDetails.tsk_3).toBeUndefined();
   });
 });

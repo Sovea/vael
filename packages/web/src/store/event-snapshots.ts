@@ -1,4 +1,11 @@
-import type { PendingPermissionRequest, RunRecord, TaskDetail, VaelEvent } from "@vael/shared";
+import type {
+  ClientSyncDelta,
+  PendingPermissionRequest,
+  RunIndexItem,
+  RunRecord,
+  TaskDetail,
+  VaelEvent,
+} from "@vael/shared";
 
 export const OPTIMISTIC_RUN_ID_PREFIX = "opt_";
 export const OPTIMISTIC_TASK_ID_PREFIX = "opt_tsk_";
@@ -511,6 +518,214 @@ export function preserveOptimisticRuns(
     optimistic.push(prev);
   }
   return optimistic.length > 0 ? [...nextRuns, ...optimistic] : nextRuns;
+}
+
+function toRunIndexItem(run: RunRecord, existing?: RunIndexItem): RunIndexItem {
+  return {
+    id: run.id,
+    parentRunId: run.parentRunId,
+    retriedFromRunId: run.retriedFromRunId,
+    steeredFromRunId: run.steeredFromRunId,
+    profileId: run.profileId,
+    alias: run.alias,
+    role: run.role,
+    triggerKind: run.triggerKind,
+    agentId: run.agentId,
+    model: run.model,
+    cwdScope: run.cwdScope,
+    status: run.status,
+    promptPreview: existing?.promptPreview ?? run.prompt.trim().replace(/\s+/g, " ").slice(0, 180),
+    replyPreview: (run.summary ?? run.transcript?.assistantText ?? existing?.replyPreview ?? "")
+      .trim()
+      .replace(/\s+/g, " ")
+      .slice(0, 180),
+    hasDecision: existing?.hasDecision ?? false,
+    createdAt: run.createdAt,
+  };
+}
+
+function samePermissionList(
+  a: readonly PendingPermissionRequest[] | undefined,
+  b: readonly PendingPermissionRequest[],
+): boolean {
+  const left = a ?? [];
+  if (left.length !== b.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const l = left[i];
+    const r = b[i];
+    if (!l || !r) return false;
+    if (l.requestId !== r.requestId || l.runId !== r.runId || l.createdAt !== r.createdAt) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface ApplyClientSyncDeltaInput {
+  tasks: TaskDetail[];
+  loadedTaskDetails: Readonly<TaskDetailCache>;
+  selectedTaskId: string | null;
+  pendingPermissions?: readonly PendingPermissionRequest[];
+  delta?: ClientSyncDelta;
+}
+
+export interface ApplyClientSyncDeltaResult {
+  tasks: TaskDetail[];
+  loadedTaskDetails: TaskDetailCache;
+  selectedTaskDeleted: boolean;
+  needSelectedDetailRefresh: boolean;
+  deletedTaskIds: string[];
+}
+
+/**
+ * Pure reducer that folds a protocol v3 coalesced `hello` delta (changed task summaries,
+ * deleted task IDs, surgical selected-task run updates, and authoritative in-memory pending
+ * permissions) into the client store with minimal allocations and zero redundant refetches.
+ */
+export function applyClientSyncDelta(input: ApplyClientSyncDeltaInput): ApplyClientSyncDeltaResult {
+  let nextTasks = input.tasks;
+  let nextLoaded: TaskDetailCache = input.loadedTaskDetails as TaskDetailCache;
+  let loadedCloned = false;
+  const ensureMutableLoaded = (): TaskDetailCache => {
+    if (!loadedCloned) {
+      nextLoaded = { ...nextLoaded };
+      loadedCloned = true;
+    }
+    return nextLoaded;
+  };
+
+  const deletedTaskIds = input.delta?.deletedTaskIds ?? [];
+  let selectedTaskDeleted = false;
+
+  if (deletedTaskIds.length > 0) {
+    const deletedSet = new Set(deletedTaskIds);
+    const filtered = nextTasks.filter((t) => !deletedSet.has(t.id));
+    if (filtered.length !== nextTasks.length) {
+      nextTasks = filtered;
+    }
+    for (const id of deletedSet) {
+      if (id in nextLoaded) {
+        delete ensureMutableLoaded()[id];
+      }
+      if (input.selectedTaskId === id) {
+        selectedTaskDeleted = true;
+      }
+    }
+  }
+
+  const selectedDelta = input.delta?.selectedTask;
+  const changedTasks = input.delta?.changedTasks ?? [];
+
+  for (const summaryTask of changedTasks) {
+    if (selectedDelta && summaryTask.id === selectedDelta.taskId) continue;
+    const isDetailLoaded = Boolean(nextLoaded[summaryTask.id]);
+    nextTasks = mergeTaskSnapshot(nextTasks, summaryTask, isDetailLoaded);
+    if (nextLoaded[summaryTask.id] === true) {
+      ensureMutableLoaded()[summaryTask.id] = "stale";
+    }
+  }
+
+  let needSelectedDetailRefresh = false;
+  if (selectedDelta && !selectedTaskDeleted) {
+    const taskId = selectedDelta.taskId;
+    const isDetailLoaded = Boolean(nextLoaded[taskId]);
+    if (selectedDelta.taskSummary) {
+      nextTasks = mergeTaskSnapshot(nextTasks, selectedDelta.taskSummary, isDetailLoaded);
+    }
+
+    if (isDetailLoaded && selectedDelta.updatedRuns.length > 0) {
+      const taskIdx = nextTasks.findIndex((t) => t.id === taskId);
+      const existingTask = taskIdx >= 0 ? nextTasks[taskIdx] : undefined;
+      if (existingTask) {
+        let runs = existingTask.runs.slice();
+        const runIndex = existingTask.runIndex ? existingTask.runIndex.slice() : undefined;
+
+        for (const incoming of selectedDelta.updatedRuns) {
+          const runIdx = runs.findIndex((r) => r.id === incoming.id);
+          if (runIdx >= 0) {
+            const prevRun = runs[runIdx];
+            runs[runIdx] = prevRun
+              ? { ...incoming, transcript: incoming.transcript ?? prevRun.transcript }
+              : incoming;
+          } else {
+            const matchedOptId = findMatchingOptimisticRunId(runs, incoming);
+            if (matchedOptId) {
+              runs = runs.filter((r) => r.id !== matchedOptId);
+            }
+            runs.push(incoming);
+          }
+
+          if (runIndex) {
+            const idxPos = runIndex.findIndex((item) => item.id === incoming.id);
+            if (idxPos >= 0) {
+              runIndex[idxPos] = toRunIndexItem(incoming, runIndex[idxPos]);
+            } else {
+              runIndex.push(toRunIndexItem(incoming));
+            }
+          }
+        }
+
+        runs.sort((a, b) =>
+          a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id),
+        );
+        if (runIndex) {
+          runIndex.sort((a, b) =>
+            a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id),
+          );
+        }
+
+        const totalRuns = Math.max(
+          selectedDelta.taskSummary?.totalRuns ?? existingTask.totalRuns ?? runs.length,
+          runs.length,
+        );
+        nextTasks = replaceTask(nextTasks, taskIdx, {
+          ...existingTask,
+          runs,
+          ...(runIndex ? { runIndex } : {}),
+          totalRuns,
+          hasMoreRuns: totalRuns > runs.length,
+        });
+      }
+    }
+
+    if (selectedDelta.detailInvalidated && isDetailLoaded) {
+      ensureMutableLoaded()[taskId] = "stale";
+      needSelectedDetailRefresh = true;
+    }
+  }
+
+  if (input.pendingPermissions !== undefined) {
+    const byTask = new Map<string, PendingPermissionRequest[]>();
+    for (const perm of input.pendingPermissions) {
+      const list = byTask.get(perm.taskId);
+      if (list) {
+        list.push(perm);
+      } else {
+        byTask.set(perm.taskId, [perm]);
+      }
+    }
+
+    let permsChanged = false;
+    const reconciled = nextTasks.map((t) => {
+      const serverPerms = byTask.get(t.id) ?? [];
+      if (samePermissionList(t.pendingPermissions, serverPerms)) {
+        return t;
+      }
+      permsChanged = true;
+      return { ...t, pendingPermissions: serverPerms };
+    });
+    if (permsChanged) {
+      nextTasks = reconciled;
+    }
+  }
+
+  return {
+    tasks: nextTasks,
+    loadedTaskDetails: nextLoaded,
+    selectedTaskDeleted,
+    needSelectedDetailRefresh,
+    deletedTaskIds,
+  };
 }
 
 function replaceTask(tasks: TaskDetail[], idx: number, task: TaskDetail): TaskDetail[] {

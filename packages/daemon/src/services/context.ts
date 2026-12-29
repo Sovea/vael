@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { createSyncTranslator } from "@vael/i18n/sync";
 import type {
@@ -31,6 +32,7 @@ import {
   tasks,
   type VaelDatabaseHandle,
   type VaelDrizzleDb,
+  vaelSettings,
 } from "../db/index.js";
 import { DEFAULT_HANDOFF_MAX_CHARS } from "../handoff.js";
 import type { PushNotificationPayload } from "../push.js";
@@ -88,6 +90,7 @@ export class ControlPlaneContext {
   private hubDrainTriggerTimer: ReturnType<typeof setTimeout> | null = null;
 
   private servicesRef: ServiceRegistry | null = null;
+  private cachedSyncEpoch: string | null = null;
 
   constructor(options: ControlPlaneContextOptions) {
     this.dataDir = options.dataDir;
@@ -598,6 +601,98 @@ export class ControlPlaneContext {
       | { maxSeq: number | null }
       | undefined;
     return row?.maxSeq ?? 0;
+  }
+
+  /**
+   * Persistent database sync epoch used by clients to detect DB resets, handoffs, or bundle
+   * imports where `events.seq` is no longer continuous with their cached cursor.
+   */
+  getSyncEpoch(): string {
+    if (this.cachedSyncEpoch) return this.cachedSyncEpoch;
+    const row = this.db
+      .select({ valueJson: vaelSettings.valueJson })
+      .from(vaelSettings)
+      .where(eq(vaelSettings.key, "hub_sync_epoch"))
+      .get();
+    if (row) {
+      try {
+        const parsed = JSON.parse(row.valueJson) as unknown;
+        if (typeof parsed === "string" && parsed.trim().length > 0) {
+          this.cachedSyncEpoch = parsed.trim();
+          return this.cachedSyncEpoch;
+        }
+      } catch {
+        // Fall through and mint a fresh epoch
+      }
+    }
+    return this.rotateSyncEpoch();
+  }
+
+  /** Mints and persists a fresh sync epoch (e.g. after importing a Hub bundle). */
+  rotateSyncEpoch(): string {
+    const next = `ep_${crypto.randomUUID()}`;
+    const now = Date.now();
+    this.db
+      .insert(vaelSettings)
+      .values({ key: "hub_sync_epoch", valueJson: JSON.stringify(next), updatedAt: now })
+      .onConflictDoUpdate({
+        target: vaelSettings.key,
+        set: { valueJson: JSON.stringify(next), updatedAt: now },
+      })
+      .run();
+    this.cachedSyncEpoch = next;
+    return next;
+  }
+
+  /**
+   * Summarizes distinct entities and event types committed after `sinceSeq` using the primary-key
+   * index on `events.seq`. Immune to pruned detail rows and sparse autoincrement gaps.
+   */
+  listEventChangesSince(sinceSeq: number): Array<{
+    taskId: string | null;
+    runId: string | null;
+    type: string;
+    deletedTaskId: string | null;
+  }> {
+    const rows = this.sqlite
+      .prepare(
+        `SELECT DISTINCT
+           task_id AS taskId,
+           run_id AS runId,
+           type,
+           CASE WHEN type = 'task.deleted' THEN payload_json ELSE NULL END AS payloadJson
+         FROM events
+         WHERE seq > ?`,
+      )
+      .all(sinceSeq) as Array<{
+      taskId: string | null;
+      runId: string | null;
+      type: string;
+      payloadJson: string | null;
+    }>;
+    return rows.map((row) => {
+      let deletedTaskId: string | null = null;
+      if (row.type === "task.deleted" && row.payloadJson) {
+        const parsed = parseJsonRecord(row.payloadJson);
+        if (typeof parsed.taskId === "string" && parsed.taskId.trim()) {
+          deletedTaskId = parsed.taskId.trim();
+        }
+      }
+      return {
+        taskId: row.taskId,
+        runId: row.runId,
+        type: row.type,
+        deletedTaskId,
+      };
+    });
+  }
+
+  /** Counts actual rows remaining in `events` after `sinceSeq` (immune to pruned seq gaps). */
+  countEventsSince(sinceSeq: number): number {
+    const row = this.sqlite
+      .prepare("SELECT COUNT(*) as total FROM events WHERE seq > ?")
+      .get(sinceSeq) as { total: number } | undefined;
+    return row?.total ?? 0;
   }
 
   // --- Event Log Query ---

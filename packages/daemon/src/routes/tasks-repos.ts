@@ -418,7 +418,15 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
   });
 
   app.get("/api/runs/:runId/live", async (c) => {
-    const snapshot = await ctx.controlPlane.getRunLiveSnapshot(c.req.param("runId"));
+    const rawSince = c.req.query("sinceStreamSeq");
+    const parsedSince = rawSince !== undefined ? Number(rawSince) : undefined;
+    const sinceStreamSeq =
+      parsedSince !== undefined && Number.isFinite(parsedSince) && parsedSince > 0
+        ? parsedSince
+        : undefined;
+    const snapshot = await ctx.controlPlane.getRunLiveSnapshot(c.req.param("runId"), {
+      sinceStreamSeq,
+    });
     return c.json({ snapshot });
   });
 

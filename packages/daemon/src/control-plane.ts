@@ -19,6 +19,10 @@ import type {
   AuthSessionState,
   BrowseDirectoryInput,
   BrowseDirectoryResult,
+  ClientSyncDelta,
+  ClientSyncMode,
+  ClientSyncSelectedTaskDelta,
+  ClientSyncStaleDomains,
   CloneRepoInput,
   CloseTaskInput,
   ConnectNodeInput,
@@ -459,6 +463,18 @@ export class VaelControlPlane {
 
   getLatestEventSeq(): number {
     return this.ctx.getLatestEventSeq();
+  }
+
+  getSyncEpoch(): string {
+    return this.ctx.getSyncEpoch();
+  }
+
+  rotateSyncEpoch(): string {
+    return this.ctx.rotateSyncEpoch();
+  }
+
+  countEventsSince(sinceSeq: number): number {
+    return this.ctx.countEventsSince(sinceSeq);
   }
 
   issueRunToken(claims: RunTokenClaims, token?: string): string {
@@ -1166,8 +1182,207 @@ export class VaelControlPlane {
     return this.services.runs.getRunToolCall(runId, toolId);
   }
 
-  getRunLiveSnapshot(runId: string): Promise<RunLiveSnapshot> {
-    return this.services.runs.getRunLiveSnapshot(runId);
+  getRunLiveSnapshot(
+    runId: string,
+    options?: { sinceStreamSeq?: number },
+  ): Promise<RunLiveSnapshot> {
+    return this.services.runs.getRunLiveSnapshot(runId, options);
+  }
+
+  /**
+   * Builds a coalesced, entity-level catch-up delta from `lastSeq` to the current committed
+   * frontier plus live in-memory state (`pendingPermissions` and incremental `liveRuns` ops).
+   *
+   * Immune to pruned detail events and sparse `seq` gaps because it summarizes distinct changed
+   * entities directly from SQLite rather than replaying every intermediate event frame.
+   */
+  async buildClientSyncDelta(input: {
+    lastSeq: number;
+    syncEpoch?: string | null;
+    selectedTaskId?: string | null;
+    liveRunCursors?: Readonly<Record<string, number>> | null;
+  }): Promise<{
+    mode: ClientSyncMode;
+    latestSeq: number;
+    syncEpoch: string;
+    pendingPermissions: PendingPermissionRequest[];
+    delta?: ClientSyncDelta;
+  }> {
+    const syncEpoch = this.ctx.getSyncEpoch();
+    const latestSeq = this.ctx.getLatestEventSeq();
+    const pendingPermissions = this.services.runs.listPendingPermissions();
+
+    const lastSeq =
+      typeof input.lastSeq === "number" && Number.isFinite(input.lastSeq)
+        ? Math.max(0, Math.floor(input.lastSeq))
+        : 0;
+
+    // Cold start, epoch mismatch (e.g. Hub bundle import), or cursor ahead of DB -> full resync.
+    if (
+      lastSeq <= 0 ||
+      lastSeq > latestSeq ||
+      (typeof input.syncEpoch === "string" &&
+        input.syncEpoch.length > 0 &&
+        input.syncEpoch !== syncEpoch)
+    ) {
+      return { mode: "full_resync", latestSeq, syncEpoch, pendingPermissions };
+    }
+
+    const changes = lastSeq < latestSeq ? this.ctx.listEventChangesSince(lastSeq) : [];
+
+    const DETAIL_TYPES = new Set(["run.tool_use", "run.tool_result", "run.delta"]);
+    const SELECTED_TASK_RUN_ONLY_EVENTS = new Set([
+      "task.created",
+      "task.updated",
+      "task.queue.updated",
+      "run.started",
+      "run.completed",
+      "run.failed",
+      "run.cancelled",
+      "run.suspended",
+      "run.waiting_children",
+      "run.children_settled",
+      "run.permission_mode_updated",
+    ]);
+    const MAX_DELTA_CHANGED_TASKS = 100;
+
+    const deletedTaskIds = new Set<string>();
+    const changedTaskIds = new Set<string>();
+    const selectedTaskId = input.selectedTaskId?.trim() || null;
+    const selectedTaskChangedRunIds = new Set<string>();
+    let selectedTaskDetailInvalidated = false;
+    const staleDomains: ClientSyncStaleDomains = {};
+
+    for (const row of changes) {
+      if (row.type === "task.deleted") {
+        const deletedId = row.deletedTaskId ?? row.taskId;
+        if (deletedId) deletedTaskIds.add(deletedId);
+        staleDomains.repos = true;
+        continue;
+      }
+
+      if (row.type.startsWith("repo.")) {
+        staleDomains.repos = true;
+      } else if (row.type === "task.closed" || row.type === "task.reopened") {
+        staleDomains.repos = true;
+      } else if (row.type.startsWith("node.")) {
+        staleDomains.nodes = true;
+      } else if (row.type.startsWith("agent.")) {
+        staleDomains.agents = true;
+      } else if (row.type.startsWith("profile.")) {
+        staleDomains.profiles = true;
+      } else if (row.type === "settings.updated") {
+        staleDomains.settings = true;
+      }
+
+      if (DETAIL_TYPES.has(row.type)) continue;
+
+      if (row.taskId) {
+        changedTaskIds.add(row.taskId);
+        if (selectedTaskId && row.taskId === selectedTaskId) {
+          if (row.runId) {
+            selectedTaskChangedRunIds.add(row.runId);
+          }
+          if (!SELECTED_TASK_RUN_ONLY_EVENTS.has(row.type)) {
+            selectedTaskDetailInvalidated = true;
+          }
+        }
+      }
+    }
+
+    for (const deletedId of deletedTaskIds) {
+      changedTaskIds.delete(deletedId);
+    }
+
+    if (changedTaskIds.size > MAX_DELTA_CHANGED_TASKS) {
+      return { mode: "full_resync", latestSeq, syncEpoch, pendingPermissions };
+    }
+
+    const liveRuns: RunLiveSnapshot[] = [];
+    if (input.liveRunCursors && typeof input.liveRunCursors === "object") {
+      const entries = Object.entries(input.liveRunCursors).slice(0, 16);
+      for (const [runId, cursor] of entries) {
+        if (!runId || typeof cursor !== "number" || !Number.isFinite(cursor)) continue;
+        try {
+          const snap = await this.services.runs.getRunLiveSnapshot(runId, {
+            sinceStreamSeq: cursor,
+          });
+          // Omit no-op incremental acks so idle reconnects transfer minimal bytes.
+          if (snap.live && snap.incremental && (snap.ops?.length ?? 0) === 0) {
+            continue;
+          }
+          liveRuns.push(snap);
+        } catch {
+          // Run may have been deleted or retracted while disconnected
+        }
+      }
+    }
+
+    const hasStaleDomains = Object.values(staleDomains).some(Boolean);
+    const hasEntityChanges = changedTaskIds.size > 0 || deletedTaskIds.size > 0 || hasStaleDomains;
+
+    if (!hasEntityChanges) {
+      return {
+        mode: "up_to_date",
+        latestSeq,
+        syncEpoch,
+        pendingPermissions,
+        ...(liveRuns.length > 0
+          ? {
+              delta: {
+                changedTasks: [],
+                deletedTaskIds: [],
+                staleDomains: {},
+                liveRuns,
+              },
+            }
+          : {}),
+      };
+    }
+
+    const changedTasks: TaskDetail[] = [];
+    const summaryById = new Map<string, TaskDetail>();
+    for (const taskId of changedTaskIds) {
+      try {
+        const summary = this.services.tasks.getTask(taskId, { summary: true });
+        changedTasks.push(summary);
+        summaryById.set(taskId, summary);
+      } catch {
+        // Task was deleted between queries
+        deletedTaskIds.add(taskId);
+      }
+    }
+
+    let selectedTask: ClientSyncSelectedTaskDelta | undefined;
+    if (
+      selectedTaskId &&
+      !deletedTaskIds.has(selectedTaskId) &&
+      (changedTaskIds.has(selectedTaskId) || selectedTaskChangedRunIds.size > 0)
+    ) {
+      const updatedRuns = this.services.runs.getRunsByIds([...selectedTaskChangedRunIds], {
+        compactTools: true,
+      });
+      selectedTask = {
+        taskId: selectedTaskId,
+        taskSummary: summaryById.get(selectedTaskId),
+        updatedRuns,
+        detailInvalidated: selectedTaskDetailInvalidated,
+      };
+    }
+
+    return {
+      mode: "delta",
+      latestSeq,
+      syncEpoch,
+      pendingPermissions,
+      delta: {
+        changedTasks,
+        deletedTaskIds: [...deletedTaskIds],
+        ...(selectedTask ? { selectedTask } : {}),
+        staleDomains,
+        ...(liveRuns.length > 0 ? { liveRuns } : {}),
+      },
+    };
   }
 
   /**

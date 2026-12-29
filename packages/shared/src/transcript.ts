@@ -38,6 +38,12 @@ export interface RunLiveSnapshot {
   live: boolean;
   streamSeq: number;
   transcript: RunTranscript | null;
+  /**
+   * When true, `ops` carries only the stream operations emitted after the client's
+   * `sinceStreamSeq` cursor and `transcript` is omitted (`null`).
+   */
+  incremental?: boolean;
+  ops?: RunStreamOp[];
 }
 
 /** Appends a delta to an op list, merging it into a trailing delta of the same channel. */

@@ -13,6 +13,8 @@ import {
   type AgentSetupProgress,
   type AuthSessionState,
   BRAND,
+  type ClientSyncDelta,
+  type ClientSyncMode,
   countAttentionBadge,
   type GlobalSettings,
   type GlobalSkillRecord,
@@ -48,13 +50,7 @@ import {
 } from "../api/client.js";
 import { getHostBridge } from "../host/index.js";
 import { deleteComposerDraft } from "../lib/composer-drafts.js";
-import {
-  type ConnectionWakeupReason,
-  decideForegroundAction,
-  shouldResyncAfterPong,
-  subscribeConnectionWakeup,
-  toSocketLifecycleState,
-} from "../lib/connection-lifecycle.js";
+import { shouldResyncAfterPong } from "../lib/connection-lifecycle.js";
 import type { SendShortcutMode } from "../lib/input-device.js";
 import {
   applyResolvedLocale,
@@ -85,10 +81,12 @@ import {
   saveThemePreference,
   type ThemePreference,
 } from "../lib/theme.js";
+import { ManagedWsTransport } from "../lib/ws-transport.js";
 import {
   appendEventBounded,
   appendOptimisticRun,
   appendOptimisticTask,
+  applyClientSyncDelta,
   applyEventSnapshot,
   applyRunUpdate,
   isDetailEventType,
@@ -516,7 +514,6 @@ const MAX_STORED_EVENTS_PER_TASK = 2000;
 const HELLO_RPC_ID = 1;
 const SUBSCRIBE_RPC_ID = 2;
 const PING_RPC_ID_START = 1000;
-const WS_PROBE_TIMEOUT_MS = 2_200;
 const RESYNC_COALESCE_COOLDOWN_MS = 500;
 const TASK_TAIL_EVENTS_LIMIT = 500;
 const RUN_EVENTS_PAGE_SIZE = 2000;
@@ -552,9 +549,10 @@ function isLiveRun(run: Pick<RunRecord, "status">): boolean {
   return run.status === "queued" || run.status === "starting" || run.status === "running";
 }
 
-/** Live run transcripts: `/api/runs/:id/live` snapshots plus `vael.runStream` messages. */
+/** Live run transcripts: `/api/runs/:id/live` snapshots/deltas plus `vael.runStream` messages. */
 const liveRuns = new LiveRunTracker({
-  fetchSnapshot: async (runId) => (await vaelApi.getRunLiveSnapshot(runId)).snapshot,
+  fetchSnapshot: async (runId, options) =>
+    (await vaelApi.getRunLiveSnapshot(runId, options)).snapshot,
   publish: (updates) => {
     useVaelStore.setState((s) => {
       const next = { ...s.liveTranscripts };
@@ -610,6 +608,7 @@ interface VaelStoreState {
   hubAuthRequired: boolean;
   bootstrapped: boolean;
   lastSeq: number;
+  syncEpoch: string | null;
   themePreference: ThemePreference;
   systemTheme: ResolvedTheme;
   theme: ResolvedTheme;
@@ -889,6 +888,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   hubAuthRequired: false,
   bootstrapped: false,
   lastSeq: 0,
+  syncEpoch: null,
   themePreference: initialThemePreference,
   systemTheme: initialSystemTheme,
   theme: initialResolvedTheme,
@@ -2119,9 +2119,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   loadRunDetail(taskId, run, options) {
     if (isOptimisticRunId(run.id)) return;
-    void get().loadRunEvents(taskId, run.id, options);
     if (isLiveRun(run)) {
       void liveRuns.load(taskId, run.id, options);
+    } else {
+      void get().loadRunEvents(taskId, run.id, options);
     }
   },
 
@@ -2730,13 +2731,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   connectWebSocket() {
     let closedByCleanup = false;
-    let socket: WebSocket | null = null;
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
-    let probeTimer: ReturnType<typeof setTimeout> | null = null;
     let pendingPingId: number | null = null;
     let nextPingId = PING_RPC_ID_START;
-    let lastWsActivityAt = 0;
     let awaitingHello = false;
     let inFlightResync: Promise<void> | null = null;
     let lastResyncCompletedAt = 0;
@@ -2761,33 +2758,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       }
     };
 
-    const updateSubscription = () => {
-      const next = desiredScope();
-      if (next.length === scope.length && next.every((id) => scope.includes(id))) return;
-      for (const id of scope) {
-        if (!next.includes(id)) liveRuns.untrackTask(id);
-      }
-      for (const id of next) {
-        if (!scope.includes(id)) tasksAwaitingResync.add(id);
-      }
-      scope = next;
-      if (socket?.readyState === WebSocket.OPEN) {
-        // Snapshots are taken once the hub confirms the subscription (see the response handler),
-        // so no stream message can fall between the snapshot and the first delivered one.
-        socket.send(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: SUBSCRIBE_RPC_ID,
-            method: "subscribe",
-            params: { taskIds: scope },
-          }),
-        );
-      }
-    };
-    const unsubscribeSelection = useVaelStore.subscribe((state, prev) => {
-      if (state.selectedTaskId !== prev.selectedTaskId) updateSubscription();
-    });
-
     const scheduleRefresh = () => {
       if (refreshTimer) return;
       refreshTimer = setTimeout(() => {
@@ -2801,14 +2771,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       return s === "required" || s === "mismatch";
     };
 
-    const clearProbe = () => {
-      if (probeTimer) {
-        clearTimeout(probeTimer);
-        probeTimer = null;
-      }
-      pendingPingId = null;
-    };
-
     const maybeClearSyncing = () => {
       if (inFlightResync || awaitingHello) return;
       if (get().connection !== "connected") return;
@@ -2818,9 +2780,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     };
 
     /**
-     * Coalesced catch-up refresh triggered on foreground resume, reconnect, or `resyncRequired`.
-     * Runs task list/detail refresh and live run snapshot resync in parallel so updated output
-     * arrives immediately without waiting for sequential handshakes.
+     * Full-state fallback resync triggered ONLY when protocol v3 `hello` returns
+     * `syncMode: "full_resync"` (e.g. DB epoch change, >100 changed tasks, cold cursor)
+     * or when a liveness `pong` detects a per-socket sequence gap.
      */
     const runResync = (options?: { force?: boolean }): Promise<void> => {
       if (closedByCleanup || isAuthBlocked()) return Promise.resolve();
@@ -2834,7 +2796,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       }));
 
       const job = (async () => {
-        const resyncLivePromise = liveRuns.resyncAll().catch(() => {});
+        const resyncLivePromise = liveRuns.resyncAll({ incremental: true }).catch(() => {});
         const tasksPromise = get()
           .refreshTasks()
           .then(async () => {
@@ -2844,9 +2806,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             const extraLoads: Promise<void>[] = [];
             for (const run of activeTask.runs) {
               if (!run.transcript && isLiveRun(run) && !isOptimisticRunId(run.id)) {
-                void get().loadRunEvents(activeTask.id, run.id, { force: true });
                 if (!liveRuns.isTracking(run.id)) {
-                  extraLoads.push(liveRuns.load(activeTask.id, run.id, { force: true }));
+                  extraLoads.push(
+                    liveRuns.load(activeTask.id, run.id, { force: true, incremental: true }),
+                  );
                 }
               }
             }
@@ -2873,45 +2836,15 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       return job;
     };
 
-    const scheduleReconnect = (delayMs: number) => {
-      if (closedByCleanup || isAuthBlocked()) return;
-      if (retryTimer) clearTimeout(retryTimer);
-      const isBrowserOffline =
-        typeof window !== "undefined" &&
-        typeof window.navigator !== "undefined" &&
-        window.navigator.onLine === false;
-      set((s) => ({
-        connection: isBrowserOffline ? "offline" : "reconnecting",
-        syncing: false,
-        syncStartedAt: s.syncStartedAt ?? Date.now(),
-      }));
-      retryTimer = setTimeout(() => {
-        retryTimer = null;
-        void connect();
-      }, delayMs);
-    };
-
-    const connect = async () => {
-      if (closedByCleanup || isAuthBlocked()) return;
-      if (
-        socket &&
-        (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)
-      ) {
-        return;
-      }
-      if (retryTimer) {
-        clearTimeout(retryTimer);
-        retryTimer = null;
-      }
-      clearProbe();
-      set((s) => ({
-        connection: s.lastSeq > 0 ? "reconnecting" : "connecting",
-        syncStartedAt: s.lastSeq > 0 ? (s.syncStartedAt ?? Date.now()) : s.syncStartedAt,
-      }));
-      let authParams: Record<string, string>;
-      try {
-        authParams = await buildWsAuthParams();
-      } catch (err) {
+    const transport = new ManagedWsTransport({
+      canConnect: () => !isAuthBlocked(),
+      buildUrl: async (signal) => {
+        const authParams = await buildWsAuthParams({ signal });
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const qs = new URLSearchParams(authParams).toString();
+        return `${proto}//${window.location.host}/ws/client${qs ? `?${qs}` : ""}`;
+      },
+      onBuildUrlError: (err) => {
         if (isProxyAuthError(err)) {
           set({
             proxyAuthRequired: true,
@@ -2919,7 +2852,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             syncing: false,
             syncStartedAt: null,
           });
-          return;
+          return false;
         }
         if (isUnauthorizedError(err)) {
           set({
@@ -2929,23 +2862,45 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             syncing: false,
             syncStartedAt: null,
           });
+          return false;
+        }
+        return true;
+      },
+      onPhaseChange: (phase, meta) => {
+        if (closedByCleanup) return;
+        if (phase === "open") {
+          set({
+            connection: "connected",
+            proxyAuthRequired: false,
+            errorBanner: null,
+          });
           return;
         }
-        if (!closedByCleanup) scheduleReconnect(2_000);
-        return;
-      }
-      if (closedByCleanup || isAuthBlocked()) return;
-      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const qs = new URLSearchParams(authParams).toString();
-      const wsUrl = `${proto}//${window.location.host}/ws/client${qs ? `?${qs}` : ""}`;
+        if (phase === "closed") return;
+        if (isAuthBlocked() || get().proxyAuthRequired) return;
 
-      const currentSocket = new WebSocket(wsUrl);
-      socket = currentSocket;
-
-      currentSocket.addEventListener("open", () => {
-        if (socket !== currentSocket) return;
-        lastWsActivityAt = Date.now();
-        const wasReconnect = get().lastSeq > 0;
+        const isReconnecting = meta.hasConnectedBefore || get().lastSeq > 0;
+        if (meta.browserOffline) {
+          set((s) => ({
+            connection: "offline",
+            syncing: false,
+            syncStartedAt: meta.resetElapsed ? Date.now() : (s.syncStartedAt ?? Date.now()),
+          }));
+          return;
+        }
+        set((s) => ({
+          connection: isReconnecting ? "reconnecting" : "connecting",
+          syncing: false,
+          syncStartedAt: isReconnecting
+            ? meta.resetElapsed
+              ? Date.now()
+              : (s.syncStartedAt ?? Date.now())
+            : s.syncStartedAt,
+        }));
+      },
+      onOpen: (currentSocket, { isReconnect }) => {
+        const state = get();
+        const wasReconnect = isReconnect || state.lastSeq > 0;
         awaitingHello = wasReconnect;
         set((s) => ({
           connection: "connected",
@@ -2955,24 +2910,49 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             ? { syncing: true, syncStartedAt: s.syncStartedAt ?? Date.now() }
             : { syncing: false, syncStartedAt: null }),
         }));
-        // Always handshake: the hub holds live events back until `hello` so they can never
-        // overtake the replay of missed events. First connects just join the live stream.
+
+        const selectedId = state.selectedTaskId;
+        const selectedDetailLoaded = Boolean(
+          selectedId &&
+            !isOptimisticTaskId(selectedId) &&
+            state.loadedTaskDetails[selectedId] === true,
+        );
+        const liveRunCursors = wasReconnect ? liveRuns.getTrackedCursors() : {};
+        const hasLiveCursors = Object.keys(liveRunCursors).length > 0;
+
+        // Always handshake with protocol v3 coalesced delta strategy: the hub holds live events
+        // back until the delta response is written, then flushes strictly newer live events.
         currentSocket.send(
           JSON.stringify({
             jsonrpc: "2.0",
             id: HELLO_RPC_ID,
             method: "hello",
-            params: { lastSeq: get().lastSeq, replay: wasReconnect, taskIds: scope },
+            params: {
+              lastSeq: state.lastSeq,
+              replay: wasReconnect,
+              syncStrategy: "delta",
+              ...(state.syncEpoch ? { syncEpoch: state.syncEpoch } : {}),
+              taskIds: scope,
+              ...(selectedDetailLoaded && selectedId ? { selectedTaskId: selectedId } : {}),
+              ...(hasLiveCursors ? { liveRunCursors } : {}),
+            },
           }),
         );
-        if (wasReconnect) {
-          void runResync({ force: true });
-        }
-      });
-
-      currentSocket.addEventListener("message", (msgEv) => {
-        if (socket !== currentSocket) return;
-        lastWsActivityAt = Date.now();
+      },
+      sendProbe: (ws) => {
+        const pingId = nextPingId++;
+        pendingPingId = pingId;
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: pingId,
+            method: "ping",
+            params: {},
+          }),
+        );
+        return true;
+      },
+      onMessage: (msgEv) => {
         try {
           const parsed = JSON.parse(String(msgEv.data)) as {
             id?: number | string | null;
@@ -2981,7 +2961,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             result?: unknown;
           };
           if (pendingPingId !== null && parsed.id === pendingPingId && !parsed.method) {
-            clearProbe();
+            pendingPingId = null;
+            transport.confirmProbe();
             if (
               shouldResyncAfterPong({
                 pongResult: parsed.result,
@@ -3000,16 +2981,15 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           }
           if (parsed.id === HELLO_RPC_ID && !parsed.method) {
             awaitingHello = false;
-            // Stream messages sent while disconnected are gone: re-snapshot tracked runs now that
-            // the hub applies this connection's scope.
-            if (!inFlightResync) {
-              void liveRuns.resyncAll();
-            }
             tasksAwaitingResync = new Set();
             const hello = parsed.result as
               | {
                   latestSeq?: number;
+                  syncEpoch?: string;
+                  syncMode?: ClientSyncMode;
                   resyncRequired?: boolean;
+                  pendingPermissions?: PendingPermissionRequest[];
+                  delta?: ClientSyncDelta;
                   serverVersion?: string;
                   webBuildHash?: string;
                   migrated?: HubMigrationState | null;
@@ -3017,6 +2997,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               | undefined;
             if (hello && "migrated" in hello) {
               set({ hubMigrated: hello.migrated ?? null });
+            }
+            if (typeof hello?.syncEpoch === "string" && hello.syncEpoch.length > 0) {
+              const epoch = hello.syncEpoch;
+              set({ syncEpoch: epoch });
             }
             if (typeof hello?.latestSeq === "number") {
               const helloSeq = hello.latestSeq;
@@ -3048,10 +3032,114 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                 void get().refreshSystemUpdate();
               }
             }
-            if (hello?.resyncRequired) {
-              // Too far behind for an event replay: coalesce with any active reconnect resync.
-              void runResync();
+
+            if (hello?.syncMode === "up_to_date" || hello?.syncMode === "delta") {
+              // Apply incremental live-stream ops or settled live snapshots directly from hello.
+              if (hello.delta?.liveRuns) {
+                for (const snap of hello.delta.liveRuns) {
+                  liveRuns.applySnapshot(snap);
+                }
+              }
+
+              const deltaResult = applyClientSyncDelta({
+                tasks: get().tasks,
+                loadedTaskDetails: get().loadedTaskDetails,
+                selectedTaskId: get().selectedTaskId,
+                pendingPermissions: hello.pendingPermissions,
+                delta: hello.delta,
+              });
+
+              if (
+                deltaResult.tasks !== get().tasks ||
+                deltaResult.loadedTaskDetails !== get().loadedTaskDetails ||
+                deltaResult.deletedTaskIds.length > 0
+              ) {
+                for (const deletedId of deltaResult.deletedTaskIds) {
+                  deleteComposerDraft(deletedId);
+                }
+                set((s) => {
+                  let nextLoadedEvents = s.loadedTaskEvents;
+                  let nextDetailErrors = s.taskDetailErrors;
+                  let nextTerminals = s.terminalsByTask;
+                  let nextActiveTerm = s.activeTerminalIdByTask;
+                  if (deltaResult.deletedTaskIds.length > 0) {
+                    nextLoadedEvents = { ...s.loadedTaskEvents };
+                    nextDetailErrors = { ...s.taskDetailErrors };
+                    nextTerminals = { ...s.terminalsByTask };
+                    nextActiveTerm = { ...s.activeTerminalIdByTask };
+                    for (const deletedId of deltaResult.deletedTaskIds) {
+                      delete nextLoadedEvents[deletedId];
+                      delete nextDetailErrors[deletedId];
+                      delete nextTerminals[deletedId];
+                      delete nextActiveTerm[deletedId];
+                    }
+                  }
+                  return {
+                    tasks: deltaResult.tasks,
+                    loadedTaskDetails: deltaResult.loadedTaskDetails,
+                    ...(deltaResult.deletedTaskIds.length > 0
+                      ? {
+                          loadedTaskEvents: nextLoadedEvents,
+                          taskDetailErrors: nextDetailErrors,
+                          terminalsByTask: nextTerminals,
+                          activeTerminalIdByTask: nextActiveTerm,
+                        }
+                      : {}),
+                    ...(deltaResult.selectedTaskDeleted
+                      ? { selectedTaskId: null, draftMode: true }
+                      : {}),
+                  };
+                });
+              }
+
+              const currentTasks = get().tasks;
+              pruneLiveTranscripts(currentTasks, get().liveTranscripts);
+              syncAppBadge(currentTasks);
+
+              // Ensure any newly started live run on the active task begins live-stream tracking.
+              const activeId = get().selectedTaskId;
+              const activeTask = activeId ? currentTasks.find((t) => t.id === activeId) : undefined;
+              if (activeTask && get().loadedTaskDetails[activeTask.id]) {
+                for (const run of activeTask.runs) {
+                  if (
+                    !run.transcript &&
+                    isLiveRun(run) &&
+                    !isOptimisticRunId(run.id) &&
+                    !liveRuns.isTracking(run.id)
+                  ) {
+                    void liveRuns.load(activeTask.id, run.id);
+                  }
+                }
+              }
+
+              if (
+                deltaResult.needSelectedDetailRefresh &&
+                activeId &&
+                !deltaResult.selectedTaskDeleted
+              ) {
+                void get().hydrateTask(activeId, { force: true });
+              }
+
+              const staleDomains = hello.delta?.staleDomains;
+              if (staleDomains?.nodes) void get().refreshNodes();
+              if (staleDomains?.repos) void get().refreshRepos();
+              if (staleDomains?.agents) void get().refreshAgents();
+              if (staleDomains?.profiles) void get().refreshProfiles();
+              if (staleDomains?.settings) {
+                void vaelApi.getSettings().then((r) => set({ settings: r.settings }));
+              }
+
+              maybeClearSyncing();
+              return;
+            }
+
+            if (hello?.syncMode === "full_resync" || hello?.resyncRequired) {
+              void runResync({ force: true });
             } else {
+              // Legacy protocol v2 daemon without `syncMode`: re-sync live runs incrementally.
+              if (!inFlightResync) {
+                void liveRuns.resyncAll({ incremental: true });
+              }
               maybeClearSyncing();
             }
             return;
@@ -3280,112 +3368,19 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         } catch {
           // Ignore malformed frame
         }
-      });
-
-      currentSocket.addEventListener("close", (ev) => {
-        if (closedByCleanup || socket !== currentSocket) return;
-        socket = null;
+      },
+      onClose: () => {
         awaitingHello = false;
-        clearProbe();
+        pendingPingId = null;
         if (isAuthBlocked()) {
           set({ connection: "offline", syncing: false, syncStartedAt: null });
-          return;
+          return false;
         }
-        scheduleReconnect(ev.code === 1012 ? 350 : 2_000);
-      });
-
-      currentSocket.addEventListener("error", () => {
-        if (socket !== currentSocket) return;
-        currentSocket.close();
-      });
-    };
-
-    /**
-     * Sends an application-level JSON-RPC `ping` on an apparently-open WebSocket.
-     * Mobile OSes and proxies frequently leave half-open zombie sockets in `OPEN` state
-     * after backgrounding; if no pong arrives within `WS_PROBE_TIMEOUT_MS`, we drop the
-     * dead socket immediately instead of waiting for OS TCP timeout.
-     */
-    const probeSocket = () => {
-      if (!socket || socket.readyState !== WebSocket.OPEN) return;
-      clearProbe();
-      const probedSocket = socket;
-      const pingId = nextPingId++;
-      pendingPingId = pingId;
-      try {
-        probedSocket.send(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: pingId,
-            method: "ping",
-            params: {},
-          }),
-        );
-      } catch {
-        clearProbe();
-        socket = null;
-        probedSocket.close();
-        void connect();
-        return;
-      }
-      probeTimer = setTimeout(() => {
-        probeTimer = null;
-        if (closedByCleanup || socket !== probedSocket || pendingPingId !== pingId) return;
-        pendingPingId = null;
-        socket = null;
-        awaitingHello = false;
-        probedSocket.close();
-        void connect();
-      }, WS_PROBE_TIMEOUT_MS);
-    };
-
-    const resumeConnection = (options: { reason: ConnectionWakeupReason; awayMs: number }) => {
-      if (closedByCleanup || isAuthBlocked()) return;
-      if (options.reason !== "manual" && !get().bootstrapped) return;
-
-      const action = decideForegroundAction({
-        reason: options.reason,
-        socketState: toSocketLifecycleState(socket),
-        connection: get().connection,
-        awayMs: options.awayMs,
-        msSinceLastActivity:
-          lastWsActivityAt > 0
-            ? Math.max(0, Date.now() - lastWsActivityAt)
-            : Number.POSITIVE_INFINITY,
-      });
-
-      if (action.kind === "noop") return;
-
-      if (action.kind === "probe") {
-        // Silent liveness probe: no HTTP resync and no syncing UI unless pong fails or reports a gap.
-        probeSocket();
-        return;
-      }
-
-      if (retryTimer) {
-        clearTimeout(retryTimer);
-        retryTimer = null;
-      }
-      clearProbe();
-      if (socket && socket.readyState !== WebSocket.CLOSED) {
-        const oldSocket = socket;
-        socket = null;
-        awaitingHello = false;
-        oldSocket.close();
-      }
-      if (action.resync) {
-        void runResync({ force: true });
-      }
-      void connect();
-    };
-
-    const unsubscribeWakeup = subscribeConnectionWakeup({
-      onWakeup: ({ reason, awayMs }) => {
-        resumeConnection({ reason, awayMs });
+        return true;
       },
       onOffline: () => {
-        if (closedByCleanup || isAuthBlocked()) return;
-        clearProbe();
+        awaitingHello = false;
+        pendingPingId = null;
         set((s) => ({
           connection: "offline",
           syncing: false,
@@ -3394,42 +3389,57 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       },
     });
 
+    const updateSubscription = () => {
+      const next = desiredScope();
+      if (next.length === scope.length && next.every((id) => scope.includes(id))) return;
+      for (const id of scope) {
+        if (!next.includes(id)) liveRuns.untrackTask(id);
+      }
+      for (const id of next) {
+        if (!scope.includes(id)) tasksAwaitingResync.add(id);
+      }
+      scope = next;
+      // Snapshots are taken once the hub confirms the subscription (see the response handler),
+      // so no stream message can fall between the snapshot and the first delivered one.
+      transport.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: SUBSCRIBE_RPC_ID,
+          method: "subscribe",
+          params: { taskIds: scope },
+        }),
+      );
+    };
+    const unsubscribeSelection = useVaelStore.subscribe((state, prev) => {
+      if (state.selectedTaskId !== prev.selectedTaskId) updateSubscription();
+    });
+
     set({
       reconnectNow: () => {
-        resumeConnection({ reason: "manual", awayMs: Number.POSITIVE_INFINITY });
+        transport.reconnectNow();
       },
     });
 
     const unsubscribeAuth = useVaelStore.subscribe((state, prev) => {
       if (state.hubAuthStatus === prev.hubAuthStatus) return;
       if (state.hubAuthStatus === "authenticated") {
-        void connect();
+        transport.ensureConnected();
       } else if (state.hubAuthStatus === "required" || state.hubAuthStatus === "mismatch") {
-        if (retryTimer) {
-          clearTimeout(retryTimer);
-          retryTimer = null;
-        }
-        clearProbe();
         awaitingHello = false;
-        socket?.close();
-        socket = null;
+        pendingPingId = null;
+        transport.suspend();
       }
     });
 
-    if (!isAuthBlocked()) {
-      void connect();
-    }
+    transport.start();
 
     return () => {
       closedByCleanup = true;
       unsubscribeSelection();
       unsubscribeAuth();
-      unsubscribeWakeup();
-      if (retryTimer) clearTimeout(retryTimer);
       if (refreshTimer) clearTimeout(refreshTimer);
-      clearProbe();
+      transport.stop();
       set({ reconnectNow: () => {}, syncing: false, syncStartedAt: null });
-      socket?.close();
     };
   },
 

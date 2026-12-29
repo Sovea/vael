@@ -156,6 +156,29 @@ describe("connection lifecycle decision policy", () => {
         msSinceLastActivity: 0,
       }),
     ).toEqual({ kind: "reconnect", resync: true });
+
+    // Wedged CONNECTING socket on visibility return after awayMs >= 1s -> abort & reconnect!
+    expect(
+      decideForegroundAction({
+        reason: "visibility",
+        socketState: "connecting",
+        connection: "reconnecting",
+        awayMs: 15_000,
+        msSinceLastActivity: 15_000,
+        connectingElapsedMs: 10_000,
+      }),
+    ).toEqual({ kind: "reconnect", resync: false });
+
+    // Open socket stranded in offline/reconnecting on visibility return -> probe immediately!
+    expect(
+      decideForegroundAction({
+        reason: "visibility",
+        socketState: "open",
+        connection: "offline",
+        awayMs: 5_000,
+        msSinceLastActivity: 5_000,
+      }),
+    ).toEqual({ kind: "probe" });
   });
 
   it("triggers resync after pong only when per-socket lastDeliveredSeq exceeds client lastSeq", () => {
@@ -377,7 +400,12 @@ describe("foreground resume and silent zombie socket probe", () => {
       getTask.mockClear();
 
       // 4) Zombie half-open socket: after idle pause, no pong arrives within 2.2s ->
-      //    force-closes dead socket and opens a fresh socket (which triggers hello + resync on open).
+      //    force-closes dead socket and opens a fresh socket.
+      //    With protocol v3 coalesced delta sync:
+      //    - `up_to_date` hello triggers ZERO listTasks/getTask HTTP requests while reconciling
+      //      in-memory pendingPermissions!
+      //    - `delta` hello folds changed tasks + surgical selectedTask runs with ZERO listTasks!
+      //    - `full_resync` hello falls back to full listTasks + getTask!
       visibilityState = "hidden";
       docEvents.dispatchEvent(new Event("visibilitychange"));
       await vi.advanceTimersByTimeAsync(10_000);
@@ -394,16 +422,86 @@ describe("foreground resume and silent zombie socket probe", () => {
       if (!secondSocket) throw new Error("Expected reconnect WebSocket");
       secondSocket.events.dispatchEvent(new Event("open"));
       await vi.advanceTimersByTimeAsync(0);
-      expect(listTasks).toHaveBeenCalledTimes(1);
+      // Must NOT fire unconditional listTasks before hello responds
+      expect(listTasks).not.toHaveBeenCalled();
 
-      // 5) Offline / online transitions update connection state cleanly.
+      const helloReq = JSON.parse(secondSocket.sent[0] as string) as {
+        id: number;
+        method: string;
+        params: { syncStrategy?: string; selectedTaskId?: string };
+      };
+      expect(helloReq.method).toBe("hello");
+      expect(helloReq.params.syncStrategy).toBe("delta");
+      expect(helloReq.params.selectedTaskId).toBe(t.id);
+
+      // 4a) up_to_date with a transient pending permission -> 0 HTTP requests, permission reconciled
+      secondSocket.events.dispatchEvent(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            jsonrpc: "2.0",
+            id: helloReq.id,
+            result: {
+              protocolVersion: 3,
+              syncEpoch: "ep_1",
+              syncMode: "up_to_date",
+              latestSeq: 42,
+              replayedCount: 0,
+              resyncRequired: false,
+              pendingPermissions: [
+                {
+                  requestId: "perm_1",
+                  taskId: t.id,
+                  runId: "run_1",
+                  nodeId: "node_local",
+                  toolTitle: "Run tests",
+                  options: [],
+                  createdAt: 100,
+                },
+              ],
+            },
+          }),
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(listTasks).not.toHaveBeenCalled();
+      expect(getTask).not.toHaveBeenCalled();
+      expect(useVaelStore.getState().syncing).toBe(false);
+      expect(
+        useVaelStore.getState().tasks.find((item) => item.id === t.id)?.pendingPermissions,
+      ).toHaveLength(1);
+
+      // 5) Offline / online transitions update connection state cleanly and close zombie sockets.
       winEvents.dispatchEvent(new Event("offline"));
       expect(useVaelStore.getState().connection).toBe("offline");
+      expect(secondSocket.closed).toBe(true);
 
-      // 6) Manual reconnectNow() immediately replaces the socket and resyncs.
+      // 6) Manual reconnectNow() immediately replaces the socket and supports full_resync fallback.
       useVaelStore.getState().reconnectNow();
       await vi.advanceTimersByTimeAsync(0);
       expect(createdSockets.length).toBeGreaterThanOrEqual(3);
+      const thirdSocket = createdSockets[2];
+      if (!thirdSocket) throw new Error("Expected third WebSocket");
+      thirdSocket.events.dispatchEvent(new Event("open"));
+      thirdSocket.events.dispatchEvent(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              protocolVersion: 3,
+              syncEpoch: "ep_2",
+              syncMode: "full_resync",
+              latestSeq: 99,
+              replayedCount: 0,
+              resyncRequired: true,
+              pendingPermissions: [],
+            },
+          }),
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(listTasks).toHaveBeenCalledTimes(1);
+      expect(useVaelStore.getState().syncEpoch).toBe("ep_2");
     } finally {
       cleanup();
       resetHostBridgeForTesting();

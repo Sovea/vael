@@ -93,10 +93,45 @@ import {
 
 /** Live stream ops are coalesced per run for this long before a `vael.runStream` broadcast. */
 const STREAM_COALESCE_MS = 50;
+/** Bounded per-run stream history retained in memory for incremental client resume. */
+const MAX_STREAM_HISTORY_MESSAGES = 256;
+const MAX_STREAM_HISTORY_CHARS = 256_000;
 /** Buffered text deltas are journaled (and acked to the node) at least this often... */
 const JOURNAL_FLUSH_MS = 1_000;
 /** ...or as soon as this many characters are buffered. */
 const JOURNAL_FLUSH_CHARS = 8_000;
+
+function estimateStreamOpsChars(ops: readonly RunStreamOp[]): number {
+  let total = 0;
+  for (const op of ops) {
+    if (op.kind === "delta") {
+      total += op.text.length;
+    } else if (op.kind === "tool_use") {
+      total += op.name.length + op.toolCallId.length;
+      if (typeof op.input === "string") {
+        total += op.input.length;
+      } else if (op.input !== undefined) {
+        try {
+          total += JSON.stringify(op.input).length;
+        } catch {
+          total += 128;
+        }
+      }
+    } else {
+      total += op.toolCallId.length;
+      if (typeof op.output === "string") {
+        total += op.output.length;
+      } else if (op.output !== undefined) {
+        try {
+          total += JSON.stringify(op.output).length;
+        } catch {
+          total += 128;
+        }
+      }
+    }
+  }
+  return total;
+}
 
 export class RunService extends ControlPlaneService {
   private runTokenKey: Buffer | null = null;
@@ -228,7 +263,7 @@ export class RunService extends ControlPlaneService {
     }
   }
 
-  /** Broadcasts buffered ops on `vael.runStream` (transient: clients resync via snapshots). */
+  /** Broadcasts buffered ops on `vael.runStream` and retains a bounded tail for incremental resume. */
   private flushRunStream(ctx: RunIngestionContext): void {
     if (ctx.streamTimer) {
       clearTimeout(ctx.streamTimer);
@@ -244,6 +279,21 @@ export class RunService extends ControlPlaneService {
       streamSeq: this.streamSeq,
       ops,
     };
+    const msgChars = estimateStreamOpsChars(ops);
+    ctx.streamHistory.push(message);
+    ctx.streamHistoryChars += msgChars;
+    while (
+      ctx.streamHistory.length > MAX_STREAM_HISTORY_MESSAGES ||
+      (ctx.streamHistory.length > 0 && ctx.streamHistoryChars > MAX_STREAM_HISTORY_CHARS)
+    ) {
+      const evicted = ctx.streamHistory.shift();
+      if (!evicted) break;
+      ctx.streamHistoryChars = Math.max(
+        0,
+        ctx.streamHistoryChars - estimateStreamOpsChars(evicted.ops),
+      );
+      ctx.streamHistoryBaseSeq = evicted.streamSeq;
+    }
     this.ctx.emitTransient("vael.runStream", message);
   }
 
@@ -349,10 +399,14 @@ export class RunService extends ControlPlaneService {
   }
 
   /**
-   * Current transcript of a run plus the `vael.runStream` position it includes. Clients apply
-   * stream messages with a higher `streamSeq` on top of it.
+   * Current transcript of a run plus the `vael.runStream` position it includes. When
+   * `sinceStreamSeq` falls within the run's retained in-memory stream history, returns only the
+   * missed incremental ops (`incremental: true`) instead of serializing the entire transcript.
    */
-  async getRunLiveSnapshot(runId: string): Promise<RunLiveSnapshot> {
+  async getRunLiveSnapshot(
+    runId: string,
+    options?: { sinceStreamSeq?: number },
+  ): Promise<RunLiveSnapshot> {
     return this.runIngestLock.withLock(runId, async () => {
       const row = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
       if (!row) {
@@ -364,7 +418,37 @@ export class RunService extends ControlPlaneService {
           (row.currentDispatchId && (row.status === "running" || row.status === "starting")
             ? this.getOrRehydrateRunContext(row)
             : null);
-        if (ctx) this.flushRunStream(ctx);
+        if (ctx) {
+          this.flushRunStream(ctx);
+          const since = options?.sinceStreamSeq;
+          if (
+            typeof since === "number" &&
+            Number.isFinite(since) &&
+            since > 0 &&
+            since >= ctx.streamHistoryBaseSeq &&
+            since <= this.streamSeq
+          ) {
+            const ops: RunStreamOp[] = [];
+            for (const msg of ctx.streamHistory) {
+              if (msg.streamSeq <= since) continue;
+              for (const op of msg.ops) {
+                if (op.kind === "delta") {
+                  appendDeltaOp(ops, op.channel, op.text);
+                } else {
+                  ops.push(op);
+                }
+              }
+            }
+            return {
+              runId,
+              live: true,
+              streamSeq: this.streamSeq,
+              transcript: null,
+              incremental: true,
+              ops,
+            };
+          }
+        }
         return {
           runId,
           live: true,
@@ -1658,6 +1742,7 @@ export class RunService extends ControlPlaneService {
           // A redelivered start (hub restart mid-dispatch) resumes from the dispatch's journal.
           this.replayRunJournal(runId, dispatchId) ?? new TranscriptAccumulator(),
           0,
+          this.streamSeq,
         ),
       );
     }
@@ -1754,6 +1839,7 @@ export class RunService extends ControlPlaneService {
       },
       transcript,
       row.lastNodeEventSeq,
+      this.streamSeq,
     );
     this.runContexts.set(row.id, ctx);
     return ctx;
@@ -2474,13 +2560,43 @@ export class RunService extends ControlPlaneService {
     return this.mapRunRow(row, false, attMap.get(row.id) ?? []);
   }
 
-  getRun(runId: string): RunRecord {
+  getRun(runId: string, options?: { compactTools?: boolean }): RunRecord {
     const row = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
     if (!row) {
       throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
     }
     const attMap = this.services.attachments.getAttachmentsByRunIds([row.id]);
-    return this.mapRunRow(row, true, attMap.get(row.id) ?? []);
+    return this.mapRunRow(
+      row,
+      true,
+      attMap.get(row.id) ?? [],
+      undefined,
+      options?.compactTools ? { compactTools: true } : undefined,
+    );
+  }
+
+  /** Batch-loads specific runs (e.g. for surgical client sync deltas) in ascending chronological order. */
+  getRunsByIds(runIds: readonly string[], options?: { compactTools?: boolean }): RunRecord[] {
+    const uniqueIds = [...new Set(runIds)].filter(Boolean);
+    if (uniqueIds.length === 0) return [];
+    const rows = this.ctx.db
+      .select()
+      .from(runs)
+      .where(and(inArray(runs.id, uniqueIds), isNull(runs.supersededByRewindId)))
+      .orderBy(asc(runs.createdAt), asc(runs.id))
+      .all();
+    if (rows.length === 0) return [];
+    const attMap = this.services.attachments.getAttachmentsByRunIds(rows.map((r) => r.id));
+    const transcriptMap = this.ctx.getRunTranscriptJsonMap(rows);
+    return rows.map((row) =>
+      this.mapRunRow(
+        row,
+        true,
+        attMap.get(row.id) ?? [],
+        transcriptMap.get(row.id) ?? null,
+        options?.compactTools ? { compactTools: true } : undefined,
+      ),
+    );
   }
 
   /** Returns the full, untruncated tool call payload for on-demand expansion in the UI. */

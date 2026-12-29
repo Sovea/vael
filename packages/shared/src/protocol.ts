@@ -39,14 +39,53 @@ import {
   NodeProxyConfigInputSchema,
   type NodeProxyTestResult,
 } from "./proxy.js";
+import type { RunLiveSnapshot } from "./transcript.js";
 import type { NodeSelfUpdateRequest, NodeSelfUpdateResult, UpdateStrategy } from "./version.js";
 
 export const PROTOCOL_VERSION = 1 as const;
 /**
  * Version of the `/ws/client` protocol (independent of the node protocol above).
  * 2: live run text arrives as `vael.runStream`; detail events are scoped by `subscribe`.
+ * 3: coalesced state-diff delta catch-up in `hello` (`syncMode`, `syncEpoch`, entity-level
+ *    delta + in-memory `pendingPermissions`) and incremental live-stream resume (`sinceStreamSeq`).
  */
-export const CLIENT_PROTOCOL_VERSION = 2 as const;
+export const CLIENT_PROTOCOL_VERSION = 3 as const;
+
+export type ClientSyncMode = "up_to_date" | "delta" | "full_resync";
+
+export interface ClientSyncSelectedTaskDelta {
+  taskId: string;
+  /** Latest summary metadata for the selected task (mounts, status, title, queue, etc.). */
+  taskSummary?: TaskDetail;
+  /** Only runs created or mutated since `lastSeq` (compact tool payloads, transcripts included when settled). */
+  updatedRuns: RunRecord[];
+  /**
+   * True when non-run detail collections (decisions, artifacts, rewinds, reviews, counsels,
+   * mounts, or retracted/rewound runs) changed and the client should refresh selected task detail.
+   */
+  detailInvalidated: boolean;
+}
+
+export interface ClientSyncStaleDomains {
+  nodes?: boolean;
+  repos?: boolean;
+  agents?: boolean;
+  profiles?: boolean;
+  settings?: boolean;
+}
+
+export interface ClientSyncDelta {
+  /** Summary snapshots of tasks created or updated since `lastSeq` (excludes deleted tasks). */
+  changedTasks: TaskDetail[];
+  /** IDs of tasks deleted since `lastSeq`. */
+  deletedTaskIds: string[];
+  /** Surgical update for the currently selected task when its detail is already hydrated. */
+  selectedTask?: ClientSyncSelectedTaskDelta;
+  /** Domain-level invalidation flags; only domains with actual events since `lastSeq` are set. */
+  staleDomains: ClientSyncStaleDomains;
+  /** Live run catch-up payloads (incremental ops when buffered, or full snapshot fallback). */
+  liveRuns?: RunLiveSnapshot[];
+}
 
 // --- JSON-RPC 2.0 Wire Envelopes ---
 

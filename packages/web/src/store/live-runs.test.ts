@@ -124,4 +124,70 @@ describe("LiveRunTracker", () => {
     flush();
     expect(published.run_1?.assistantText).toBe("fresh");
   });
+
+  it("exposes tracked cursors and applies incremental ops from hello delta or resyncAll without rebuilding", async () => {
+    const fetchCalls: Array<{ runId: string; sinceStreamSeq?: number }> = [];
+    const snapshots = new Map<string, ReturnType<typeof deferred<RunLiveSnapshot>>>();
+    const published: Record<string, RunTranscript | null> = {};
+    let pendingFlush: (() => void) | null = null;
+    const tracker = new LiveRunTracker({
+      fetchSnapshot: (runId, options) => {
+        fetchCalls.push({ runId, sinceStreamSeq: options?.sinceStreamSeq });
+        const d = deferred<RunLiveSnapshot>();
+        snapshots.set(`${runId}:${fetchCalls.length}`, d);
+        return d.promise;
+      },
+      publish: (updates) => Object.assign(published, updates),
+      schedule: (flush) => {
+        pendingFlush = flush;
+      },
+    });
+    const flush = () => {
+      const fn = pendingFlush;
+      pendingFlush = null;
+      fn?.();
+    };
+
+    const initial = tracker.load("tsk_1", "run_1");
+    snapshots.get("run_1:1")?.resolve({
+      runId: "run_1",
+      live: true,
+      streamSeq: 100,
+      transcript: transcriptOf("hello"),
+    });
+    await initial;
+    flush();
+    expect(tracker.getTrackedCursors()).toEqual({ run_1: 100 });
+    expect(published.run_1?.assistantText).toBe("hello");
+
+    // Apply incremental ops delivered inside a protocol v3 hello delta (0 extra HTTP calls).
+    tracker.applySnapshot({
+      runId: "run_1",
+      live: true,
+      streamSeq: 105,
+      transcript: null,
+      incremental: true,
+      ops: [{ kind: "delta", channel: "assistant", text: " world" }],
+    });
+    flush();
+    expect(tracker.getTrackedCursors()).toEqual({ run_1: 105 });
+    expect(published.run_1?.assistantText).toBe("hello world");
+    expect(fetchCalls).toHaveLength(1);
+
+    // resyncAll() passes sinceStreamSeq=105 and applies incremental ops cleanly.
+    const resyncPromise = tracker.resyncAll({ incremental: true });
+    expect(fetchCalls[1]).toEqual({ runId: "run_1", sinceStreamSeq: 105 });
+    snapshots.get("run_1:2")?.resolve({
+      runId: "run_1",
+      live: true,
+      streamSeq: 108,
+      transcript: null,
+      incremental: true,
+      ops: [{ kind: "delta", channel: "assistant", text: "!" }],
+    });
+    await resyncPromise;
+    flush();
+    expect(tracker.getTrackedCursors()).toEqual({ run_1: 108 });
+    expect(published.run_1?.assistantText).toBe("hello world!");
+  });
 });

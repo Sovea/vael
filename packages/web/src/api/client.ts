@@ -329,11 +329,15 @@ async function apiFetch<T>(
  * `Authorization` header on a WebSocket handshake, so the saved token is exchanged for a
  * short-lived single-use ticket instead of being placed in the URL.
  */
-export async function buildWsAuthParams(): Promise<Record<string, string>> {
+export async function buildWsAuthParams(options?: {
+  signal?: AbortSignal;
+}): Promise<Record<string, string>> {
   if (!getSavedAuthToken()) return {};
   const { ticket } = await apiFetch<{ ticket: string; expiresAt: number }>(
     "POST",
     "/api/ws-tickets",
+    undefined,
+    options,
   );
   return { ticket };
 }
@@ -1629,8 +1633,16 @@ export const vaelApi = {
       undefined,
       options?.signal ? { signal: options.signal } : undefined,
     ),
-  getRunLiveSnapshot: (runId: string) =>
-    apiFetch<{ snapshot: RunLiveSnapshot }>("GET", `/api/runs/${encodeURIComponent(runId)}/live`),
+  getRunLiveSnapshot: (runId: string, options?: { sinceStreamSeq?: number }) => {
+    const qs =
+      options?.sinceStreamSeq !== undefined && options.sinceStreamSeq > 0
+        ? `?sinceStreamSeq=${encodeURIComponent(String(options.sinceStreamSeq))}`
+        : "";
+    return apiFetch<{ snapshot: RunLiveSnapshot }>(
+      "GET",
+      `/api/runs/${encodeURIComponent(runId)}/live${qs}`,
+    );
+  },
 
   listEvents: (
     sinceSeq = 0,
