@@ -770,19 +770,6 @@ export class RunService extends ControlPlaneService {
       if (!input.nodeId && nodeTags.length > 0) {
         return this.services.agents.resolveNodeForProfile(undefined, nodeTags, agentId);
       }
-      if (!input.nodeId && agentId && this.ctx.executors.size > 1) {
-        const fallbackId = fallback && this.ctx.executors.has(fallback) ? fallback : null;
-        const fallbackReady = fallbackId
-          ? this.services.agents.getAgentConfigRow(fallbackId, agentId)?.enabled === 1
-          : false;
-        if (!fallbackReady) {
-          for (const id of this.ctx.executors.keys()) {
-            if (this.services.agents.getAgentConfigRow(id, agentId)?.enabled === 1) {
-              return id;
-            }
-          }
-        }
-      }
       return this.services.nodes.resolveTargetNodeId(input.nodeId ?? fallback);
     }
 

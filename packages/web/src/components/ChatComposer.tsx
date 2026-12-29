@@ -100,7 +100,6 @@ import {
   classifyRepoPlacement,
   groupReposForMachineIsolation,
   type RepoMountPolicy,
-  resolveAutoFollowNodeForRepo,
   resolveRepoMountPolicy,
 } from "../lib/mount-policy.js";
 import {
@@ -2867,38 +2866,21 @@ export function ChatComposer({
 
     if (candidate.kind === "repo" && candidate.repoSlugs) {
       if (mode === "draft") {
-        if (candidate.repoSlugs.length === 1 && candidate.repoSlugs[0]) {
-          const matchedRepo = repos.find((r) => r.slug === candidate.repoSlugs?.[0]);
-          const autoNode = resolveAutoFollowNodeForRepo({
-            selectedNodeId,
-            effectiveNodeId,
-            selectedRepos,
-            repo: matchedRepo,
-            nodes,
-          });
-          if (autoNode && matchedRepo) {
-            handleSelectTargetNode(autoNode.id);
-            toast.info(
-              t("composer.machine.autoSwitchedToast", {
-                machine: autoNode.name,
-                slug: matchedRepo.slug,
-              }),
-            );
-          }
-        }
+        // Never silently switch the target device on @mention; staging surfaces an explicit
+        // 1-click switch banner when a repo only exists locally on another device.
         addInitialRepos(candidate.repoSlugs, { fromMention: true });
       } else if (mode === "reply") {
-        const mountedSlugs = new Set(mountedRepos.map((m) => m.mountSlug));
+        const mountedSlugsOnNode = new Set(nodeMountedRepos.map((m) => m.mountSlug));
         if (candidate.repoSlugs.length === 1 && candidate.repoSlugs[0]) {
           const single = candidate.repoSlugs[0];
-          if (mountedSlugs.has(single)) {
+          if (mountedSlugsOnNode.has(single)) {
             setCwdScope(`repos/${single}`);
           } else if (onRequestMountRepo) {
             void onRequestMountRepo(single);
           }
         } else if (onRequestMountRepo) {
           for (const slug of candidate.repoSlugs) {
-            if (!mountedSlugs.has(slug)) {
+            if (!mountedSlugsOnNode.has(slug)) {
               void onRequestMountRepo(slug);
             }
           }
@@ -4133,113 +4115,6 @@ export function ChatComposer({
           data-live-actions={showLiveDraftActions ? "true" : "false"}
         >
           <div className={styles.composerControls}>
-            {/* Quiet Device Capsule (multi-device only; unified across Draft & Reply) */}
-            {showNodeCapsule && effectiveNode && (
-              <AdaptiveOverlay.Root open={nodePickerOpen} onOpenChange={setNodePickerOpen}>
-                <AdaptiveOverlay.Trigger
-                  className={styles.nodeCapsule}
-                  data-targeted={isExplicitlyTargeted ? "true" : "false"}
-                  data-offline={isTargetNodeOffline ? "true" : "false"}
-                  aria-label={t("composer.dispatch.chooseMachineAria")}
-                  title={effectiveNode.name}
-                >
-                  <span
-                    className={styles.machineDot}
-                    data-state={getMachineBeaconState(effectiveNode)}
-                  />
-                  <span className={styles.nodeCapsuleName}>{effectiveNode.name}</span>
-                  <ChevronDown size={11} className={styles.nodeCapsuleChevron} />
-                </AdaptiveOverlay.Trigger>
-                <AdaptiveOverlay.Content
-                  title={t("composer.dispatch.pickerTitle")}
-                  side="top"
-                  align="start"
-                  sideOffset={8}
-                  className={styles.dispatchPopup}
-                  initialFocus={skipTouchInitialFocus}
-                >
-                  <div className={styles.dispatchList}>
-                    {sortedNodesForPicker.map((node) => {
-                      const isSelected = node.id === effectiveNode.id;
-                      const isDefault = node.id === defaultOnlineNodeId;
-                      const localCount = getNodeLocalRepoCount(node.id, repos);
-                      const cachedNodeAgents = agentsByNode[node.id];
-                      const configuredCount = cachedNodeAgents
-                        ? cachedNodeAgents.filter((a) => a.configured && a.enabled).length
-                        : null;
-                      return (
-                        <button
-                          key={node.id}
-                          type="button"
-                          className={styles.dispatchOption}
-                          data-selected={isSelected ? "true" : "false"}
-                          data-offline={node.status === "offline" ? "true" : "false"}
-                          onClick={() => {
-                            handleSelectTargetNode(node.id);
-                            setNodePickerOpen(false);
-                          }}
-                        >
-                          <div className={styles.dispatchOptionTop}>
-                            <span className={styles.dispatchOptionIdentity}>
-                              <span
-                                className={styles.machineDot}
-                                data-state={getMachineBeaconState(node)}
-                              />
-                              <span className={styles.dispatchOptionName}>{node.name}</span>
-                            </span>
-                            <span className={styles.dispatchOptionRight}>
-                              {node.status === "offline" ? (
-                                <span className={styles.dispatchStatusMuted}>
-                                  {t("common.status.offline")}
-                                </span>
-                              ) : node.status === "draining" ? (
-                                <span className={styles.dispatchStatusWarn}>
-                                  {t("composer.machine.status.draining")}
-                                </span>
-                              ) : isDefault ? (
-                                <span className={styles.dispatchStatusMuted}>
-                                  {t("composer.branch.role.default")}
-                                </span>
-                              ) : null}
-                              {isSelected && <Check size={13} color="var(--accent-interactive)" />}
-                            </span>
-                          </div>
-                          <div className={styles.dispatchOptionMeta}>
-                            <span>{getMachineTopologyLabelLocalized(node, t)}</span>
-                            <span className="mono">
-                              {node.os} {node.arch}
-                            </span>
-                            <span>
-                              {localCount === 0
-                                ? t("composer.dispatch.noLocalRepos")
-                                : t("common.units.repos", { count: localCount })}
-                            </span>
-                            {configuredCount !== null && (
-                              <span>
-                                {t("composer.dispatch.providerCount", { count: configuredCount })}
-                              </span>
-                            )}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div className={styles.dispatchFooter}>
-                    <button
-                      type="button"
-                      className={styles.dispatchManageBtn}
-                      onClick={() => {
-                        setNodePickerOpen(false);
-                        openSettings("nodes");
-                      }}
-                    >
-                      {t("composer.dispatch.manageMachines")}
-                    </button>
-                  </div>
-                </AdaptiveOverlay.Content>
-              </AdaptiveOverlay.Root>
-            )}
-
             {/* Unified Capsule Trigger + Adaptive Model Picker */}
             <AdaptiveOverlay.Root open={pickerOpen} onOpenChange={setPickerOpen}>
               <AdaptiveOverlay.Trigger
@@ -5248,6 +5123,113 @@ export function ChatComposer({
                   })),
                 ]}
               />
+            )}
+
+            {/* Quiet Tertiary Device Trigger (multi-device only; subordinate to Model & Scope) */}
+            {showNodeCapsule && effectiveNode && (
+              <AdaptiveOverlay.Root open={nodePickerOpen} onOpenChange={setNodePickerOpen}>
+                <AdaptiveOverlay.Trigger
+                  className={styles.nodeCapsule}
+                  data-targeted={isExplicitlyTargeted ? "true" : "false"}
+                  data-offline={isTargetNodeOffline ? "true" : "false"}
+                  aria-label={t("composer.dispatch.chooseMachineAria")}
+                  title={effectiveNode.name}
+                >
+                  <span
+                    className={styles.machineDot}
+                    data-state={getMachineBeaconState(effectiveNode)}
+                  />
+                  <span className={styles.nodeCapsuleName}>{effectiveNode.name}</span>
+                  <ChevronDown size={10} className={styles.nodeCapsuleChevron} />
+                </AdaptiveOverlay.Trigger>
+                <AdaptiveOverlay.Content
+                  title={t("composer.dispatch.pickerTitle")}
+                  side="top"
+                  align="start"
+                  sideOffset={8}
+                  className={styles.dispatchPopup}
+                  initialFocus={skipTouchInitialFocus}
+                >
+                  <div className={styles.dispatchList}>
+                    {sortedNodesForPicker.map((node) => {
+                      const isSelected = node.id === effectiveNode.id;
+                      const isDefault = node.id === defaultOnlineNodeId;
+                      const localCount = getNodeLocalRepoCount(node.id, repos);
+                      const cachedNodeAgents = agentsByNode[node.id];
+                      const configuredCount = cachedNodeAgents
+                        ? cachedNodeAgents.filter((a) => a.configured && a.enabled).length
+                        : null;
+                      return (
+                        <button
+                          key={node.id}
+                          type="button"
+                          className={styles.dispatchOption}
+                          data-selected={isSelected ? "true" : "false"}
+                          data-offline={node.status === "offline" ? "true" : "false"}
+                          onClick={() => {
+                            handleSelectTargetNode(node.id);
+                            setNodePickerOpen(false);
+                          }}
+                        >
+                          <div className={styles.dispatchOptionTop}>
+                            <span className={styles.dispatchOptionIdentity}>
+                              <span
+                                className={styles.machineDot}
+                                data-state={getMachineBeaconState(node)}
+                              />
+                              <span className={styles.dispatchOptionName}>{node.name}</span>
+                            </span>
+                            <span className={styles.dispatchOptionRight}>
+                              {node.status === "offline" ? (
+                                <span className={styles.dispatchStatusMuted}>
+                                  {t("common.status.offline")}
+                                </span>
+                              ) : node.status === "draining" ? (
+                                <span className={styles.dispatchStatusWarn}>
+                                  {t("composer.machine.status.draining")}
+                                </span>
+                              ) : isDefault ? (
+                                <span className={styles.dispatchStatusMuted}>
+                                  {t("composer.branch.role.default")}
+                                </span>
+                              ) : null}
+                              {isSelected && <Check size={13} color="var(--accent-interactive)" />}
+                            </span>
+                          </div>
+                          <div className={styles.dispatchOptionMeta}>
+                            <span>{getMachineTopologyLabelLocalized(node, t)}</span>
+                            <span className="mono">
+                              {node.os} {node.arch}
+                            </span>
+                            <span>
+                              {localCount === 0
+                                ? t("composer.dispatch.noLocalRepos")
+                                : t("common.units.repos", { count: localCount })}
+                            </span>
+                            {configuredCount !== null && (
+                              <span>
+                                {t("composer.dispatch.providerCount", { count: configuredCount })}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className={styles.dispatchFooter}>
+                    <button
+                      type="button"
+                      className={styles.dispatchManageBtn}
+                      onClick={() => {
+                        setNodePickerOpen(false);
+                        openSettings("nodes");
+                      }}
+                    >
+                      {t("composer.dispatch.manageMachines")}
+                    </button>
+                  </div>
+                </AdaptiveOverlay.Content>
+              </AdaptiveOverlay.Root>
             )}
 
             <input

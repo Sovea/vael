@@ -707,7 +707,7 @@ function triggerBrowserDownload(href: string, filename: string): void {
 export async function downloadTaskFile(
   taskId: string,
   filePath: string,
-  options?: { filename?: string; sizeBytes?: number | null; maxBytes?: number },
+  options?: { filename?: string; sizeBytes?: number | null; maxBytes?: number; nodeId?: string },
 ): Promise<{ filename: string; sizeBytes: number | null }> {
   if (
     typeof options?.maxBytes === "number" &&
@@ -729,7 +729,8 @@ export async function downloadTaskFile(
 
   const fallbackName =
     options?.filename?.trim() || filePath.trim().split(/[\\/]/).filter(Boolean).pop() || "download";
-  const url = `/api/tasks/${encodeURIComponent(taskId)}/files/raw?path=${encodeURIComponent(filePath)}&download=1`;
+  const nodeParam = options?.nodeId ? `&nodeId=${encodeURIComponent(options.nodeId)}` : "";
+  const url = `/api/tasks/${encodeURIComponent(taskId)}/files/raw?path=${encodeURIComponent(filePath)}&download=1${nodeParam}`;
   const token = getSavedAuthToken();
 
   if (!token && typeof options?.sizeBytes === "number" && options.sizeBytes > 25_000_000) {

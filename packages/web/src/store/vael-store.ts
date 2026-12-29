@@ -153,6 +153,7 @@ export type InspectorPreviewPayload =
       taskId: string;
       filePath: string;
       label: string;
+      nodeId?: string;
       startLine?: number;
       endLine?: number;
     }

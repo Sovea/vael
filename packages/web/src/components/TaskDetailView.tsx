@@ -56,9 +56,21 @@ import {
 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import * as m from "motion/react-m";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { ApiError, vaelApi } from "../api/client.js";
-import { deleteComposerDraft, getComposerDraft } from "../lib/composer-drafts.js";
+import {
+  deleteComposerDraft,
+  getComposerDraft,
+  subscribeComposerDrafts,
+} from "../lib/composer-drafts.js";
 import { counselNeedsDecision, counselTargetRunId } from "../lib/counsel.js";
 import { isCoarsePointerDevice, skipTouchInitialFocus } from "../lib/input-device.js";
 import { deriveRunLiveState, fileBasename, isUserStoppedRun } from "../lib/live-activity.js";
@@ -314,6 +326,18 @@ export function TaskDetailView({
   const nodeNameById = useMemo(() => new Map(nodes.map((n) => [n.id, n.name])), [nodes]);
   const primaryNodeId = useMemo(() => getTaskPrimaryNodeId(task), [task]);
   const primaryNode = primaryNodeId ? (nodeById.get(primaryNodeId) ?? null) : null;
+  const composerDraft = useSyncExternalStore(
+    subscribeComposerDrafts,
+    () => getComposerDraft(task.id),
+    () => getComposerDraft(task.id),
+  );
+  const activeComposerNodeId =
+    composerDraft.selectedNodeId && nodeById.has(composerDraft.selectedNodeId)
+      ? composerDraft.selectedNodeId
+      : primaryNodeId;
+  const activeComposerNode = activeComposerNodeId
+    ? (nodeById.get(activeComposerNodeId) ?? null)
+    : null;
   const participatingNodes = useMemo(() => {
     const seen = new Set<string>();
     const list: typeof nodes = [];
@@ -559,7 +583,7 @@ export function TaskDetailView({
   }, [diffKnownPaths, task.mounts, task.artifacts]);
 
   const handleOpenFilePreview = useCallback(
-    (ref: ParsedFileReference) => {
+    (ref: ParsedFileReference, nodeId?: string) => {
       anchorOnPreviewOpenRef.current();
       const label = fileBasename(ref.path) || ref.path;
       onOpenPreview({
@@ -567,6 +591,7 @@ export function TaskDetailView({
         taskId: task.id,
         filePath: ref.path,
         label,
+        nodeId,
         startLine: ref.startLine,
         endLine: ref.endLine,
       });
@@ -595,12 +620,13 @@ export function TaskDetailView({
   );
   const relatedSuggestions = useMemo(() => {
     const suggestions = computeRelatedRepoSuggestions(activeMountSlugs, repos, repoEdges, 3);
-    if (nodes.length < 2 || !primaryNodeId) return suggestions;
+    if (nodes.length < 2 || !activeComposerNodeId) return suggestions;
     return suggestions.filter(
       (sug) =>
-        classifyRepoForMachine(sug.repo, primaryNodeId, nodes).availability !== "other_local_only",
+        classifyRepoForMachine(sug.repo, activeComposerNodeId, nodes).availability !==
+        "other_local_only",
     );
-  }, [activeMountSlugs, repos, repoEdges, nodes, primaryNodeId]);
+  }, [activeMountSlugs, repos, repoEdges, nodes, activeComposerNodeId]);
   const normalizedQuickMountSearch = quickMountSearch.trim().toLowerCase();
   const filteredQuickMountRepos = useMemo(
     () =>
@@ -614,8 +640,8 @@ export function TaskDetailView({
     [repos, normalizedQuickMountSearch],
   );
   const groupedQuickMountRepos = useMemo(
-    () => groupReposForMachine(filteredQuickMountRepos, primaryNodeId, nodes),
-    [filteredQuickMountRepos, primaryNodeId, nodes],
+    () => groupReposForMachine(filteredQuickMountRepos, activeComposerNodeId, nodes),
+    [filteredQuickMountRepos, activeComposerNodeId, nodes],
   );
   const effectiveMountNodeId = mountTargetNodeId || primaryNodeId;
   const effectiveMountNode = effectiveMountNodeId
@@ -1535,7 +1561,7 @@ export function TaskDetailView({
     try {
       await vaelApi.mountRepo(task.id, {
         repoRef: slug,
-        nodeId: primaryNodeId ?? undefined,
+        nodeId: activeComposerNodeId ?? undefined,
         mountMode: options?.mountMode,
         baseRef: options?.baseRef,
         fetchRemote: options?.fetchRemote,
@@ -1938,7 +1964,7 @@ export function TaskDetailView({
         idlePlaceholder=""
         taskId={run.taskId}
         baseDir={run.cwdScope}
-        onOpenFile={handleOpenFilePreview}
+        onOpenFile={(ref) => handleOpenFilePreview(ref, run.nodeId)}
         onOpenToolOutput={handleOpenToolOutputPreview}
         onOpenInspectorTool={onOpenInspectorTool}
         knownFileRefs={knownFileRefs}
@@ -2018,7 +2044,7 @@ export function TaskDetailView({
             <WorkspaceMountEventCard
               event={item.event}
               skillPathByNamespacedName={skillPathByNamespacedName}
-              onOpenFile={handleOpenFilePreview}
+              onOpenFile={(ref) => handleOpenFilePreview(ref, item.event.nodeId ?? undefined)}
               onOpenInspectorTool={onOpenInspectorTool}
             />
           </div>
@@ -2113,7 +2139,7 @@ export function TaskDetailView({
             onEditFromHere={handleStartEditFromHere}
             onRetractRun={handleRetractRun}
             onUndoRewind={handleUndoRewind}
-            onOpenFile={handleOpenFilePreview}
+            onOpenFile={(ref) => handleOpenFilePreview(ref, run.nodeId)}
             onOpenToolOutput={handleOpenToolOutputPreview}
             onOpenInspectorTool={onOpenInspectorTool}
           />
@@ -2511,7 +2537,7 @@ export function TaskDetailView({
         <BranchPickerPanel
           repoRef={quickMountBranchRepo.id}
           repoLabel={quickMountBranchRepo.slug}
-          nodeId={primaryNodeId ?? undefined}
+          nodeId={activeComposerNodeId ?? undefined}
           excludeTaskId={task.id}
           fetchRemote={quickMountFetchRemote}
           onFetchRemoteChange={setQuickMountFetchRemote}
@@ -2566,13 +2592,13 @@ export function TaskDetailView({
         <div className={ws.repoPickerScroll}>
           {filteredQuickMountRepos.length === 0 ? (
             <div className={ws.repoPickerEmpty}>{t("tasks.detail.quickMount.noMatchingRepos")}</div>
-          ) : nodes.length >= 2 && primaryNode ? (
+          ) : nodes.length >= 2 && activeComposerNode ? (
             <>
               {groupedQuickMountRepos.local.length > 0 && (
                 <>
                   <div className={ws.repoPickerSection}>
                     <span>
-                      {t("tasks.detail.quickMount.onMachine", { machine: primaryNode.name })}
+                      {t("tasks.detail.quickMount.onMachine", { machine: activeComposerNode.name })}
                     </span>
                     <span className="mono">{groupedQuickMountRepos.local.length}</span>
                   </div>
@@ -2634,7 +2660,9 @@ export function TaskDetailView({
                 <>
                   <div className={ws.repoPickerSection}>
                     <span>
-                      {t("tasks.detail.quickMount.remoteCloneOn", { machine: primaryNode.name })}
+                      {t("tasks.detail.quickMount.remoteCloneOn", {
+                        machine: activeComposerNode.name,
+                      })}
                     </span>
                     <span className="mono">{groupedQuickMountRepos.remoteClone.length}</span>
                   </div>

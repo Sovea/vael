@@ -80,6 +80,18 @@ export function getMachineTopologyLabel(
 }
 
 export function getTaskPrimaryNodeId(task: TaskDetail): string | null {
+  for (let i = task.runs.length - 1; i >= 0; i -= 1) {
+    const run = task.runs[i];
+    if (
+      run &&
+      !run.parentRunId &&
+      run.triggerKind !== "review" &&
+      run.triggerKind !== "counsel" &&
+      run.nodeId
+    ) {
+      return run.nodeId;
+    }
+  }
   if (task.preferredNodeId) return task.preferredNodeId;
   const activeMount = task.mounts.find((m) => m.status === "mounted") ?? task.mounts[0];
   if (activeMount?.nodeId) return activeMount.nodeId;

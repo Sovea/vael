@@ -177,7 +177,7 @@ export function FilePreviewPane({
 
         const res = await vaelApi.readTaskFile(
           filePayload.taskId,
-          { filePath: filePayload.filePath },
+          { filePath: filePayload.filePath, nodeId: filePayload.nodeId },
           { signal: controller.signal },
         );
         if (loadSeqRef.current !== seq) return;

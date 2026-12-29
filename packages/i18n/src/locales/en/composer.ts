@@ -150,7 +150,6 @@ export const composerEn = {
   "draft.untitledTask": "Untitled Task",
   "dropScrim.hint": "Images, code, documents, or pasted snippets",
   "dropScrim.title": "Drop files to attach",
-  "machine.autoSwitchedToast": "Switched machine to {machine} for @{slug}",
   "machine.status.draining": "Draining",
   "machine.switchTo": "Switch to {name}",
   "machine.topology.directLink": "Direct link",

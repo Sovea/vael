@@ -519,4 +519,32 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
       await client.disconnect();
     }
   });
+
+  it("never silently drifts a run to another node when the target node lacks the requested agent", async () => {
+    const remoteMock = new MockProviderAdapter();
+    const { client } = await connectRepo(remoteMock);
+    try {
+      const task = await cp.createTask({
+        title: "Pinned node task",
+        preferredNodeId: cp.localNodeId,
+      });
+      // Disable mock on local node and enable it ONLY on node_remote
+      cp.configureAgent("mock", { nodeId: cp.localNodeId, enabled: false });
+      cp.configureAgent("mock", { nodeId: "node_remote", enabled: true });
+      // Starting a run without explicit nodeId or nodeTags MUST stay pinned to task.preferredNodeId
+      // rather than silently drifting onto node_remote
+      const run = await cp.startRun(task.id, {
+        agentId: "mock",
+        model: "default",
+        cwdScope: ".",
+        prompt: "Should not drift",
+      });
+      const settled = await cp.waitForRun(run.id);
+      expect(settled.nodeId).toBe(cp.localNodeId);
+      expect(settled.status).toBe("failed");
+      expect(remoteMock.traces).toHaveLength(0);
+    } finally {
+      await client.disconnect();
+    }
+  });
 });

@@ -84,12 +84,38 @@ export function TaskFilesPane({
 }: {
   task: TaskDetail;
   taskDiffs: TaskRepoDiff[];
-  onSelectFile: (filePath: string, options?: { pinned?: boolean }) => void;
+  onSelectFile: (filePath: string, options?: { pinned?: boolean; nodeId?: string }) => void;
 }) {
   const { t } = useT();
   const { isCompact } = useViewport();
+  const nodes = useVaelStore((s) => s.nodes);
   const openDiffForFile = useVaelStore((s) => s.openDiffForFile);
   const maxFileDownloadSizeMb = useVaelStore((s) => s.settings.maxFileDownloadSizeMb);
+
+  const participatingNodes = useMemo(() => {
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const seen = new Set<string>();
+    const list: Array<{ id: string; name: string }> = [];
+    const add = (id: string | null | undefined) => {
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      const found = byId.get(id);
+      list.push({ id, name: found?.name ?? id });
+    };
+    add(task.preferredNodeId);
+    for (const m of task.mounts) {
+      if (m.status === "mounted") add(m.nodeId);
+    }
+    for (const r of task.runs) {
+      add(r.nodeId);
+    }
+    return list;
+  }, [nodes, task.preferredNodeId, task.mounts, task.runs]);
+  const [selectedNodeId, setSelectedNodeId] = useState<string>("");
+  const effectiveNodeId =
+    selectedNodeId && participatingNodes.some((n) => n.id === selectedNodeId)
+      ? selectedNodeId
+      : participatingNodes[0]?.id;
 
   const [entriesByDir, setEntriesByDir] = useState<Record<string, TaskFileEntry[]>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
@@ -122,6 +148,7 @@ export function TaskFilesPane({
         const res = await vaelApi.listTaskFiles(task.id, {
           relativeDir,
           showHidden: hidden,
+          nodeId: effectiveNodeId,
         });
         setEntriesByDir((prev) => ({ ...prev, [relativeDir]: res.entries }));
         return res.entries;
@@ -134,7 +161,7 @@ export function TaskFilesPane({
         setLoadingDirs((prev) => ({ ...prev, [relativeDir]: false }));
       }
     },
-    [task.id, showHidden],
+    [task.id, showHidden, effectiveNodeId],
   );
 
   // Initial root load + auto-expand `repos` folder when present so mounted repos are 1 click away
@@ -183,6 +210,7 @@ export function TaskFilesPane({
           filename: entry.name,
           sizeBytes: entry.sizeBytes,
           maxBytes: maxFileDownloadSizeMb * 1024 * 1024,
+          nodeId: effectiveNodeId,
         });
         toast.success(
           t("inspector.files.downloadedToast", { filename: result.filename }),
@@ -197,7 +225,7 @@ export function TaskFilesPane({
         setDownloadingPath((curr) => (curr === entry.path ? null : curr));
       }
     },
-    [downloadingPath, maxFileDownloadSizeMb, task.id, t],
+    [downloadingPath, maxFileDownloadSizeMb, task.id, effectiveNodeId, t],
   );
 
   const handleCopyPath = useCallback(
@@ -283,7 +311,7 @@ export function TaskFilesPane({
         icon: <Eye size={13} />,
         onSelect: () => {
           setContextMenu(null);
-          onSelectFile(entry.path, { pinned: false });
+          onSelectFile(entry.path, { pinned: false, nodeId: effectiveNodeId });
         },
       },
       {
@@ -292,7 +320,7 @@ export function TaskFilesPane({
         icon: <Pin size={12} />,
         onSelect: () => {
           setContextMenu(null);
-          onSelectFile(entry.path, { pinned: true });
+          onSelectFile(entry.path, { pinned: true, nodeId: effectiveNodeId });
         },
       },
       { type: "separator", id: "sep-file" },
@@ -358,6 +386,7 @@ export function TaskFilesPane({
     onSelectFile,
     openDiffForFile,
     task.id,
+    effectiveNodeId,
     t,
   ]);
 
@@ -438,8 +467,10 @@ export function TaskFilesPane({
             className={styles.treeRowMain}
             style={{ paddingLeft: 26 + depth * 14 }}
             title={entry.path}
-            onClick={() => onSelectFile(entry.path, { pinned: false })}
-            onDoubleClick={() => onSelectFile(entry.path, { pinned: true })}
+            onClick={() => onSelectFile(entry.path, { pinned: false, nodeId: effectiveNodeId })}
+            onDoubleClick={() =>
+              onSelectFile(entry.path, { pinned: true, nodeId: effectiveNodeId })
+            }
             onContextMenu={(e) => handleRowContextMenu(e, entry)}
           >
             <span className={styles.treeRowLeft}>
@@ -553,6 +584,41 @@ export function TaskFilesPane({
           <RefreshCw size={12} />
         </button>
       </div>
+
+      {participatingNodes.length > 1 && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 4,
+            padding: "5px 10px",
+            borderBottom: "1px solid var(--border-hairline)",
+            overflowX: "auto",
+            flexShrink: 0,
+          }}
+        >
+          {participatingNodes.map((node) => {
+            const active = node.id === effectiveNodeId;
+            return (
+              <button
+                key={node.id}
+                type="button"
+                className={`${ui.btn} ${ui.btnGhost}`}
+                style={{
+                  padding: "2px 8px",
+                  fontSize: 11,
+                  fontWeight: active ? 560 : 480,
+                  color: active ? "var(--text-primary)" : "var(--text-muted)",
+                  background: active ? "var(--bg-surface-hover)" : "transparent",
+                }}
+                onClick={() => setSelectedNodeId(node.id)}
+              >
+                {node.name}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       <div className={styles.treeList}>
         {error ? (

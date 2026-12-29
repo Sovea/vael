@@ -386,4 +386,27 @@ describe("machines web helpers", () => {
     // `mac-only` is local on mac -> direct kept, previous machine baseRef stripped
     expect(pruned["mac-only"]).toEqual({ mountMode: "direct" });
   });
+
+  it("derives primary task node from the latest top-level Lead run before falling back to preferredNodeId", () => {
+    const task = {
+      id: "tsk_1",
+      preferredNodeId: "node_a",
+      mounts: [],
+      runs: [
+        { id: "r1", parentRunId: null, triggerKind: "user", nodeId: "node_a" },
+        { id: "r2", parentRunId: null, triggerKind: "user", nodeId: "node_b" },
+        { id: "r3", parentRunId: "r2", triggerKind: "delegation", nodeId: "node_c" },
+        { id: "r4", parentRunId: null, triggerKind: "review", nodeId: "node_a" },
+      ],
+    } as unknown as TaskDetail;
+    expect(getTaskPrimaryNodeId(task)).toBe("node_b");
+
+    const noRunsTask = {
+      id: "tsk_2",
+      preferredNodeId: "node_a",
+      mounts: [],
+      runs: [],
+    } as unknown as TaskDetail;
+    expect(getTaskPrimaryNodeId(noRunsTask)).toBe("node_a");
+  });
 });

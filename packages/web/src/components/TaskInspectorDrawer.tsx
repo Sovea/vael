@@ -163,7 +163,7 @@ export function TaskInspectorDrawer({
 
   function openFileInPreview(
     ref: { path: string; startLine?: number; endLine?: number },
-    options?: { pinned?: boolean },
+    options?: { pinned?: boolean; nodeId?: string },
   ) {
     const clean = ref.path.trim().replace(/[\\/]+$/, "");
     const seg = clean.split(/[\\/]/).filter(Boolean).pop() ?? clean;
@@ -173,6 +173,7 @@ export function TaskInspectorDrawer({
         taskId: task.id,
         filePath: ref.path,
         label: seg || t("inspector.preview.fallbackFileLabel"),
+        nodeId: options?.nodeId,
         startLine: ref.startLine,
         endLine: ref.endLine,
       },
@@ -542,7 +543,11 @@ export function TaskInspectorDrawer({
           task={task}
           payload={activeTab.preview}
           taskDiffs={taskDiffs}
-          onOpenFile={(ref) => openFileInPreview(ref)}
+          onOpenFile={(ref) =>
+            openFileInPreview(ref, {
+              nodeId: activeTab.preview?.kind === "file" ? activeTab.preview.nodeId : undefined,
+            })
+          }
         />
       ) : activeTab.tool === "files" ? (
         <TaskFilesPane

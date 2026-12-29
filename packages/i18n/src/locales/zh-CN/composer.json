@@ -137,7 +137,6 @@
   "draft.untitledTask": "未命名任务",
   "dropScrim.hint": "支持图片、代码、文档或粘贴的代码片段",
   "dropScrim.title": "拖放文件以附加",
-  "machine.autoSwitchedToast": "已为 @{slug} 自动切换机器至 {machine}",
   "machine.status.draining": "排空中",
   "machine.switchTo": "切换到 {name}",
   "machine.topology.directLink": "直连",
