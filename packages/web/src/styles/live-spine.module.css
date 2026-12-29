@@ -839,35 +839,9 @@ button.frontierTarget:hover {
   flex-shrink: 0;
 }
 
-/* Streaming Reply Ink Caret Indicator */
+/* Streaming Reply Container */
 .streamingReplyWrap {
   position: relative;
-}
-
-.streamingCaretRow {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 4px;
-}
-
-.inkCaret {
-  display: inline-block;
-  width: 2px;
-  height: 14px;
-  border-radius: 1px;
-  background: var(--frontier-live);
-  animation: caretPulse 1.05s ease-in-out infinite;
-}
-
-@keyframes caretPulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.2;
-  }
 }
 
 /* =====================================================================

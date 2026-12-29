@@ -13,9 +13,11 @@ function renderIncomplete(source: string): string {
 }
 
 describe("Markdown streaming incomplete-syntax handling", () => {
-  it("wires isAnimating and parseIncompleteMarkdown when MarkdownView is in streaming mode", () => {
+  it("wires isAnimating, animated fadeIn, inline caret, and parseIncompleteMarkdown when MarkdownView is in streaming mode", () => {
     const source = readFileSync(markdownViewPath, "utf8");
     expect(source).toMatch(/isAnimating=\{isStreamingMode\}/);
+    expect(source).toMatch(/animated=\{streamingAnimation\}/);
+    expect(source).toMatch(/caret=\{isStreamingMode && showCaret \? "circle" : undefined\}/);
     expect(source).toMatch(/parseIncompleteMarkdown=\{isStreamingMode\}/);
   });
 

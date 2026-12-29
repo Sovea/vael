@@ -931,17 +931,13 @@ export function LiveWorkSpine({
               <MarkdownView
                 content={trailingStreamingProse}
                 mode={isStreaming ? "streaming" : "static"}
+                showCaret={isStreaming && live.phase === "streaming"}
                 taskId={taskId}
                 baseDir={baseDir}
                 onOpenFile={onOpenFile}
                 knownFileRefs={knownFileRefs}
                 mountedSlugs={mountedSlugs}
               />
-              {isStreaming && live.phase === "streaming" && (
-                <div className={styles.streamingCaretRow} aria-hidden="true">
-                  <span className={styles.inkCaret} />
-                </div>
-              )}
             </div>
           )}
         </div>

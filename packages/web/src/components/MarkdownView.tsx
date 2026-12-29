@@ -22,6 +22,7 @@ import {
   VAEL_FILE_HASH_PREFIX,
   VAEL_TASK_HASH_PREFIX,
 } from "../lib/markdown-file-links.js";
+import { useSmoothedStreamingText } from "../lib/streaming-smoother.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/markdown.module.css";
 
@@ -31,6 +32,8 @@ export { parseFileReference };
 export interface MarkdownViewProps {
   content: string;
   mode?: "static" | "streaming";
+  /** Show the inline soft-glow dot caret at the active streaming edge. */
+  showCaret?: boolean;
   className?: string;
   /** Task ID used to authenticate and resolve inline workspace images */
   taskId?: string | null;
@@ -114,6 +117,7 @@ function isVerifiedInlineFileRef(
 export function MarkdownView({
   content,
   mode = "static",
+  showCaret = false,
   className,
   taskId,
   baseDir,
@@ -130,7 +134,9 @@ export function MarkdownView({
   const canOpenFile = Boolean(onOpenFile);
   const effectiveTaskId = taskId !== undefined ? taskId : canOpenFile ? selectedTaskId : null;
   const canResolveLocalImages = Boolean(effectiveTaskId);
-  const hasMarkdownImage = canResolveLocalImages && content.includes("![");
+  const isStreamingMode = mode === "streaming";
+  const renderedContent = useSmoothedStreamingText(content, isStreamingMode);
+  const hasMarkdownImage = canResolveLocalImages && renderedContent.includes("![");
 
   const plugins = useMemo(
     () => ({
@@ -408,7 +414,16 @@ export function MarkdownView({
     return () => {
       cancelled = true;
     };
-  }, [content, knownFileRefs, mountedSlugs, mode, canOpenFile, effectiveTaskId, baseDir, t]);
+  }, [
+    renderedContent,
+    knownFileRefs,
+    mountedSlugs,
+    mode,
+    canOpenFile,
+    effectiveTaskId,
+    baseDir,
+    t,
+  ]);
 
   // Delegated click & keyboard handler for file links, inline refs, and workspace images
   useEffect(() => {
@@ -523,7 +538,10 @@ export function MarkdownView({
     };
   }, []);
 
-  const isStreamingMode = mode === "streaming";
+  const streamingAnimation = useMemo(
+    () => (isStreamingMode ? { animation: "fadeIn" as const, duration: 180 } : false),
+    [isStreamingMode],
+  );
 
   return (
     <div
@@ -533,6 +551,8 @@ export function MarkdownView({
       <Markdown
         mode={mode}
         isAnimating={isStreamingMode}
+        animated={streamingAnimation}
+        caret={isStreamingMode && showCaret ? "circle" : undefined}
         parseIncompleteMarkdown={isStreamingMode}
         cjk={true}
         plugins={plugins}
@@ -540,7 +560,7 @@ export function MarkdownView({
         controls={{ code: { copy: true, download: false } }}
         urlTransform={urlTransform}
       >
-        {content}
+        {renderedContent}
       </Markdown>
     </div>
   );
