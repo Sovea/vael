@@ -717,6 +717,57 @@
   word-break: break-all;
 }
 
+.headerHostExtra {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  margin-left: -2px;
+}
+
+.hostParticipantList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.hostParticipantHeading {
+  font-size: 10.5px;
+  font-weight: 560;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.hostParticipantRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.hostParticipantName {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-weight: 520;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hostParticipantMeta {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .hostStatusNote {
   font-size: 12px;
   line-height: 1.45;
@@ -1145,9 +1196,78 @@
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-interactive) 14%, transparent);
 }
 
+.agentCapsule[data-attention="true"] {
+  border-color: color-mix(in srgb, var(--status-approval) 58%, var(--border-subtle));
+  background: color-mix(in srgb, var(--status-approval) 10%, var(--bg-surface-hover));
+}
+
 .agentCapsule:hover:not(:disabled) {
   background: var(--bg-surface-raised);
   border-color: var(--border-strong);
+}
+
+/* Quiet Linear/Raycast-grade Device Capsule paired beside agentCapsule (multi-device only) */
+.nodeCapsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 31px;
+  padding: 0 9px 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-hairline);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 530;
+  letter-spacing: -0.01em;
+  max-width: min(210px, 42vw);
+  min-width: 0;
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out),
+    border-color 120ms var(--ease-out),
+    color 120ms var(--ease-out),
+    box-shadow 140ms var(--ease-out);
+}
+
+.nodeCapsule:hover,
+.nodeCapsule[data-popup-open] {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.nodeCapsule[data-targeted="true"] {
+  color: var(--text-primary);
+  border-color: color-mix(in srgb, var(--accent-interactive) 42%, var(--border-subtle));
+}
+
+.nodeCapsule[data-offline="true"] {
+  color: var(--status-failed);
+  border-color: color-mix(in srgb, var(--status-failed) 42%, var(--border-subtle));
+}
+
+.nodeCapsule:focus-visible {
+  outline: none;
+  border-color: var(--border-strong);
+  box-shadow: 0 0 0 1px var(--border-subtle);
+}
+
+.nodeCapsuleName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nodeCapsuleChevron {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: transform 160ms var(--ease-out);
+}
+
+.nodeCapsule[data-popup-open] .nodeCapsuleChevron {
+  transform: rotate(180deg);
+  color: var(--text-primary);
 }
 
 :global([data-theme="light"]) .agentCapsule {

@@ -380,6 +380,7 @@ export const fleetEn = {
   "palette.action.settingsPrefix": "Settings: {section}",
   "palette.action.showSidebar": "Show sidebar",
   "palette.action.switchTerminalDock": "Switch terminal dock (Right / Bottom)",
+  "palette.action.switchTurnDevice": "Switch next turn to {machine}",
   "palette.action.themeDark": "Theme: Dark",
   "palette.action.themeLight": "Theme: Light",
   "palette.action.themeSystem": "Theme: Follow system",

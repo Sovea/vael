@@ -232,6 +232,7 @@ export const tasksEn = {
   "detail.host.offline": "Offline",
   "detail.host.online": "Online",
   "detail.host.openInMachines": "Open in Machines",
+  "detail.host.participatingMachines": "Active in this task",
   "detail.host.reconnect": "Reconnect",
   "detail.host.reconnecting": "Reconnecting…",
   "detail.host.runningOnTooltip": "Running on {name} ({status})",
@@ -293,6 +294,7 @@ export const tasksEn = {
   "detail.mountDialog.repoInputLabel": "Repository slug or Git URL",
   "detail.mountDialog.repoInputPlaceholder": "web-app or https://github.com/org/repo.git",
   "detail.mountDialog.running": "Running",
+  "detail.mountDialog.targetMachineLabel": "Target machine",
   "detail.mountDialog.title": "Mount repository",
   "detail.mountDialog.worktreeDesc":
     "Creates an isolated Git worktree and task branch so parallel tasks never collide.",

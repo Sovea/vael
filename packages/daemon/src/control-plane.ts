@@ -933,8 +933,13 @@ export class VaelControlPlane {
     return this.services.runs.updateRunPermissionMode(runId, input);
   }
 
-  unmountTaskRepo(taskId: string, mountSlug: string, deleteBranch?: boolean): Promise<void> {
-    return this.services.tasks.unmountTaskRepo(taskId, mountSlug, deleteBranch);
+  unmountTaskRepo(
+    taskId: string,
+    mountSlug: string,
+    deleteBranch?: boolean,
+    options?: { mountId?: string; nodeId?: string },
+  ): Promise<void> {
+    return this.services.tasks.unmountTaskRepo(taskId, mountSlug, deleteBranch, options);
   }
 
   listProfiles(options?: { enabledOnly?: boolean }): AgentProfile[] {
@@ -969,7 +974,7 @@ export class VaelControlPlane {
   }
 
   startReview(taskId: string, input: StartReviewInput): Promise<ReviewRecord> {
-    return this.services.reviews.startManualReview(taskId, input.mountSlug);
+    return this.services.reviews.startManualReview(taskId, input.mountSlug, input.mountId);
   }
 
   handReviewToLead(reviewId: string): Promise<ReviewRecord> {

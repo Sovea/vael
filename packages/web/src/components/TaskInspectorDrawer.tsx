@@ -126,7 +126,7 @@ export function TaskInspectorDrawer({
   onClose: () => void;
   onOpenMountDialog: () => void;
   onToggleTerminalDock: () => void;
-  onOpenTerminalInScope: (cwdScope: string, title?: string) => void;
+  onOpenTerminalInScope: (cwdScope: string, title?: string, nodeId?: string) => void;
 }) {
   const { t, rich, format } = useT();
   const { isCompact } = useViewport();
@@ -147,9 +147,14 @@ export function TaskInspectorDrawer({
 
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const tabIndicatorId = useId();
-  const [unmountingSlug, setUnmountingSlug] = useState<string | null>(null);
+  const [unmountingMountId, setUnmountingMountId] = useState<string | null>(null);
   const [unmountError, setUnmountError] = useState<string | null>(null);
   const activeMounts = task.mounts.filter((m) => m.status === "mounted");
+  const distinctMountNodeIds = useMemo(
+    () => Array.from(new Set(task.mounts.map((m) => m.nodeId))),
+    [task.mounts],
+  );
+  const hasMultipleMountNodes = distinctMountNodeIds.length > 1;
   const taskDiffs = useTaskDiffSummary(
     task.id,
     task.updatedAt,
@@ -200,16 +205,16 @@ export function TaskInspectorDrawer({
     }
   }
 
-  async function handleUnmount(mountSlug: string) {
-    setUnmountingSlug(mountSlug);
+  async function handleUnmount(mountSlug: string, mountId?: string) {
+    setUnmountingMountId(mountId ?? mountSlug);
     setUnmountError(null);
     try {
-      await vaelApi.unmountRepo(task.id, mountSlug, false);
+      await vaelApi.unmountRepo(task.id, mountSlug, false, mountId ? { mountId } : undefined);
       await refreshTasks();
     } catch (err) {
       setUnmountError(err instanceof Error ? err.message : String(err));
     } finally {
-      setUnmountingSlug(null);
+      setUnmountingMountId(null);
     }
   }
 
@@ -593,160 +598,240 @@ export function TaskInspectorDrawer({
                 )}
               </span>
             ) : (
-              task.mounts.map((m) => {
-                const mountNode = nodes.find((n) => n.id === m.nodeId) ?? null;
-                const beaconState = getMachineBeaconState(mountNode);
+              distinctMountNodeIds.map((groupNodeId) => {
+                const groupNode = nodes.find((n) => n.id === groupNodeId) ?? null;
+                const groupBeacon = getMachineBeaconState(groupNode);
+                const groupMounts = task.mounts.filter((m) => m.nodeId === groupNodeId);
                 return (
                   <div
-                    key={m.id}
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 6,
-                      paddingTop: 8,
-                      borderTop: "1px solid var(--border-subtle)",
-                    }}
+                    key={groupNodeId}
+                    style={{ display: "flex", flexDirection: "column", gap: 8 }}
                   >
-                    <div className={ui.rowBetween}>
-                      <div className={ui.row}>
-                        <span
-                          className={ui.badge}
-                          data-tone={m.status === "mounted" ? "active" : "closed"}
-                        >
-                          {getMountStatusLabel(m.status)}
-                        </span>
-                        <span
-                          className={ui.monoChip}
-                          style={{ fontSize: 10.5, padding: "1px 6px" }}
-                        >
-                          {m.mountMode === "direct"
-                            ? t("inspector.workspace.mountMode.local")
-                            : t("inspector.workspace.mountMode.worktree")}
-                        </span>
-                        <strong className="mono">{m.mountSlug}</strong>
-                      </div>
-                      <span className={ui.monoChip}>
-                        <GitBranch size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
-                        {m.branchName}
-                      </span>
-                    </div>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 8,
-                        flexWrap: "wrap",
-                        fontSize: 11.5,
-                        color: "var(--text-secondary)",
-                      }}
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                        <span
-                          style={{
-                            width: 6,
-                            height: 6,
-                            borderRadius: "50%",
-                            display: "inline-block",
-                            background:
-                              beaconState === "online"
-                                ? "var(--status-review)"
-                                : beaconState === "draining"
-                                  ? "var(--brand-gold)"
-                                  : beaconState === "error"
-                                    ? "var(--status-failed)"
-                                    : "transparent",
-                            border:
-                              beaconState === "offline" ? "1.5px solid var(--text-muted)" : "none",
-                          }}
-                        />
-                        <span>{mountNode?.name ?? m.nodeId}</span>
-                      </span>
-                      <span
-                        className="mono"
+                    {hasMultipleMountNodes && (
+                      <div
                         style={{
-                          fontSize: 11,
-                          color: "var(--text-muted)",
-                          wordBreak: "break-all",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          paddingTop: 6,
+                          borderTop: "1px solid var(--border-hairline)",
+                          fontSize: 11.5,
+                          fontWeight: 540,
+                          color: "var(--text-secondary)",
                         }}
                       >
-                        {m.worktreePath}
-                      </span>
-                    </div>
-                    {(m.discoveredInstructions.length > 0 || m.discoveredSkills.length > 0) && (
-                      <div
-                        style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 2 }}
-                      >
-                        {m.discoveredInstructions.length > 0 && (
-                          <div className={ui.row} style={{ gap: 4 }}>
-                            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                              {t("inspector.workspace.instructions")}
-                            </span>
-                            {m.discoveredInstructions.map((inst) => (
-                              <button
-                                key={inst}
-                                type="button"
-                                className={ui.monoChip}
-                                style={{ cursor: "pointer" }}
-                                title={t("inspector.workspace.openPath", { path: inst })}
-                                onClick={() => openFileInPreview({ path: inst })}
-                              >
-                                {inst}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                        {m.discoveredSkills.length > 0 && (
-                          <div className={ui.row} style={{ gap: 4 }}>
-                            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                              {t("inspector.workspace.projectedSkills")}
-                            </span>
-                            {m.discoveredSkills.map((sk) => (
-                              <button
-                                key={sk.namespacedName}
-                                type="button"
-                                className={ui.monoChip}
-                                style={{ cursor: "pointer" }}
-                                title={
-                                  sk.description ||
-                                  t("inspector.workspace.openPath", { path: sk.skillFilePath })
-                                }
-                                onClick={() => openFileInPreview({ path: sk.skillFilePath })}
-                              >
-                                {sk.namespacedName}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                    {m.status === "mounted" && !isClosed && (
-                      <div className={ui.row}>
-                        <button
-                          type="button"
-                          className={ui.btn}
-                          title={t("inspector.workspace.openShellTitle", {
-                            path: `repos/${m.mountSlug}`,
-                          })}
-                          onClick={() => onOpenTerminalInScope(`repos/${m.mountSlug}`, m.mountSlug)}
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <span
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: "50%",
+                              display: "inline-block",
+                              background:
+                                groupBeacon === "online"
+                                  ? "var(--status-review)"
+                                  : groupBeacon === "draining"
+                                    ? "var(--brand-gold)"
+                                    : groupBeacon === "error"
+                                      ? "var(--status-failed)"
+                                      : "transparent",
+                              border:
+                                groupBeacon === "offline"
+                                  ? "1.5px solid var(--text-muted)"
+                                  : "none",
+                            }}
+                          />
+                          <span>{groupNode?.name ?? groupNodeId}</span>
+                        </span>
+                        <span
+                          className="mono"
+                          style={{ fontSize: 10.5, color: "var(--text-muted)" }}
                         >
-                          <Terminal size={12} /> {t("inspector.workspace.shell")}
-                        </button>
-                        {!isClosed && (
-                          <button
-                            type="button"
-                            className={`${ui.btn} ${ui.btnGhost}`}
-                            style={{ color: "var(--status-failed)", fontSize: 12 }}
-                            disabled={unmountingSlug === m.mountSlug}
-                            onClick={() => void handleUnmount(m.mountSlug)}
-                          >
-                            <Trash2 size={12} />
-                            {unmountingSlug === m.mountSlug
-                              ? t("inspector.workspace.unmounting")
-                              : t("inspector.workspace.unmount")}
-                          </button>
-                        )}
+                          {groupMounts.length}
+                        </span>
                       </div>
                     )}
+                    {groupMounts.map((m) => {
+                      const mountNode = nodes.find((n) => n.id === m.nodeId) ?? null;
+                      const beaconState = getMachineBeaconState(mountNode);
+                      return (
+                        <div
+                          key={m.id}
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                            paddingTop: 8,
+                            borderTop: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <div className={ui.rowBetween}>
+                            <div className={ui.row}>
+                              <span
+                                className={ui.badge}
+                                data-tone={m.status === "mounted" ? "active" : "closed"}
+                              >
+                                {getMountStatusLabel(m.status)}
+                              </span>
+                              <span
+                                className={ui.monoChip}
+                                style={{ fontSize: 10.5, padding: "1px 6px" }}
+                              >
+                                {m.mountMode === "direct"
+                                  ? t("inspector.workspace.mountMode.local")
+                                  : t("inspector.workspace.mountMode.worktree")}
+                              </span>
+                              <strong className="mono">{m.mountSlug}</strong>
+                            </div>
+                            <span className={ui.monoChip}>
+                              <GitBranch
+                                size={10}
+                                style={{ marginRight: 3, verticalAlign: "middle" }}
+                              />
+                              {m.branchName}
+                            </span>
+                          </div>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 8,
+                              flexWrap: "wrap",
+                              fontSize: 11.5,
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            {!hasMultipleMountNodes && (
+                              <span
+                                style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+                              >
+                                <span
+                                  style={{
+                                    width: 6,
+                                    height: 6,
+                                    borderRadius: "50%",
+                                    display: "inline-block",
+                                    background:
+                                      beaconState === "online"
+                                        ? "var(--status-review)"
+                                        : beaconState === "draining"
+                                          ? "var(--brand-gold)"
+                                          : beaconState === "error"
+                                            ? "var(--status-failed)"
+                                            : "transparent",
+                                    border:
+                                      beaconState === "offline"
+                                        ? "1.5px solid var(--text-muted)"
+                                        : "none",
+                                  }}
+                                />
+                                <span>{mountNode?.name ?? m.nodeId}</span>
+                              </span>
+                            )}
+                            <span
+                              className="mono"
+                              style={{
+                                fontSize: 11,
+                                color: "var(--text-muted)",
+                                wordBreak: "break-all",
+                              }}
+                            >
+                              {m.worktreePath}
+                            </span>
+                          </div>
+                          {(m.discoveredInstructions.length > 0 ||
+                            m.discoveredSkills.length > 0) && (
+                            <div
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 4,
+                                marginTop: 2,
+                              }}
+                            >
+                              {m.discoveredInstructions.length > 0 && (
+                                <div className={ui.row} style={{ gap: 4 }}>
+                                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("inspector.workspace.instructions")}
+                                  </span>
+                                  {m.discoveredInstructions.map((inst) => (
+                                    <button
+                                      key={inst}
+                                      type="button"
+                                      className={ui.monoChip}
+                                      style={{ cursor: "pointer" }}
+                                      title={t("inspector.workspace.openPath", { path: inst })}
+                                      onClick={() => openFileInPreview({ path: inst })}
+                                    >
+                                      {inst}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                              {m.discoveredSkills.length > 0 && (
+                                <div className={ui.row} style={{ gap: 4 }}>
+                                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("inspector.workspace.projectedSkills")}
+                                  </span>
+                                  {m.discoveredSkills.map((sk) => (
+                                    <button
+                                      key={sk.namespacedName}
+                                      type="button"
+                                      className={ui.monoChip}
+                                      style={{ cursor: "pointer" }}
+                                      title={
+                                        sk.description ||
+                                        t("inspector.workspace.openPath", {
+                                          path: sk.skillFilePath,
+                                        })
+                                      }
+                                      onClick={() => openFileInPreview({ path: sk.skillFilePath })}
+                                    >
+                                      {sk.namespacedName}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          {m.status === "mounted" && !isClosed && (
+                            <div className={ui.row}>
+                              <button
+                                type="button"
+                                className={ui.btn}
+                                title={t("inspector.workspace.openShellTitle", {
+                                  path: `repos/${m.mountSlug}`,
+                                })}
+                                onClick={() =>
+                                  onOpenTerminalInScope(
+                                    `repos/${m.mountSlug}`,
+                                    m.mountSlug,
+                                    m.nodeId,
+                                  )
+                                }
+                              >
+                                <Terminal size={12} /> {t("inspector.workspace.shell")}
+                              </button>
+                              {!isClosed && (
+                                <button
+                                  type="button"
+                                  className={`${ui.btn} ${ui.btnGhost}`}
+                                  style={{ color: "var(--status-failed)", fontSize: 12 }}
+                                  disabled={unmountingMountId === m.id}
+                                  onClick={() => void handleUnmount(m.mountSlug, m.id)}
+                                >
+                                  <Trash2 size={12} />
+                                  {unmountingMountId === m.id
+                                    ? t("inspector.workspace.unmounting")
+                                    : t("inspector.workspace.unmount")}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 );
               })

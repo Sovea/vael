@@ -37,6 +37,7 @@ export function TaskTerminalWorkbench({
   onResizeBottomHeight?: (nextHeight: number) => void;
 }) {
   const { t } = useT();
+  const nodes = useVaelStore((s) => s.nodes);
   const terminals = useVaelStore((s) => s.terminalsByTask[task.id]) ?? EMPTY_TERMINALS;
   const activeTerminalId = useVaelStore((s) => s.activeTerminalIdByTask[task.id] ?? null);
   const loadTaskTerminals = useVaelStore((s) => s.loadTaskTerminals);
@@ -71,6 +72,12 @@ export function TaskTerminalWorkbench({
   }, []);
 
   const activeMounts = task.mounts.filter((m) => m.status === "mounted");
+  const nodeNameById = new Map(nodes.map((n) => [n.id, n.name]));
+  const distinctMountNodes = Array.from(new Set(activeMounts.map((m) => m.nodeId)));
+  const hasMultipleTerminalNodes =
+    distinctMountNodes.length > 1 || new Set(terminals.map((term) => term.nodeId)).size > 1;
+  const onlineNodes = nodes.filter((n) => n.status === "online");
+  const showMultiNodeScopeMenu = activeMounts.length > 0 || onlineNodes.length > 1;
 
   // Discover live terminals on vael-node; auto-spawn a fresh workspace shell on first open
   useEffect(() => {
@@ -103,12 +110,12 @@ export function TaskTerminalWorkbench({
   }, [task.id, loadTaskTerminals, createTaskTerminal, estimateInitialGrid]);
 
   const handleSpawnTerminal = useCallback(
-    async (cwdScope: string, title?: string) => {
+    async (cwdScope: string, title?: string, nodeId?: string) => {
       setScopeMenuOpen(false);
       setErrorMsg(null);
       try {
         const { cols, rows } = estimateInitialGrid();
-        await createTaskTerminal(task.id, { cwdScope, title, cols, rows });
+        await createTaskTerminal(task.id, { cwdScope, title, nodeId, cols, rows });
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
       }
@@ -176,12 +183,13 @@ export function TaskTerminalWorkbench({
         >
           {terminals.map((term) => {
             const isActive = activeSession?.id === term.id;
+            const termNodeName = nodeNameById.get(term.nodeId) ?? term.nodeId;
             return (
               <div
                 key={term.id}
                 className={styles.tabItem}
                 data-active={isActive ? "true" : "false"}
-                title={`${term.cwdPath} (${term.shell})`}
+                title={`${termNodeName} · ${term.cwdPath} (${term.shell})`}
               >
                 <button
                   type="button"
@@ -192,6 +200,18 @@ export function TaskTerminalWorkbench({
                 >
                   <span className={styles.statusDot} data-status={term.status} />
                   <span className={styles.tabLabel}>{term.title}</span>
+                  {hasMultipleTerminalNodes && (
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        color: "var(--text-muted)",
+                        marginLeft: 4,
+                        flexShrink: 0,
+                      }}
+                    >
+                      {termNodeName}
+                    </span>
+                  )}
                 </button>
                 <button
                   type="button"
@@ -209,7 +229,7 @@ export function TaskTerminalWorkbench({
             );
           })}
 
-          {activeMounts.length > 0 ? (
+          {showMultiNodeScopeMenu ? (
             <AdaptiveOverlay.Root open={scopeMenuOpen} onOpenChange={setScopeMenuOpen}>
               <AdaptiveOverlay.Trigger
                 className={styles.iconBtn}
@@ -224,38 +244,75 @@ export function TaskTerminalWorkbench({
                 align="start"
                 sideOffset={6}
                 className={prim.menuPopup}
-                style={{ minWidth: 210 }}
+                style={{ minWidth: 230 }}
               >
                 <div className={styles.scopeHeader}>{t("inspector.terminal.openIn")}</div>
-                <button
-                  type="button"
-                  className={prim.menuItem}
-                  onClick={() => void handleSpawnTerminal(".", "workspace")}
-                >
-                  <span className={ui.row} style={{ gap: 8 }}>
-                    <Folder size={13} color="var(--text-secondary)" />
-                    <span className="mono" style={{ fontSize: 12 }}>
-                      workspace/
-                    </span>
-                  </span>
-                </button>
-                {activeMounts.map((mount) => (
+                {onlineNodes.length > 1 ? (
+                  onlineNodes.map((node) => (
+                    <button
+                      key={`ws:${node.id}`}
+                      type="button"
+                      className={prim.menuItem}
+                      onClick={() => void handleSpawnTerminal(".", "workspace", node.id)}
+                    >
+                      <span className={ui.rowBetween} style={{ width: "100%", gap: 10 }}>
+                        <span className={ui.row} style={{ gap: 8 }}>
+                          <Folder size={13} color="var(--text-secondary)" />
+                          <span className="mono" style={{ fontSize: 12 }}>
+                            workspace/
+                          </span>
+                        </span>
+                        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {node.name}
+                        </span>
+                      </span>
+                    </button>
+                  ))
+                ) : (
                   <button
-                    key={mount.id}
                     type="button"
                     className={prim.menuItem}
-                    onClick={() =>
-                      void handleSpawnTerminal(`repos/${mount.mountSlug}`, mount.mountSlug)
-                    }
+                    onClick={() => void handleSpawnTerminal(".", "workspace")}
                   >
                     <span className={ui.row} style={{ gap: 8 }}>
-                      <FolderGit2 size={13} color="var(--ref-repo-fg)" />
+                      <Folder size={13} color="var(--text-secondary)" />
                       <span className="mono" style={{ fontSize: 12 }}>
-                        {mount.mountSlug}
+                        workspace/
                       </span>
                     </span>
                   </button>
-                ))}
+                )}
+                {activeMounts.map((mount) => {
+                  const mountNodeName = nodeNameById.get(mount.nodeId) ?? mount.nodeId;
+                  return (
+                    <button
+                      key={mount.id}
+                      type="button"
+                      className={prim.menuItem}
+                      onClick={() =>
+                        void handleSpawnTerminal(
+                          `repos/${mount.mountSlug}`,
+                          mount.mountSlug,
+                          mount.nodeId,
+                        )
+                      }
+                    >
+                      <span className={ui.rowBetween} style={{ width: "100%", gap: 10 }}>
+                        <span className={ui.row} style={{ gap: 8 }}>
+                          <FolderGit2 size={13} color="var(--ref-repo-fg)" />
+                          <span className="mono" style={{ fontSize: 12 }}>
+                            {mount.mountSlug}
+                          </span>
+                        </span>
+                        {(hasMultipleTerminalNodes || onlineNodes.length > 1) && (
+                          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {mountNodeName}
+                          </span>
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
               </AdaptiveOverlay.Content>
             </AdaptiveOverlay.Root>
           ) : (

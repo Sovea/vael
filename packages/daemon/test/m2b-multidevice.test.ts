@@ -436,4 +436,87 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
       await remoteClient.disconnect();
     }
   });
+
+  it("disambiguates same-slug mounts across devices by mountId and hands off context across devices", async () => {
+    const remoteMock = new MockProviderAdapter();
+    const { client, repoDir } = await connectRepo(remoteMock);
+    try {
+      const sharedRemote = "https://github.com/acme/sample.git";
+      await execGit(["remote", "add", "origin", sharedRemote], repoDir);
+      await cp.registerLocalOrRemoteRepo({
+        localPath: repoDir,
+        remoteUrl: sharedRemote,
+        nodeId: "node_remote",
+      });
+
+      const localRepoDir = path.join(tmpRoot, "local-sample");
+      await initTempGitRepo(localRepoDir, { "src/app.txt": "local copy" });
+      await execGit(["remote", "add", "origin", sharedRemote], localRepoDir);
+      await cp.registerLocalOrRemoteRepo({
+        localPath: localRepoDir,
+        remoteUrl: sharedRemote,
+        nodeId: cp.localNodeId,
+      });
+
+      const task = await cp.createTask({ title: "Dual-device same-slug task" });
+      const localMount = await cp.mountTaskRepo(task.id, {
+        repoRef: "sample",
+        nodeId: cp.localNodeId,
+        mountMode: "worktree",
+        fetchRemote: false,
+      });
+      const remoteMount = await cp.mountTaskRepo(task.id, {
+        repoRef: "sample",
+        nodeId: "node_remote",
+        mountMode: "worktree",
+        fetchRemote: false,
+      });
+
+      expect(localMount.id).not.toBe(remoteMount.id);
+      expect(localMount.mountSlug).toBe("sample");
+      expect(remoteMount.mountSlug).toBe("sample");
+
+      // Turn 1 on local node, Turn 2 on remote node -> remote node receives multi-device handoff
+      const run1 = await cp.startRun(task.id, {
+        nodeId: cp.localNodeId,
+        alias: "lead",
+        role: "lead",
+        agentId: "mock",
+        model: "default",
+        cwdScope: ".",
+        reuseSession: true,
+        prompt: "Prepare changes on primary device",
+      });
+      await cp.waitForRun(run1.id);
+
+      const run2 = await cp.startRun(task.id, {
+        nodeId: "node_remote",
+        alias: "lead",
+        role: "lead",
+        agentId: "mock",
+        model: "default",
+        cwdScope: ".",
+        reuseSession: true,
+        prompt: "Verify changes on remote device",
+      });
+      await cp.waitForRun(run2.id);
+
+      const remoteTrace = remoteMock.traces.at(-1);
+      expect(remoteTrace?.deltaContextMd).toContain(
+        "Mounted repositories on this device (remote):",
+      );
+      expect(remoteTrace?.deltaContextMd).toContain(
+        "Mounted repositories on other devices (not on local disk):",
+      );
+
+      // Unmount ONLY remoteMount by mountId -> localMount stays mounted
+      await cp.unmountTaskRepo(task.id, "sample", false, { mountId: remoteMount.id });
+      const refreshed = cp.getTask(task.id);
+      const activeMounts = refreshed.mounts.filter((m) => m.status === "mounted");
+      expect(activeMounts.map((m) => m.id)).toEqual([localMount.id]);
+      expect(activeMounts[0]?.nodeId).toBe(cp.localNodeId);
+    } finally {
+      await client.disconnect();
+    }
+  });
 });

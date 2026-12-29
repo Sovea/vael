@@ -24,7 +24,14 @@ import {
   Terminal,
 } from "lucide-react";
 import * as m from "motion/react-m";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  getComposerDraft,
+  NEW_TASK_DRAFT_KEY,
+  patchComposerDraft,
+  subscribeComposerDrafts,
+} from "../lib/composer-drafts.js";
+import { getTaskPrimaryNodeId } from "../lib/machines.js";
 import { CURATED_PALETTE_PRESETS, PALETTE_PRESET_ORDER } from "../lib/palette.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/command.module.css";
@@ -61,6 +68,10 @@ export function CommandPalette({
 }) {
   const { t } = useT();
   const tasks = useVaelStore((s) => s.tasks);
+  const nodes = useVaelStore((s) => s.nodes);
+  const nav = useVaelStore((s) => s.nav);
+  const draftMode = useVaelStore((s) => s.draftMode);
+  const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
   const theme = useVaelStore((s) => s.theme);
   const themePreference = useVaelStore((s) => s.themePreference);
   const systemTheme = useVaelStore((s) => s.systemTheme);
@@ -72,6 +83,19 @@ export function CommandPalette({
   const openNewTaskDraft = useVaelStore((s) => s.openNewTaskDraft);
   const selectTask = useVaelStore((s) => s.selectTask);
   const openSettings = useVaelStore((s) => s.openSettings);
+  const activeDraftKey =
+    nav === "tasks" && !draftMode && selectedTaskId ? selectedTaskId : NEW_TASK_DRAFT_KEY;
+  const activeDraft = useSyncExternalStore(
+    subscribeComposerDrafts,
+    () => getComposerDraft(activeDraftKey),
+    () => getComposerDraft(activeDraftKey),
+  );
+  const activeTask = useMemo(
+    () => (selectedTaskId ? (tasks.find((item) => item.id === selectedTaskId) ?? null) : null),
+    [tasks, selectedTaskId],
+  );
+  const currentTargetNodeId =
+    activeDraft.selectedNodeId || (activeTask ? getTaskPrimaryNodeId(activeTask) : null);
 
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
@@ -102,6 +126,42 @@ export function CommandPalette({
         icon: <Plus size={14} />,
         run: () => openNewTaskDraft(),
       },
+      ...(nodes.length >= 2
+        ? nodes.map((node) => {
+            const isActiveTarget = currentTargetNodeId === node.id;
+            const dotColor =
+              node.status === "online"
+                ? "var(--status-active)"
+                : node.status === "draining"
+                  ? "var(--brand-gold)"
+                  : "var(--text-muted)";
+            return {
+              id: `act:switch-node-${node.id}`,
+              group: "Actions" as const,
+              title: t("fleet.palette.action.switchTurnDevice", { machine: node.name }),
+              hint: isActiveTarget
+                ? t("common.status.active")
+                : node.status !== "online"
+                  ? node.status
+                  : `${node.os} ${node.arch}`,
+              searchText: `switch device machine node ${node.name} ${node.os} ${node.arch} 切换设备 机器`,
+              icon: (
+                <span
+                  style={{
+                    width: 7,
+                    height: 7,
+                    borderRadius: "50%",
+                    background: dotColor,
+                    display: "inline-block",
+                  }}
+                />
+              ),
+              run: () => {
+                patchComposerDraft(activeDraftKey, { selectedNodeId: node.id });
+              },
+            };
+          })
+        : []),
       ...(onToggleTerminal
         ? [
             {
@@ -401,6 +461,9 @@ export function CommandPalette({
   }, [
     t,
     tasks,
+    nodes,
+    activeDraftKey,
+    currentTargetNodeId,
     theme,
     themePreference,
     systemTheme,

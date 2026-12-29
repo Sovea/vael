@@ -881,9 +881,10 @@ export const vaelApi = {
   sendTestPush: () => apiFetch<{ result: PushTestResult }>("POST", "/api/push/test", {}),
   getOrchestratorPreview: () =>
     apiFetch<{ preview: OrchestratorPreview }>("GET", "/api/orchestrator/preview"),
-  startReview: (taskId: string, mountSlug: string) =>
+  startReview: (taskId: string, mountSlug: string, mountId?: string) =>
     apiFetch<{ review: ReviewRecord }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/reviews`, {
       mountSlug,
+      ...(mountId ? { mountId } : {}),
     }),
   handReviewToLead: (reviewId: string) =>
     apiFetch<{ review: ReviewRecord }>(
@@ -1359,18 +1360,35 @@ export const vaelApi = {
   retargetMount: (
     taskId: string,
     slug: string,
-    input: { baseRef: string; mode?: RetargetMountMode; fetchRemote?: boolean },
+    input: {
+      baseRef: string;
+      mode?: RetargetMountMode;
+      fetchRemote?: boolean;
+      mountId?: string;
+      nodeId?: string;
+    },
   ) =>
     apiFetch<{ mount: TaskRepoRecord; result: NodeRetargetMountResult }>(
       "POST",
       `/api/tasks/${encodeURIComponent(taskId)}/mounts/${encodeURIComponent(slug)}/retarget`,
       input,
     ),
-  unmountRepo: (taskId: string, slug: string, deleteBranch = false) =>
-    apiFetch<{ ok: boolean }>(
+  unmountRepo: (
+    taskId: string,
+    slug: string,
+    deleteBranch = false,
+    options?: { mountId?: string; nodeId?: string },
+  ) => {
+    const params = new URLSearchParams();
+    if (deleteBranch) params.set("deleteBranch", "true");
+    if (options?.mountId) params.set("mountId", options.mountId);
+    if (options?.nodeId) params.set("nodeId", options.nodeId);
+    const qs = params.toString();
+    return apiFetch<{ ok: boolean }>(
       "DELETE",
-      `/api/tasks/${encodeURIComponent(taskId)}/mounts/${encodeURIComponent(slug)}${deleteBranch ? "?deleteBranch=true" : ""}`,
-    ),
+      `/api/tasks/${encodeURIComponent(taskId)}/mounts/${encodeURIComponent(slug)}${qs ? `?${qs}` : ""}`,
+    );
+  },
   startRun: (
     taskId: string,
     input: {

@@ -14,7 +14,7 @@ import {
   VaelError,
 } from "@vael/shared";
 import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
-import { events, runs, taskRepos, tasks } from "../db/index.js";
+import { events, nodes, runs, taskRepos, tasks } from "../db/index.js";
 import type { BuiltProviderHandoff, HistoryReadField } from "../handoff.js";
 import {
   buildCounselContext,
@@ -235,9 +235,15 @@ export class PromptComposer extends ControlPlaneService {
 
   // --- Runs & Dual-Layer Provider Context Handoff ---
 
+  private loadNodeNamesById(): Map<string, string> {
+    const rows = this.ctx.db.select({ id: nodes.id, name: nodes.name }).from(nodes).all();
+    return new Map(rows.map((row) => [row.id, row.name]));
+  }
+
   private enrichRunsWithAttachmentsForHandoff(
     taskRunRows: Array<typeof runs.$inferSelect>,
     transcriptSubset?: ReadonlySet<string>,
+    nodeNamesById?: ReadonlyMap<string, string>,
   ) {
     const attMap = this.services.attachments.getAttachmentsByRunIds(taskRunRows.map((r) => r.id));
     const runsNeedingTranscript = transcriptSubset
@@ -246,6 +252,7 @@ export class PromptComposer extends ControlPlaneService {
     const transcriptMap = this.ctx.getRunTranscriptJsonMap(runsNeedingTranscript);
     return taskRunRows.map((r) => ({
       ...r,
+      nodeName: nodeNamesById?.get(r.nodeId) ?? null,
       transcriptJson: transcriptMap.get(r.id) ?? r.transcriptJson,
       attachments: attMap.get(r.id) ?? [],
     }));
@@ -255,6 +262,7 @@ export class PromptComposer extends ControlPlaneService {
     taskId: string,
     taskTitle: string,
     excludeRunId: string,
+    currentNodeId?: string | null,
   ): BuiltProviderHandoff | null {
     const taskRunRows = this.ctx.db.select().from(runs).where(eq(runs.taskId, taskId)).all();
     // Pre-filter to active top-level runs and only hydrate full transcripts for turn 1 + the
@@ -282,12 +290,21 @@ export class PromptComposer extends ControlPlaneService {
     for (const r of latestTopLevel.slice(-MAX_HANDOFF_TRANSCRIPT_TAIL)) {
       transcriptSubset.add(r.id);
     }
-    const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(latestTopLevel, transcriptSubset);
+    const nodeNamesById = this.loadNodeNamesById();
+    const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(
+      latestTopLevel,
+      transcriptSubset,
+      nodeNamesById,
+    );
     const activeMounts = this.ctx.db
       .select()
       .from(taskRepos)
       .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
-      .all();
+      .all()
+      .map((m) => ({
+        ...m,
+        nodeName: nodeNamesById.get(m.nodeId) ?? null,
+      }));
     const taskDecisions = this.services.decisions.listDecisions(taskId);
     const taskArtifacts = this.services.tasks.listArtifacts(taskId);
 
@@ -299,6 +316,8 @@ export class PromptComposer extends ControlPlaneService {
       mounts: activeMounts,
       decisions: taskDecisions,
       artifacts: taskArtifacts,
+      currentNodeId: currentNodeId ?? null,
+      currentNodeName: currentNodeId ? (nodeNamesById.get(currentNodeId) ?? null) : null,
       maxChars: this.ctx.handoffMaxChars,
     });
   }
@@ -325,6 +344,7 @@ export class PromptComposer extends ControlPlaneService {
     taskTitle: string,
     syncedUntilSeq: number,
     excludeRunId: string,
+    currentNodeId?: string | null,
   ): BuiltProviderHandoff | null {
     // The cursor names the previous admission. The native session already knows
     // its own turn, but other work may have finished while that turn was running.
@@ -356,7 +376,12 @@ export class PromptComposer extends ControlPlaneService {
       )
       .map(({ payloadJson, ...event }) => ({ ...event, payload: parseJsonRecord(payloadJson) }));
     if (missedEvents.length === 0) return null;
-    const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(taskRunRows);
+    const nodeNamesById = this.loadNodeNamesById();
+    const enrichedRuns = this.enrichRunsWithAttachmentsForHandoff(
+      taskRunRows,
+      undefined,
+      nodeNamesById,
+    );
     return buildDeltaProviderHandoff({
       taskId,
       taskTitle,
@@ -365,6 +390,8 @@ export class PromptComposer extends ControlPlaneService {
       allRuns: enrichedRuns,
       decisions: this.services.decisions.listDecisions(taskId),
       excludeRunId,
+      currentNodeId: currentNodeId ?? null,
+      nodeNamesById,
       maxChars: this.ctx.handoffMaxChars,
     });
   }

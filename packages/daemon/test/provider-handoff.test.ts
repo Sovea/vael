@@ -670,4 +670,151 @@ describe("Provider Context Handoff (Full, Enriched Delta, Budgeted Omission & Fe
       await cp.stop();
     }
   });
+
+  it("annotates multi-device turns and separates local vs remote mounts without altering single-device output", () => {
+    const single = buildFullProviderHandoff({
+      taskId: "tsk_single",
+      taskTitle: "Single device task",
+      currentNodeId: "node_a",
+      currentNodeName: "devbox-01",
+      mounts: [
+        {
+          mountSlug: "core-workbench",
+          branchName: "vael/t1/core",
+          baseRef: "main",
+          status: "mounted",
+          nodeId: "node_a",
+          nodeName: "devbox-01",
+        },
+      ],
+      artifacts: [],
+      decisions: [],
+      allRuns: [
+        {
+          id: "run_1",
+          parentRunId: null,
+          agentId: "claude",
+          model: "sonnet",
+          alias: "lead",
+          role: "lead",
+          nodeId: "node_a",
+          nodeName: "devbox-01",
+          status: "completed",
+          prompt: "Implement IPC handler",
+          summary: "Implemented IPC handler.",
+          transcript: null,
+          errorMessage: null,
+          startedAt: 1000,
+          endedAt: 1500,
+        },
+      ],
+    });
+    expect(single?.markdown).toContain("Mounted repositories:");
+    expect(single?.markdown).not.toContain("device=devbox-01");
+    expect(single?.markdown).not.toContain("Mounted repositories on other devices");
+
+    const multi = buildFullProviderHandoff({
+      taskId: "tsk_multi",
+      taskTitle: "Multi device task",
+      currentNodeId: "node_b",
+      currentNodeName: "laptop-m3",
+      mounts: [
+        {
+          mountSlug: "core-workbench",
+          branchName: "vael/t1/core-a",
+          baseRef: "main",
+          status: "mounted",
+          nodeId: "node_a",
+          nodeName: "devbox-01",
+        },
+        {
+          mountSlug: "core-workbench",
+          branchName: "vael/t1/core-b",
+          baseRef: "main",
+          status: "mounted",
+          nodeId: "node_b",
+          nodeName: "laptop-m3",
+        },
+      ],
+      artifacts: [],
+      decisions: [],
+      allRuns: [
+        {
+          id: "run_1",
+          parentRunId: null,
+          agentId: "claude",
+          model: "sonnet",
+          alias: "lead",
+          role: "lead",
+          nodeId: "node_a",
+          nodeName: "devbox-01",
+          status: "completed",
+          prompt: "Implement IPC handler",
+          summary: "Implemented IPC handler.",
+          transcript: null,
+          errorMessage: null,
+          startedAt: 1000,
+          endedAt: 1500,
+        },
+      ],
+    });
+    expect(multi?.markdown).toContain("device=devbox-01");
+    expect(multi?.markdown).toContain("Mounted repositories on this device (laptop-m3):");
+    expect(multi?.markdown).toContain("Mounted repositories on other devices (not on local disk):");
+    expect(multi?.markdown).toContain("on devbox-01");
+
+    const delta = buildDeltaProviderHandoff({
+      taskId: "tsk_multi",
+      taskTitle: "Multi device task",
+      syncedUntilSeq: 1,
+      currentNodeId: "node_a",
+      nodeNamesById: new Map([
+        ["node_a", "devbox-01"],
+        ["node_b", "laptop-m3"],
+      ]),
+      allRuns: [
+        {
+          id: "run_2",
+          parentRunId: null,
+          agentId: "codex",
+          model: "gpt-5",
+          alias: "lead",
+          role: "lead",
+          nodeId: "node_b",
+          nodeName: "laptop-m3",
+          status: "completed",
+          prompt: "Verify build on laptop-m3",
+          summary: "Build passed.",
+          transcript: null,
+          errorMessage: null,
+          startedAt: 2000,
+          endedAt: 2500,
+        },
+      ],
+      missedEvents: [
+        {
+          id: "evt_1",
+          seq: 2,
+          ts: 2001,
+          taskId: "tsk_multi",
+          runId: null,
+          nodeId: "node_b",
+          type: "task.repo.mounted",
+          payload: { mountSlug: "core-workbench", branchName: "vael/t1/core-b", nodeId: "node_b" },
+        },
+        {
+          id: "evt_2",
+          seq: 3,
+          ts: 2500,
+          taskId: "tsk_multi",
+          runId: "run_2",
+          nodeId: "node_b",
+          type: "run.completed",
+          payload: { alias: "lead", agentId: "codex", model: "gpt-5", summary: "Build passed." },
+        },
+      ] satisfies VaelEvent[],
+    });
+    expect(delta?.markdown).toContain("device=laptop-m3");
+    expect(delta?.markdown).toContain("on laptop-m3");
+  });
 });

@@ -266,6 +266,8 @@ export const RetargetTaskMountInputSchema = z.object({
   baseRef: z.string().min(1),
   mode: RetargetMountModeSchema.default("auto"),
   fetchRemote: z.boolean().optional(),
+  mountId: z.string().min(1).optional(),
+  nodeId: z.string().min(1).optional(),
 });
 export type RetargetTaskMountInput = z.infer<typeof RetargetTaskMountInputSchema>;
 
@@ -414,6 +416,7 @@ export type SteerTaskInput = z.infer<typeof SteerTaskInputSchema>;
 
 export const StartReviewInputSchema = z.object({
   mountSlug: z.string().min(1),
+  mountId: z.string().min(1).optional(),
 });
 export type StartReviewInput = z.infer<typeof StartReviewInputSchema>;
 

@@ -26,6 +26,7 @@ export type MountReviewState =
  */
 export function mountReviewState(input: {
   mountSlug: string;
+  mountId?: string;
   reviews: readonly ReviewRecord[];
   runsById: ReadonlyMap<string, RunRecord>;
   headSha: string | null;
@@ -35,7 +36,10 @@ export function mountReviewState(input: {
     input.runsById.get(review.runId)?.status ?? (review.completedAt ? "completed" : "running");
   let latest: ReviewRecord | null = null;
   for (const review of input.reviews) {
-    if (review.mountSlug !== input.mountSlug) continue;
+    const matchesMount = input.mountId
+      ? review.mountId === input.mountId
+      : review.mountSlug === input.mountSlug;
+    if (!matchesMount) continue;
     const status = statusOf(review);
     if (status === "failed" || status === "cancelled") continue;
     if (!latest || review.createdAt >= latest.createdAt) latest = review;

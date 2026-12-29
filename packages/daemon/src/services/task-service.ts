@@ -1708,7 +1708,8 @@ export class TaskService extends ControlPlaneService {
         .where(
           and(
             eq(taskRepos.taskId, taskId),
-            eq(taskRepos.mountSlug, mountSlug),
+            input.mountId ? eq(taskRepos.id, input.mountId) : eq(taskRepos.mountSlug, mountSlug),
+            input.nodeId ? eq(taskRepos.nodeId, input.nodeId) : undefined,
             eq(taskRepos.status, "mounted"),
           ),
         )
@@ -1965,7 +1966,12 @@ export class TaskService extends ControlPlaneService {
     }
   }
 
-  async unmountTaskRepo(taskId: string, mountSlug: string, deleteBranch = false): Promise<void> {
+  async unmountTaskRepo(
+    taskId: string,
+    mountSlug: string,
+    deleteBranch = false,
+    options?: { mountId?: string; nodeId?: string },
+  ): Promise<void> {
     // Phase 1 (short task lock): look up active mount and resolve executor.
     const prepared = await this.ctx.withTaskLock(taskId, async () => {
       const mount = this.ctx.db
@@ -1974,7 +1980,10 @@ export class TaskService extends ControlPlaneService {
         .where(
           and(
             eq(taskRepos.taskId, taskId),
-            eq(taskRepos.mountSlug, mountSlug),
+            options?.mountId
+              ? eq(taskRepos.id, options.mountId)
+              : eq(taskRepos.mountSlug, mountSlug),
+            options?.nodeId ? eq(taskRepos.nodeId, options.nodeId) : undefined,
             eq(taskRepos.status, "mounted"),
           ),
         )

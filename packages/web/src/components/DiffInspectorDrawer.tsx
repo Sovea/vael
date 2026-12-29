@@ -163,6 +163,7 @@ export function DiffInspectorDrawer({
 }) {
   const { t, rich } = useT();
   const theme = useVaelStore((s) => s.theme);
+  const nodes = useVaelStore((s) => s.nodes);
   const uiPreferences = useVaelStore((s) => s.uiPreferences);
   const diffFocusTarget = useVaelStore((s) => s.diffFocusTarget);
   const clearDiffFocusTarget = useVaelStore((s) => s.clearDiffFocusTarget);
@@ -176,22 +177,27 @@ export function DiffInspectorDrawer({
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const focusTimelineRun = useVaelStore((s) => s.focusTimelineRun);
   const runsById = useMemo(() => new Map(runs.map((r) => [r.id, r])), [runs]);
-  const [requestingReviewSlug, setRequestingReviewSlug] = useState<string | null>(null);
+  const nodeNameById = useMemo(() => new Map(nodes.map((n) => [n.id, n.name])), [nodes]);
+  const hasMultipleDiffNodes = useMemo(
+    () => new Set(diffs.map((d) => d.nodeId).filter(Boolean)).size > 1,
+    [diffs],
+  );
+  const [requestingReviewMountId, setRequestingReviewMountId] = useState<string | null>(null);
   const [reviewErrors, setReviewErrors] = useState<Record<string, string>>({});
 
-  async function requestReview(mountSlug: string) {
-    setRequestingReviewSlug(mountSlug);
-    setReviewErrors(({ [mountSlug]: _cleared, ...rest }) => rest);
+  async function requestReview(mountSlug: string, mountId: string) {
+    setRequestingReviewMountId(mountId);
+    setReviewErrors(({ [mountId]: _cleared, ...rest }) => rest);
     try {
-      await vaelApi.startReview(taskId, mountSlug);
+      await vaelApi.startReview(taskId, mountSlug, mountId);
       await refreshTasks();
     } catch (err) {
       setReviewErrors((prev) => ({
         ...prev,
-        [mountSlug]: err instanceof Error ? err.message : String(err),
+        [mountId]: err instanceof Error ? err.message : String(err),
       }));
     } finally {
-      setRequestingReviewSlug(null);
+      setRequestingReviewMountId(null);
     }
   }
 
@@ -399,17 +405,27 @@ export function DiffInspectorDrawer({
             const gitStatus = statusesByMount[repo.mountId];
             const reviewState = mountReviewState({
               mountSlug: repo.mountSlug,
+              mountId: repo.mountId,
               reviews,
               runsById,
               headSha: gitStatus?.headSha ?? null,
               commitCount: repo.commits.length,
             });
+            const repoNodeName = nodeNameById.get(repo.nodeId) ?? repo.nodeId;
 
             return (
               <div key={repo.mountId} className={styles.repoGroup}>
                 <div className={styles.repoHeader}>
                   <div className={ui.row} style={{ minWidth: 0, flexWrap: "wrap" }}>
                     <strong className="mono">{repo.mountSlug}</strong>
+                    {hasMultipleDiffNodes && (
+                      <span
+                        className={ui.monoChip}
+                        style={{ color: "var(--text-secondary)", fontFamily: "var(--font-sans)" }}
+                      >
+                        {repoNodeName}
+                      </span>
+                    )}
                     <span className={ui.monoChip}>
                       <GitBranch size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
                       {repo.branchName}
@@ -459,11 +475,11 @@ export function DiffInspectorDrawer({
                           className={`${ui.btn} ${ui.btnGhost}`}
                           style={{ fontSize: 11.5, padding: "3px 8px" }}
                           title={t("inspector.diff.requestReviewTooltip")}
-                          disabled={requestingReviewSlug === repo.mountSlug}
-                          onClick={() => void requestReview(repo.mountSlug)}
+                          disabled={requestingReviewMountId === repo.mountId}
+                          onClick={() => void requestReview(repo.mountSlug, repo.mountId)}
                         >
                           <Shield size={12} />
-                          {requestingReviewSlug === repo.mountSlug
+                          {requestingReviewMountId === repo.mountId
                             ? t("inspector.diff.requestingReview")
                             : t("inspector.diff.requestReview")}
                         </button>
@@ -477,7 +493,7 @@ export function DiffInspectorDrawer({
                       ) : null)}
                   </div>
                 </div>
-                {reviewErrors[repo.mountSlug] && (
+                {reviewErrors[repo.mountId] && (
                   <div
                     style={{
                       padding: "0 8px 6px",
@@ -485,7 +501,7 @@ export function DiffInspectorDrawer({
                       color: "var(--status-decision)",
                     }}
                   >
-                    {reviewErrors[repo.mountSlug]}
+                    {reviewErrors[repo.mountId]}
                   </div>
                 )}
 

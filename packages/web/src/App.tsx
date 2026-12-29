@@ -1659,14 +1659,18 @@ export function App() {
     }
   }
 
-  function openTerminalInScope(cwdScope: string, title?: string) {
+  function openTerminalInScope(cwdScope: string, title?: string, nodeId?: string) {
     if (!selectedTask) return;
     const estCols = isCompactViewport
       ? Math.max(24, Math.floor((viewport.width - 20) / 6.95))
       : 100;
-    void createTaskTerminal(selectedTask.id, { cwdScope, title, cols: estCols, rows: 24 }).catch(
-      () => {},
-    );
+    void createTaskTerminal(selectedTask.id, {
+      cwdScope,
+      title,
+      nodeId,
+      cols: estCols,
+      rows: 24,
+    }).catch(() => {});
     if (effectiveTerminalDock === "bottom") {
       if (isCompactViewport) closeInspector();
       setBottomTerminalOpen(true);

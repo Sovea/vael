@@ -95,6 +95,8 @@ export const composerEn = {
   "banner.machineOfflineDraft":
     "{name} is offline. Reconnect it or choose another machine to start.",
   "banner.machineOfflineReply": "{name} is offline. Reconnect to send new messages.",
+  "banner.modelUnavailableOnMachine":
+    "{model} isn't available on {machine}. Pick a model for this turn before sending.",
   "banner.noProviders": "No coding agent provider is configured yet.",
   "banner.noProvidersOnMachine": "No providers configured on {name}.",
   "banner.openMachines": "Open Machines",
@@ -106,6 +108,7 @@ export const composerEn = {
     "{count} repositories aren't on <strong>{machine}</strong> locally. They will clone from remote as worktrees.",
   "banner.unprovisionedSingle":
     "<mono>{slug}</mono> isn't on <strong>{machine}</strong> locally. It will clone from remote as a worktree.",
+  "banner.useMachineModel": "Use {model}",
   "banner.viewMachine": "View machine",
   "branch.baseBranch": "Base branch",
   "branch.clearFilterAria": "Clear filter",
@@ -135,12 +138,10 @@ export const composerEn = {
   "cwd.workspaceRoot": "Workspace root",
   "cwd.workspaceRootDesc": "Cross-repo coordination root with projected skills",
   "dispatch.chooseMachineAria": "Choose target machine",
-  "dispatch.localRepoCount": "{count, plural, one {# local repo} other {# local repos}}",
   "dispatch.manageMachines": "Manage machines",
   "dispatch.noLocalRepos": "No local repos",
   "dispatch.pickerTitle": "Run on machine",
   "dispatch.providerCount": "{count, plural, one {# provider} other {# providers}}",
-  "dispatch.runOn": "Run on",
   "draft.attachedFileTitle": "Attached: {name}",
   "draft.attachedFilesTitle": "Attached {count, plural, one {# file} other {# files}}",
   "draft.heroSubtitle":
@@ -155,6 +156,7 @@ export const composerEn = {
   "machine.topology.directLink": "Direct link",
   "machine.topology.localHost": "Local host",
   "machine.topology.natTunnel": "NAT tunnel",
+  "model.chooseForMachine": "Choose model",
   "model.loading": "Loading models…",
   "model.providerDefault": "Provider default",
   "model.providerDisabled": "{id} (disabled)",

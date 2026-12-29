@@ -67,6 +67,8 @@ export function MountedRepoActions({
     setStatusInfo(null);
     try {
       const { result } = await vaelApi.retargetMount(taskId, mount.mountSlug, {
+        mountId: mount.id,
+        nodeId: mount.nodeId,
         baseRef: targetBaseRef,
         mode: "auto",
         fetchRemote,

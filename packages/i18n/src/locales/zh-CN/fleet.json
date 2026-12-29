@@ -318,6 +318,7 @@
   "palette.action.settingsPrefix": "设置：{section}",
   "palette.action.showSidebar": "显示侧边栏",
   "palette.action.switchTerminalDock": "切换终端停靠位置（右侧 / 底部）",
+  "palette.action.switchTurnDevice": "切换下一轮至 {machine}",
   "palette.action.themeDark": "主题：深色",
   "palette.action.themeLight": "主题：浅色",
   "palette.action.themeSystem": "主题：跟随系统",

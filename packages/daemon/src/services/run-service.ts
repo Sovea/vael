@@ -732,8 +732,8 @@ export class RunService extends ControlPlaneService {
       return null;
     }
     return (
-      this.services.prompts.buildFullHandoffForTask(run.taskId, task.title, run.id)?.markdown ??
-      null
+      this.services.prompts.buildFullHandoffForTask(run.taskId, task.title, run.id, run.nodeId)
+        ?.markdown ?? null
     );
   }
 
@@ -1085,6 +1085,7 @@ export class RunService extends ControlPlaneService {
           task.title,
           existingSession.syncedUntilSeq,
           runId,
+          nodeId,
         );
         if (delta) {
           deltaContextMd = delta.markdown;
@@ -1100,6 +1101,7 @@ export class RunService extends ControlPlaneService {
           taskId,
           task.title,
           runId,
+          nodeId,
         );
         if (fullHandoff) {
           deltaContextMd = fullHandoff.markdown;
@@ -1746,7 +1748,8 @@ export class RunService extends ControlPlaneService {
       !this.services.nodes.hasNodeCapability(nodeId, "run.lazy_fallback_handoff.v1")
     ) {
       effectiveForkFallbackContextMd =
-        this.services.prompts.buildFullHandoffForTask(taskId, task.title, runId)?.markdown ?? null;
+        this.services.prompts.buildFullHandoffForTask(taskId, task.title, runId, nodeId)
+          ?.markdown ?? null;
     }
 
     const runRequest = {

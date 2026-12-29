@@ -206,7 +206,12 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
 
   app.delete("/api/tasks/:id/mounts/:slug", async (c) => {
     const deleteBranch = c.req.query("deleteBranch") === "true";
-    await ctx.controlPlane.unmountTaskRepo(c.req.param("id"), c.req.param("slug"), deleteBranch);
+    const mountId = c.req.query("mountId")?.trim() || undefined;
+    const nodeId = c.req.query("nodeId")?.trim() || undefined;
+    await ctx.controlPlane.unmountTaskRepo(c.req.param("id"), c.req.param("slug"), deleteBranch, {
+      mountId,
+      nodeId,
+    });
     return c.json({ ok: true });
   });
 

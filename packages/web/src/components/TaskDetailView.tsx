@@ -58,7 +58,7 @@ import { AnimatePresence } from "motion/react";
 import * as m from "motion/react-m";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, vaelApi } from "../api/client.js";
-import { deleteComposerDraft } from "../lib/composer-drafts.js";
+import { deleteComposerDraft, getComposerDraft } from "../lib/composer-drafts.js";
 import { counselNeedsDecision, counselTargetRunId } from "../lib/counsel.js";
 import { isCoarsePointerDevice, skipTouchInitialFocus } from "../lib/input-device.js";
 import { deriveRunLiveState, fileBasename, isUserStoppedRun } from "../lib/live-activity.js";
@@ -104,7 +104,14 @@ import layout from "../styles/layout.module.css";
 import prim from "../styles/primitives.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
-import { AlertDialog, Checkbox, SegmentedControl, toast, VAEL_SPRING_SNAPPY } from "../ui/index.js";
+import {
+  AlertDialog,
+  Checkbox,
+  SegmentedControl,
+  Select,
+  toast,
+  VAEL_SPRING_SNAPPY,
+} from "../ui/index.js";
 import { AdaptiveOverlay } from "./AdaptiveOverlay.js";
 import {
   BranchFetchSwitch,
@@ -307,8 +314,28 @@ export function TaskDetailView({
   const nodeNameById = useMemo(() => new Map(nodes.map((n) => [n.id, n.name])), [nodes]);
   const primaryNodeId = useMemo(() => getTaskPrimaryNodeId(task), [task]);
   const primaryNode = primaryNodeId ? (nodeById.get(primaryNodeId) ?? null) : null;
+  const participatingNodes = useMemo(() => {
+    const seen = new Set<string>();
+    const list: typeof nodes = [];
+    const addId = (id: string | null | undefined) => {
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      const found = nodeById.get(id);
+      if (found) list.push(found);
+    };
+    addId(primaryNodeId);
+    for (const m of task.mounts) {
+      if (m.status === "mounted") addId(m.nodeId);
+    }
+    for (const r of task.runs) {
+      addId(r.nodeId);
+    }
+    return list;
+  }, [primaryNodeId, task.mounts, task.runs, nodeById]);
   const taskMachineMissing = Boolean(primaryNodeId && nodes.length > 0 && !primaryNode);
-  const terminalSupported = nodeHasCapability(primaryNode, "terminal.pty.v1");
+  const terminalSupported =
+    participatingNodes.some((n) => nodeHasCapability(n, "terminal.pty.v1")) ||
+    nodeHasCapability(primaryNode, "terminal.pty.v1");
   const showHeaderHost =
     nodes.length >= 2 ||
     taskMachineMissing ||
@@ -332,6 +359,7 @@ export function TaskDetailView({
   const titleDirtyRef = useRef(false);
   const regeneratingTitleRef = useRef(false);
   const [repoRef, setRepoRef] = useState("");
+  const [mountTargetNodeId, setMountTargetNodeId] = useState("");
   const [mountMode, setMountMode] = useState<MountMode>(settings.defaultMountMode);
   const [mountBaseRef, setMountBaseRef] = useState("");
   const [mountFetchRemote, setMountFetchRemote] = useState(settings.fetchRemoteOnMount);
@@ -589,17 +617,23 @@ export function TaskDetailView({
     () => groupReposForMachine(filteredQuickMountRepos, primaryNodeId, nodes),
     [filteredQuickMountRepos, primaryNodeId, nodes],
   );
+  const effectiveMountNodeId = mountTargetNodeId || primaryNodeId;
+  const effectiveMountNode = effectiveMountNodeId
+    ? (nodeById.get(effectiveMountNodeId) ?? null)
+    : null;
   const matchedDialogRepo = useMemo(
     () => repos.find((r) => r.slug === repoRef.trim() || r.id === repoRef.trim()) ?? null,
     [repos, repoRef],
   );
   const matchedDialogClassification = useMemo(
     () =>
-      matchedDialogRepo ? classifyRepoForMachine(matchedDialogRepo, primaryNodeId, nodes) : null,
-    [matchedDialogRepo, primaryNodeId, nodes],
+      matchedDialogRepo
+        ? classifyRepoForMachine(matchedDialogRepo, effectiveMountNodeId, nodes)
+        : null,
+    [matchedDialogRepo, effectiveMountNodeId, nodes],
   );
   const dialogRepoRefsEntry = useRepoRefs(matchedDialogRepo?.id, {
-    nodeId: primaryNodeId ?? undefined,
+    nodeId: effectiveMountNodeId ?? undefined,
     excludeTaskId: task.id,
     enabled: Boolean(mountOpen && matchedDialogRepo && mountMode === "worktree"),
   });
@@ -625,8 +659,8 @@ export function TaskDetailView({
     () =>
       resolveRepoMountPolicy({
         repo: matchedDialogRepo,
-        targetNode: primaryNode,
-        targetNodeId: primaryNodeId,
+        targetNode: effectiveMountNode,
+        targetNodeId: effectiveMountNodeId,
         nodes,
         tasks,
         defaultMountMode: settings.defaultMountMode,
@@ -635,8 +669,8 @@ export function TaskDetailView({
       }),
     [
       matchedDialogRepo,
-      primaryNode,
-      primaryNodeId,
+      effectiveMountNode,
+      effectiveMountNodeId,
       nodes,
       tasks,
       settings.defaultMountMode,
@@ -647,11 +681,11 @@ export function TaskDetailView({
   const canUseDirectInDialog = dialogMountPolicy.canUseDirect;
   const dialogDirectDisabledExplanation = describeDirectDisabledReason(
     dialogMountPolicy,
-    primaryNode?.name,
+    effectiveMountNode?.name,
     t,
   );
   const isDialogRepoOtherLocalOnly = Boolean(
-    nodes.length >= 2 && primaryNode && dialogMountPolicy.placement === "other_machine_only",
+    nodes.length >= 2 && effectiveMountNode && dialogMountPolicy.placement === "other_machine_only",
   );
   useEffect(() => {
     if (!canUseDirectInDialog && mountMode === "direct") {
@@ -665,7 +699,9 @@ export function TaskDetailView({
     setReleasingDialogDirect(true);
     setMountDialogError(null);
     try {
-      await vaelApi.unmountRepo(occupying.task.id, occupying.mount.mountSlug);
+      await vaelApi.unmountRepo(occupying.task.id, occupying.mount.mountSlug, false, {
+        mountId: occupying.mount.id,
+      });
       await refreshTasks();
       setMountMode("direct");
       setMountDialogPickerOpen(false);
@@ -1473,7 +1509,7 @@ export function TaskDetailView({
       const effectiveMode: MountMode = canUseDirectInDialog ? mountMode : "worktree";
       await vaelApi.mountRepo(task.id, {
         repoRef: repoRef.trim(),
-        nodeId: primaryNodeId ?? undefined,
+        nodeId: effectiveMountNodeId ?? undefined,
         mountMode: effectiveMode,
         baseRef: effectiveMode === "direct" ? undefined : mountBaseRef.trim() || undefined,
         fetchRemote: mountFetchRemote,
@@ -1510,11 +1546,11 @@ export function TaskDetailView({
     }
   }
 
-  async function handleUnmountRepo(mountSlug: string) {
+  async function handleUnmountRepo(mountSlug: string, mountId?: string) {
     if (unmountingSlug) return;
     setUnmountingSlug(mountSlug);
     try {
-      await vaelApi.unmountRepo(task.id, mountSlug);
+      await vaelApi.unmountRepo(task.id, mountSlug, false, mountId ? { mountId } : undefined);
       await refreshTasks();
     } finally {
       setUnmountingSlug(null);
@@ -2339,6 +2375,9 @@ export function TaskDetailView({
         <span className={styles.headerHostName}>
           {primaryNode ? primaryNode.name : t("tasks.detail.host.unlinkedMachine")}
         </span>
+        {participatingNodes.length > 1 && (
+          <span className={styles.headerHostExtra}>+{participatingNodes.length - 1}</span>
+        )}
         <ChevronDown size={11} className={styles.headerHostChevron} />
       </AdaptiveOverlay.Trigger>
       <AdaptiveOverlay.Content
@@ -2370,6 +2409,33 @@ export function TaskDetailView({
 
         {primaryNode?.endpointUrl && (
           <div className={`${styles.hostStatusEndpoint} mono`}>{primaryNode.endpointUrl}</div>
+        )}
+
+        {participatingNodes.length > 1 && (
+          <div className={styles.hostParticipantList}>
+            <div className={styles.hostParticipantHeading}>
+              {t("tasks.detail.host.participatingMachines")}
+            </div>
+            {participatingNodes.map((node) => {
+              const statusLabel =
+                node.status === "online"
+                  ? t("tasks.detail.host.online")
+                  : node.status === "draining"
+                    ? t("tasks.detail.host.draining")
+                    : t("tasks.detail.host.offline");
+              return (
+                <div key={node.id} className={styles.hostParticipantRow}>
+                  <span className={styles.hostParticipantName}>
+                    <span className={styles.machineDot} data-state={getMachineBeaconState(node)} />
+                    <span>{node.name}</span>
+                  </span>
+                  <span className={`${styles.hostParticipantMeta} mono`}>
+                    {node.os} {node.arch} · {statusLabel}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
         )}
 
         {(hostActionError || primaryNode?.lastError) && (
@@ -3271,7 +3337,12 @@ export function TaskDetailView({
                           setPreferredCwdScope(`repos/${mobileFocusedMount.mountSlug}`)
                         }
                         onInspectDiff={() => onOpenInspectorTool("diff")}
-                        onUnmount={() => void handleUnmountRepo(mobileFocusedMount.mountSlug)}
+                        onUnmount={() =>
+                          void handleUnmountRepo(
+                            mobileFocusedMount.mountSlug,
+                            mobileFocusedMount.id,
+                          )
+                        }
                         onRetargeted={() => void refreshTasks()}
                         onClose={() => setMobileWorkspaceOpen(false)}
                       />
@@ -3524,7 +3595,7 @@ export function TaskDetailView({
                     unmounting={unmountingSlug === m.mountSlug}
                     onFocusScope={() => setPreferredCwdScope(`repos/${m.mountSlug}`)}
                     onInspectDiff={() => onOpenInspectorTool("diff")}
-                    onUnmount={() => void handleUnmountRepo(m.mountSlug)}
+                    onUnmount={() => void handleUnmountRepo(m.mountSlug, m.id)}
                     onRetargeted={() => void refreshTasks()}
                   />
                 );
@@ -4420,6 +4491,10 @@ export function TaskDetailView({
         onOpenChange={(open) => {
           setMountOpen(open);
           if (open) {
+            const draftNodeId = getComposerDraft(task.id).selectedNodeId;
+            const initialNodeId =
+              (draftNodeId && nodeById.has(draftNodeId) ? draftNodeId : primaryNodeId) ?? "";
+            setMountTargetNodeId(initialNodeId);
             setMountMode(
               dialogMountPolicy.nodeSupportsDirect ? settings.defaultMountMode : "worktree",
             );
@@ -4438,14 +4513,42 @@ export function TaskDetailView({
               {t("tasks.detail.mountDialog.title")}
             </Dialog.Title>
             <Dialog.Description className={ui.dialogDesc}>
-              {nodes.length >= 2 && primaryNode
-                ? t("tasks.detail.mountDialog.descMachine", { machine: primaryNode.name })
+              {nodes.length >= 2 && effectiveMountNode
+                ? t("tasks.detail.mountDialog.descMachine", { machine: effectiveMountNode.name })
                 : t("tasks.detail.mountDialog.descGeneric")}
             </Dialog.Description>
             <form
               onSubmit={handleMount}
               style={{ display: "flex", flexDirection: "column", gap: 12 }}
             >
+              {nodes.length >= 2 && (
+                <div className={ui.field}>
+                  <span className={ui.fieldLabel}>
+                    {t("tasks.detail.mountDialog.targetMachineLabel")}
+                  </span>
+                  <Select
+                    value={effectiveMountNodeId ?? ""}
+                    onChange={(nextNodeId) => {
+                      setMountTargetNodeId(nextNodeId);
+                      setMountDialogPickerOpen(false);
+                    }}
+                    ariaLabel={t("tasks.detail.mountDialog.targetMachineLabel")}
+                    options={nodes.map((node) => ({
+                      value: node.id,
+                      label: node.name,
+                      description: `${node.os} ${node.arch}`,
+                      badge:
+                        node.status === "offline"
+                          ? t("tasks.detail.host.offline")
+                          : node.status === "draining"
+                            ? t("tasks.detail.host.draining")
+                            : null,
+                      disabled: node.status !== "online",
+                    }))}
+                  />
+                </div>
+              )}
+
               <label className={ui.field}>
                 <span className={ui.fieldLabel}>
                   {t("tasks.detail.mountDialog.repoInputLabel")}
@@ -4466,8 +4569,8 @@ export function TaskDetailView({
                     .filter(
                       (r) =>
                         nodes.length < 2 ||
-                        !primaryNodeId ||
-                        classifyRepoForMachine(r, primaryNodeId, nodes).availability !==
+                        !effectiveMountNodeId ||
+                        classifyRepoForMachine(r, effectiveMountNodeId, nodes).availability !==
                           "other_local_only",
                     )
                     .map((r) => (
@@ -4476,7 +4579,7 @@ export function TaskDetailView({
                 </datalist>
               </label>
 
-              {isDialogRepoOtherLocalOnly && matchedDialogRepo && primaryNode && (
+              {isDialogRepoOtherLocalOnly && matchedDialogRepo && effectiveMountNode && (
                 <div className={`${ws.mountInlineStatus} ${ws.mountInlineError}`}>
                   {rich(
                     "tasks.detail.mountDialog.otherLocalOnly",
@@ -4485,7 +4588,7 @@ export function TaskDetailView({
                       owner:
                         matchedDialogClassification?.localNodes[0]?.name ??
                         t("tasks.detail.mountDialog.anotherMachine"),
-                      target: primaryNode.name,
+                      target: effectiveMountNode.name,
                     },
                     {
                       mono: (children) => <span className="mono">{children}</span>,
@@ -4642,7 +4745,7 @@ export function TaskDetailView({
                     <BranchPickerPanel
                       embedded
                       repoRef={matchedDialogRepo.id}
-                      nodeId={primaryNodeId ?? undefined}
+                      nodeId={effectiveMountNodeId ?? undefined}
                       selectedRef={mountBaseRef.trim() || undefined}
                       excludeTaskId={task.id}
                       fetchRemote={mountFetchRemote}
