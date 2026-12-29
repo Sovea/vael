@@ -3312,6 +3312,41 @@
   background: var(--bg-surface-hover);
 }
 
+/* Calm, zero-layout-shift inline traceless retract button on the active user turn */
+.userTurnRetractBtn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    color 130ms var(--ease-out),
+    background-color 130ms var(--ease-out);
+}
+
+.userTurnRetractBtn:focus-visible {
+  outline: 1.5px solid var(--accent-interactive);
+  outline-offset: 1px;
+}
+
+.userTurnRetractBtn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.userTurnRetractBtn:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
 .agentTurnFooter {
   display: flex;
   align-items: center;
@@ -3452,102 +3487,6 @@
   white-space: nowrap;
 }
 
-/* 5-second traceless Undo Send bar */
-.undoSendBar {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 6px 10px 8px;
-  margin-bottom: 6px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-hairline);
-  background: color-mix(in srgb, var(--bg-surface) 88%, var(--bg-canvas));
-  font-size: 12px;
-  color: var(--text-secondary);
-  overflow: hidden;
-}
-
-.undoSendLeft {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.undoSendTitle {
-  color: var(--text-primary);
-  font-weight: 550;
-}
-
-.undoSendCountdown {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.undoSendActions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.undoSendBtn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
-  border-radius: var(--radius-sm);
-  border: 1px solid color-mix(in srgb, var(--brand-gold) 45%, var(--border-subtle));
-  background: color-mix(in srgb, var(--brand-gold) 12%, transparent);
-  color: var(--text-primary);
-  font-size: 11.5px;
-  font-weight: 550;
-  cursor: pointer;
-  transition:
-    background-color 140ms var(--ease-out),
-    border-color 140ms var(--ease-out);
-}
-
-.undoSendBtn:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-.undoSendBtn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--brand-gold) 20%, transparent);
-  border-color: var(--brand-gold);
-}
-
-.undoSendTrack {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 2px;
-  background: var(--border-hairline);
-  overflow: hidden;
-}
-
-.undoSendFill {
-  height: 100%;
-  width: 100%;
-  background: var(--brand-gold);
-  transform-origin: left center;
-  animation: undoSendDeplete 5s linear forwards;
-}
-
-@keyframes undoSendDeplete {
-  from {
-    transform: scaleX(1);
-  }
-  to {
-    transform: scaleX(0);
-  }
-}
-
 .liveFollowUpHint {
   font-size: 11.5px;
   color: var(--text-muted);
@@ -3558,12 +3497,6 @@
 @media (max-width: 720px) {
   .liveFollowUpHint {
     display: none;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .undoSendFill {
-    animation: none;
   }
 }
 

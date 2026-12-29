@@ -51,7 +51,6 @@ import {
   Sparkles,
   Terminal,
   Trash2,
-  Undo2,
   X,
 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
@@ -318,14 +317,7 @@ export function TaskDetailView({
     loadingPreview: boolean;
   } | null>(null);
   const [forkDialogOpen, setForkDialogOpen] = useState(false);
-  const [undoSendState, setUndoSendState] = useState<{
-    runId: string;
-    taskId: string;
-    payload: ChatComposerSubmitPayload;
-    expiresAt: number;
-  } | null>(null);
-  const [undoSendSecondsLeft, setUndoSendSecondsLeft] = useState(0);
-  const [undoingSend, setUndoingSend] = useState(false);
+  const [retractingRunId, setRetractingRunId] = useState<string | null>(null);
   const [prefillPrompt, setPrefillPrompt] = useState<string | null>(null);
   const [prefillAttachments, setPrefillAttachments] = useState<AttachmentRecord[] | null>(null);
   const [pendingRewindConfirm, setPendingRewindConfirm] = useState<{
@@ -1284,13 +1276,6 @@ export function TaskDetailView({
         clientRequestId: optimisticId,
       });
       confirmOptimisticRun(task.id, optimisticId, run);
-      setUndoSendState({
-        runId: run.id,
-        taskId: task.id,
-        payload,
-        expiresAt: Date.now() + 5_000,
-      });
-      setUndoSendSecondsLeft(5);
       void refreshTasks();
       return true;
     } catch (err) {
@@ -1300,69 +1285,29 @@ export function TaskDetailView({
   }
 
   async function handleCancelRun(runId: string) {
-    if (undoSendState?.runId === runId) {
-      setUndoSendState(null);
-    }
     await vaelApi.cancelRun(runId);
     await refreshTasks();
   }
 
-  useEffect(() => {
-    if (!undoSendState) {
-      setUndoSendSecondsLeft(0);
-      return;
-    }
-    if (undoSendState.taskId !== task.id || editingTurn) {
-      setUndoSendState(null);
-      return;
-    }
-    const matchingRun = task.runs.find((r) => r.id === undoSendState.runId);
-    const liveTranscript = liveTranscripts[undoSendState.runId];
-    const hasTools =
-      (matchingRun?.transcript?.tools?.length ?? 0) > 0 || (liveTranscript?.tools?.length ?? 0) > 0;
-    if (
-      hasTools ||
-      matchingRun?.status === "completed" ||
-      matchingRun?.status === "cancelled" ||
-      matchingRun?.status === "failed"
-    ) {
-      setUndoSendState(null);
-      return;
-    }
-
-    const updateRemaining = () => {
-      const remainingMs = undoSendState.expiresAt - Date.now();
-      if (remainingMs <= 0) {
-        setUndoSendState(null);
-        setUndoSendSecondsLeft(0);
-        return;
+  const handleRetractRun = useCallback(
+    async (targetRun: RunRecord) => {
+      if (retractingRunId) return;
+      setRetractingRunId(targetRun.id);
+      try {
+        await vaelApi.retractRun(targetRun.id);
+        setPrefillPrompt(targetRun.prompt);
+        if (targetRun.attachments && targetRun.attachments.length > 0) {
+          setPrefillAttachments(targetRun.attachments);
+        }
+        await refreshTasks();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : t("tasks.detail.undoSend.errorFallback"));
+      } finally {
+        setRetractingRunId(null);
       }
-      setUndoSendSecondsLeft(Math.max(1, Math.ceil(remainingMs / 1000)));
-    };
-    updateRemaining();
-    const timer = window.setInterval(updateRemaining, 250);
-    return () => window.clearInterval(timer);
-  }, [undoSendState, task.id, task.runs, liveTranscripts, editingTurn]);
-
-  async function handleUndoSend() {
-    if (!undoSendState || undoingSend) return;
-    const target = undoSendState;
-    setUndoingSend(true);
-    try {
-      await vaelApi.retractRun(target.runId);
-      setUndoSendState(null);
-      setPrefillPrompt(target.payload.prompt);
-      if (target.payload.attachments.length > 0) {
-        setPrefillAttachments(target.payload.attachments);
-      }
-      await refreshTasks();
-    } catch (err) {
-      setUndoSendState(null);
-      toast.error(err instanceof Error ? err.message : t("tasks.detail.undoSend.errorFallback"));
-    } finally {
-      setUndoingSend(false);
-    }
-  }
+    },
+    [retractingRunId, refreshTasks, t],
+  );
 
   async function handleUpdateActiveRunPermissionMode(
     runId: string,
@@ -1454,13 +1399,6 @@ export function TaskDetailView({
         clientRequestId: optimisticId,
       });
       confirmOptimisticRun(task.id, optimisticId, run);
-      setUndoSendState({
-        runId: run.id,
-        taskId: task.id,
-        payload,
-        expiresAt: Date.now() + 5_000,
-      });
-      setUndoSendSecondsLeft(5);
       void refreshTasks();
       return true;
     } catch (err) {
@@ -2500,6 +2438,18 @@ export function TaskDetailView({
               !isClosed &&
               Boolean(activeRun && activeRun.id === run.id && !isOptimisticRunId(run.id))
             }
+            canRetract={
+              !isClosed &&
+              !isEditingThisTurn &&
+              Boolean(
+                activeRun &&
+                  activeRun.id === run.id &&
+                  !isOptimisticRunId(run.id) &&
+                  !run.parentRunId &&
+                  run.triggerKind === "user",
+              )
+            }
+            retracting={retractingRunId === run.id}
             editBlockedByActiveRun={!isClosed && Boolean(activeRun && activeRun.id !== run.id)}
             isEditingThisTurn={isEditingThisTurn}
             canSeekCounsel={counselableRunId === run.id}
@@ -2509,6 +2459,7 @@ export function TaskDetailView({
             }
             onRetryRun={handleRetryRun}
             onEditFromHere={handleStartEditFromHere}
+            onRetractRun={handleRetractRun}
             onUndoRewind={handleUndoRewind}
             onOpenFile={handleOpenFilePreview}
             onOpenToolOutput={handleOpenToolOutputPreview}
@@ -2595,6 +2546,8 @@ export function TaskDetailView({
       activeRun,
       handleRetryRun,
       handleStartEditFromHere,
+      handleRetractRun,
+      retractingRunId,
       handleUndoRewind,
       handleOpenFilePreview,
       handleOpenToolOutputPreview,
@@ -4341,54 +4294,6 @@ export function TaskDetailView({
               </div>
             ) : (
               <>
-                <AnimatePresence initial={false}>
-                  {!editingTurn && undoSendState && undoSendState.taskId === task.id && (
-                    <m.div
-                      key={`undo-send-${undoSendState.runId}`}
-                      className={styles.undoSendBar}
-                      initial={{ opacity: 0, y: 6 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0, y: 4 }}
-                      transition={VAEL_SPRING_SNAPPY}
-                      role="status"
-                      aria-live="polite"
-                    >
-                      <div className={styles.undoSendLeft}>
-                        <Undo2 size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
-                        <span className={styles.undoSendTitle}>
-                          {t("tasks.detail.undoSend.messageSent")}
-                        </span>
-                        <span className={`${styles.undoSendCountdown} mono`}>
-                          {t("tasks.detail.undoSend.seconds", { seconds: undoSendSecondsLeft })}
-                        </span>
-                      </div>
-                      <div className={styles.undoSendActions}>
-                        <button
-                          type="button"
-                          className={styles.undoSendBtn}
-                          disabled={undoingSend}
-                          onClick={() => void handleUndoSend()}
-                        >
-                          {undoingSend
-                            ? t("tasks.detail.undoSend.undoing")
-                            : t("tasks.detail.undoSend.undo")}
-                        </button>
-                        <button
-                          type="button"
-                          className={`${ui.btn} ${ui.btnGhost}`}
-                          style={{ padding: "2px 5px" }}
-                          aria-label={t("tasks.detail.undoSend.dismissAria")}
-                          onClick={() => setUndoSendState(null)}
-                        >
-                          <X size={12} />
-                        </button>
-                      </div>
-                      <span className={styles.undoSendTrack} aria-hidden="true">
-                        <span className={styles.undoSendFill} />
-                      </span>
-                    </m.div>
-                  )}
-                </AnimatePresence>
                 {editingTurn && (
                   <div className={styles.editingBanner}>
                     <div className={styles.editingBannerLeft}>

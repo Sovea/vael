@@ -35,6 +35,7 @@ import {
   RotateCcw,
   Scale,
   Shield,
+  Undo2,
 } from "lucide-react";
 import { memo, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { skipTouchInitialFocus } from "../../lib/input-device.js";
@@ -628,6 +629,8 @@ export const RunTurn = memo(function RunTurn({
   canRetry,
   canEditFromHere,
   isStopAndEdit = false,
+  canRetract = false,
+  retracting = false,
   editBlockedByActiveRun = false,
   isEditingThisTurn = false,
   canSeekCounsel,
@@ -635,6 +638,7 @@ export const RunTurn = memo(function RunTurn({
   onToggleSeekCounsel,
   onRetryRun,
   onEditFromHere,
+  onRetractRun,
   onUndoRewind,
   onOpenFile,
   onOpenToolOutput,
@@ -674,6 +678,8 @@ export const RunTurn = memo(function RunTurn({
   canRetry: boolean;
   canEditFromHere: boolean;
   isStopAndEdit?: boolean;
+  canRetract?: boolean;
+  retracting?: boolean;
   editBlockedByActiveRun?: boolean;
   isEditingThisTurn?: boolean;
   canSeekCounsel?: boolean;
@@ -681,6 +687,7 @@ export const RunTurn = memo(function RunTurn({
   onToggleSeekCounsel?: () => void;
   onRetryRun: (runId: string) => Promise<void>;
   onEditFromHere: (run: RunRecord) => void;
+  onRetractRun?: (run: RunRecord) => Promise<void>;
   onUndoRewind: (rewindId: string) => Promise<void>;
   onOpenFile: (ref: ParsedFileReference) => void;
   onOpenToolOutput: (payload: {
@@ -794,6 +801,12 @@ export const RunTurn = memo(function RunTurn({
   }, [runEvents, run.summary, run.transcript, liveTranscript, weighedCounsel?.position]);
 
   const isOptimisticRun = isOptimisticRunId(run.id);
+  const canRetractTurn =
+    canRetract &&
+    !isOptimisticRun &&
+    !isEditingThisTurn &&
+    (run.transcript?.tools?.length ?? 0) === 0 &&
+    (liveTranscript?.tools?.length ?? 0) === 0;
   const isStreaming =
     run.status === "queued" || run.status === "running" || run.status === "starting";
   const hasPendingPermission = (pendingPermissionsByRunId.get(run.id)?.length ?? 0) > 0;
@@ -1375,6 +1388,7 @@ export const RunTurn = memo(function RunTurn({
                   data-visible={copiedPrompt || copiedRunLink ? "true" : undefined}
                 >
                   {(canEditFromHere || editBlockedByActiveRun) &&
+                    !canRetractTurn &&
                     !isOptimisticRun &&
                     !isEditingThisTurn && (
                       <button
@@ -1427,6 +1441,23 @@ export const RunTurn = memo(function RunTurn({
                     {copiedPrompt ? <Check size={13} /> : <Copy size={13} />}
                   </button>
                 </div>
+
+                {canRetractTurn && onRetractRun && (
+                  <button
+                    type="button"
+                    className={styles.userTurnRetractBtn}
+                    disabled={retracting}
+                    title={t("tasks.detail.undoSend.undoTitle")}
+                    onClick={() => void onRetractRun(run)}
+                  >
+                    <Undo2 size={11.5} />
+                    <span>
+                      {retracting
+                        ? t("tasks.detail.undoSend.undoing")
+                        : t("tasks.detail.undoSend.undo")}
+                    </span>
+                  </button>
+                )}
 
                 <div className={styles.userTurnMeta}>
                   {run.steeredFromRunId && (
