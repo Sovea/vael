@@ -77,6 +77,7 @@ import {
   updateComposerDraft,
   updateComposerDraftAttachments,
 } from "../lib/composer-drafts.js";
+import { rankTriggerMatch } from "../lib/composer-trigger.js";
 import { extractDroppedFiles } from "../lib/folder-drop.js";
 import {
   focusIfFinePointer,
@@ -103,7 +104,9 @@ import {
   resolveRepoMountPolicy,
 } from "../lib/mount-policy.js";
 import {
+  type ComposerInlineReference,
   extractCitedAttachmentIds,
+  extractCitedAttachmentIdsFromReferences,
   type PromptReferenceCatalog,
   type PromptReferenceKind,
   rewriteInlineAttachmentToken,
@@ -1102,8 +1105,16 @@ export function ChatComposer({
    */
   const autoCitedAttachmentsRef = useRef<Map<string, AutoCitedAttachmentState>>(new Map());
   const softDeletedAttachmentsRef = useRef<
-    Map<string, { item: ComposerAttachmentItem; timerId: number }>
+    Map<string, { item: ComposerAttachmentItem; timerId: number; originalIndex: number }>
   >(new Map());
+  const [editorReferences, setEditorReferences] = useState<ComposerInlineReference[] | null>(null);
+  const handleEditorChange = useCallback(
+    (nextText: string, refs: ComposerInlineReference[]) => {
+      setPrompt(nextText);
+      setEditorReferences(refs);
+    },
+    [setPrompt],
+  );
   const promptRef = useRef(prompt);
   promptRef.current = prompt;
   const attachmentsRef = useRef<ComposerAttachmentItem[]>([]);
@@ -1823,11 +1834,16 @@ export function ChatComposer({
 
   const citedAttachmentIds = useMemo(
     () =>
-      extractCitedAttachmentIds(
-        prompt,
-        attachments.map((a) => ({ id: a.record?.id ?? null, localId: a.localId })),
-      ),
-    [prompt, attachments],
+      editorReferences !== null
+        ? extractCitedAttachmentIdsFromReferences(
+            editorReferences,
+            attachments.map((a) => ({ id: a.record?.id ?? null, localId: a.localId })),
+          )
+        : extractCitedAttachmentIds(
+            prompt,
+            attachments.map((a) => ({ id: a.record?.id ?? null, localId: a.localId })),
+          ),
+    [editorReferences, prompt, attachments],
   );
 
   // Sync rail tab & focus search when popover opens
@@ -2171,9 +2187,17 @@ export function ChatComposer({
   useEffect(() => {
     if (mode !== "draft" || mentionStagedReposRef.current.size === 0) return;
     const referencedSlugs = new Set<string>();
-    for (const seg of tokenizePromptReferences(prompt, promptCatalog)) {
-      if (seg.kind === "repo") {
-        referencedSlugs.add(seg.name);
+    if (editorReferences !== null) {
+      for (const ref of editorReferences) {
+        if (ref.kind === "repo") {
+          referencedSlugs.add(ref.name);
+        }
+      }
+    } else {
+      for (const seg of tokenizePromptReferences(prompt, promptCatalog)) {
+        if (seg.kind === "repo") {
+          referencedSlugs.add(seg.name);
+        }
       }
     }
     const removedSlugs: string[] = [];
@@ -2201,7 +2225,7 @@ export function ChatComposer({
       }
       return changed ? next : prev;
     });
-  }, [mode, prompt, promptCatalog, setSelectedRepos, setSelectedRepoBases]);
+  }, [mode, editorReferences, prompt, promptCatalog, setSelectedRepos, setSelectedRepoBases]);
 
   // Bidirectional cleanup for paste auto-cited attachments: deleting all inline citations removes
   // the staged chip immediately while keeping a 5s soft-delete buffer so Undo / Cut+Paste restores it.
@@ -2212,6 +2236,7 @@ export function ChatComposer({
 
     const plan = computeAttachmentCitationSync({
       prompt,
+      editorReferences,
       activeAttachments: attachments.map((a) => ({
         localId: a.localId,
         recordId: a.record?.id ?? null,
@@ -2232,38 +2257,52 @@ export function ChatComposer({
 
     if (plan.softDeleteLocalIds.length > 0) {
       const toSoftDelete = new Set(plan.softDeleteLocalIds);
-      const matched = attachmentsRef.current.filter((a) => toSoftDelete.has(a.localId));
+      const currentList = attachmentsRef.current;
+      const matched: Array<{ item: ComposerAttachmentItem; index: number }> = [];
+      for (let i = 0; i < currentList.length; i += 1) {
+        const item = currentList[i];
+        if (item && toSoftDelete.has(item.localId)) {
+          matched.push({ item, index: i });
+        }
+      }
       if (matched.length > 0) {
-        for (const item of matched) {
+        for (const { item, index } of matched) {
           autoCitedMap.delete(item.localId);
           const existing = softDeletedMap.get(item.localId);
           if (existing) window.clearTimeout(existing.timerId);
           const timerId = window.setTimeout(() => {
             finalizeSoftDeletedAttachment(item.localId);
           }, 5_000);
-          softDeletedMap.set(item.localId, { item, timerId });
+          softDeletedMap.set(item.localId, { item, timerId, originalIndex: index });
         }
         setAttachments((prev) => prev.filter((a) => !toSoftDelete.has(a.localId)));
       }
     }
 
     if (plan.restoreLocalIds.length > 0) {
-      const restoredItems: ComposerAttachmentItem[] = [];
+      const restoredEntries: Array<{ item: ComposerAttachmentItem; originalIndex: number }> = [];
       for (const localId of plan.restoreLocalIds) {
         const entry = softDeletedMap.get(localId);
         if (!entry) continue;
         window.clearTimeout(entry.timerId);
         softDeletedMap.delete(localId);
         autoCitedMap.set(localId, "synced");
-        restoredItems.push(entry.item);
+        restoredEntries.push({ item: entry.item, originalIndex: entry.originalIndex });
       }
-      if (restoredItems.length > 0) {
+      if (restoredEntries.length > 0) {
+        restoredEntries.sort((a, b) => a.originalIndex - b.originalIndex);
         setAttachments((prev) => {
           const existingIds = new Set(prev.map((a) => a.localId));
-          const toAdd = restoredItems.filter((item) => !existingIds.has(item.localId));
-          return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
+          const toAdd = restoredEntries.filter((entry) => !existingIds.has(entry.item.localId));
+          if (toAdd.length === 0) return prev;
+          const next = [...prev];
+          for (const entry of toAdd) {
+            const insertAt = Math.max(0, Math.min(entry.originalIndex, next.length));
+            next.splice(insertAt, 0, entry.item);
+          }
+          return next;
         });
-        for (const item of restoredItems) {
+        for (const { item } of restoredEntries) {
           if (item.record && mountedRef.current) {
             editorRef.current?.replaceReferenceRaw(
               `@${item.localId}`,
@@ -2288,7 +2327,7 @@ export function ChatComposer({
         queueMicrotask(() => pumpUploadQueueRef.current());
       }
     }
-  }, [prompt, attachments, setAttachments, finalizeSoftDeletedAttachment]);
+  }, [prompt, editorReferences, attachments, setAttachments, finalizeSoftDeletedAttachment]);
 
   const draftRelatedSuggestions = useMemo(() => {
     if (mode !== "draft") return [];
@@ -2307,18 +2346,16 @@ export function ChatComposer({
 
     const buildSkillItems = (): TriggerCandidate[] => {
       const seen = new Set<string>();
-      const repoSkillItems: TriggerCandidate[] = [];
+      const repoSkillRanked: Array<{ rank: number; candidate: TriggerCandidate }> = [];
       for (const m of mountedRepos) {
         for (const s of m.discoveredSkills) {
           if (seen.has(s.namespacedName)) continue;
           seen.add(s.namespacedName);
-          if (
-            !q ||
-            s.namespacedName.toLowerCase().includes(q) ||
-            s.name.toLowerCase().includes(q) ||
-            s.description.toLowerCase().includes(q)
-          ) {
-            repoSkillItems.push({
+          const rank = rankTriggerMatch(q, [s.namespacedName, s.name], [s.description]);
+          if (rank === null) continue;
+          repoSkillRanked.push({
+            rank,
+            candidate: {
               section: t("composer.trigger.section.workspaceSkills"),
               kind: "repo_skill",
               key: `rskill:${s.namespacedName}`,
@@ -2326,17 +2363,21 @@ export function ChatComposer({
               title: s.namespacedName,
               subtitle: s.description || t("composer.trigger.skillFromRepo", { slug: m.mountSlug }),
               badge: t("composer.trigger.badge.repoSkill", { slug: m.mountSlug }),
-            });
-          }
+            },
+          });
         }
       }
+      repoSkillRanked.sort((a, b) => a.rank - b.rank);
 
-      const globalSkillItems: TriggerCandidate[] = [];
+      const globalSkillRanked: Array<{ rank: number; candidate: TriggerCandidate }> = [];
       for (const gs of globalSkills) {
         if (seen.has(gs.name)) continue;
         seen.add(gs.name);
-        if (!q || gs.name.toLowerCase().includes(q) || gs.description.toLowerCase().includes(q)) {
-          globalSkillItems.push({
+        const rank = rankTriggerMatch(q, [gs.name], [gs.description]);
+        if (rank === null) continue;
+        globalSkillRanked.push({
+          rank,
+          candidate: {
             section: t("composer.trigger.section.globalSkills"),
             kind: "global_skill",
             key: `gskill:${gs.name}`,
@@ -2344,10 +2385,15 @@ export function ChatComposer({
             title: gs.name,
             subtitle: gs.description || gs.rootLabel || t("composer.trigger.globalSkillFallback"),
             badge: t("composer.trigger.badge.global"),
-          });
-        }
+          },
+        });
       }
-      return [...repoSkillItems, ...globalSkillItems];
+      globalSkillRanked.sort((a, b) => a.rank - b.rank);
+
+      return [
+        ...repoSkillRanked.map((entry) => entry.candidate),
+        ...globalSkillRanked.map((entry) => entry.candidate),
+      ];
     };
 
     if (triggerState.trigger === "$") {
@@ -2357,9 +2403,17 @@ export function ChatComposer({
     if (triggerState.trigger === "@") {
       const attachmentItems: TriggerCandidate[] = attachments
         .filter((a) => a.status !== "error")
-        .filter((a) => !q || a.name.toLowerCase().includes(q))
-        .slice(0, 6)
         .map((a) => ({
+          rank: rankTriggerMatch(q, [a.name]),
+          attachment: a,
+        }))
+        .filter(
+          (entry): entry is { rank: number; attachment: ComposerAttachmentItem } =>
+            entry.rank !== null,
+        )
+        .sort((a, b) => a.rank - b.rank)
+        .slice(0, 6)
+        .map(({ attachment: a }) => ({
           section: t("composer.trigger.section.stagedAttachments"),
           kind: "attachment" as const,
           key: `att:${a.localId}`,
@@ -2376,14 +2430,9 @@ export function ChatComposer({
         }));
 
       const repoItems: TriggerCandidate[] = repos
-        .filter(
-          (r) =>
-            !q ||
-            r.slug.toLowerCase().includes(q) ||
-            r.name.toLowerCase().includes(q) ||
-            r.summary.toLowerCase().includes(q),
-        )
         .map((r) => {
+          const rank = rankTriggerMatch(q, [r.slug, r.name]);
+          if (rank === null) return null;
           const placement = classifyRepoPlacement(r, effectiveNodeId, nodes);
           const availabilityOrder =
             placement.placement === "local_checkout"
@@ -2412,6 +2461,7 @@ export function ChatComposer({
                       : t("composer.trigger.badge.repo")
               : t("composer.trigger.badge.repo");
           return {
+            rank,
             order: availabilityOrder,
             candidate: {
               section: t("composer.trigger.section.repositories"),
@@ -2425,20 +2475,20 @@ export function ChatComposer({
             },
           };
         })
-        .sort((a, b) => a.order - b.order)
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+        .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.order - b.order))
         .map((item) => item.candidate);
 
       const taskItems: TriggerCandidate[] = tasks
         .filter((task) => !(mode === "reply" && selectedTaskId && task.id === selectedTaskId))
-        .filter(
-          (task) =>
-            !q ||
-            task.id.toLowerCase().includes(q) ||
-            task.title.toLowerCase().includes(q) ||
-            task.status.toLowerCase().includes(q),
-        )
+        .map((task) => ({
+          rank: rankTriggerMatch(q, [task.title, task.id]),
+          task,
+        }))
+        .filter((entry): entry is { rank: number; task: TaskDetail } => entry.rank !== null)
+        .sort((a, b) => a.rank - b.rank)
         .slice(0, 5)
-        .map((task) => {
+        .map(({ task }) => {
           const shortTitle =
             task.title.length > 48 ? `${task.title.slice(0, 47).trimEnd()}…` : task.title;
           return {
@@ -2454,15 +2504,13 @@ export function ChatComposer({
         });
 
       const profileItems: TriggerCandidate[] = enabledProfiles
-        .filter(
-          (p) =>
-            !q ||
-            p.id.toLowerCase().includes(q) ||
-            p.name.toLowerCase().includes(q) ||
-            p.model.toLowerCase().includes(q) ||
-            p.description.toLowerCase().includes(q),
-        )
-        .map((p) => {
+        .map((p) => ({
+          rank: rankTriggerMatch(q, [p.name, p.id, p.model]),
+          profile: p,
+        }))
+        .filter((entry): entry is { rank: number; profile: AgentProfile } => entry.rank !== null)
+        .sort((a, b) => a.rank - b.rank)
+        .map(({ profile: p }) => {
           const optVals = Object.values(p.providerOptions).filter(Boolean);
           const spec = [p.model === "default" ? p.agentId : p.model, ...optVals].join(" · ");
           return {
@@ -2520,8 +2568,16 @@ export function ChatComposer({
 
     const vaelCmdItems: TriggerCandidate[] = builtinCommands
       .filter((cmd) => cmd.available)
-      .filter((cmd) => !q || cmd.name.includes(q) || cmd.subtitle.toLowerCase().includes(q))
       .map((cmd) => ({
+        rank: rankTriggerMatch(q, [cmd.name], [cmd.subtitle]),
+        cmd,
+      }))
+      .filter(
+        (entry): entry is { rank: number; cmd: (typeof builtinCommands)[number] } =>
+          entry.rank !== null,
+      )
+      .sort((a, b) => a.rank - b.rank)
+      .map(({ cmd }) => ({
         section: t("composer.trigger.section.brandCommands"),
         kind: "vael_cmd",
         key: `vcmd:${cmd.name}`,
@@ -2533,14 +2589,13 @@ export function ChatComposer({
       }));
 
     const acpCmdItems: TriggerCandidate[] = (activeProvider?.commands ?? [])
-      .filter(
-        (cmd) =>
-          !q ||
-          cmd.name.toLowerCase().includes(q) ||
-          cmd.description.toLowerCase().includes(q) ||
-          (cmd.inputHint?.toLowerCase().includes(q) ?? false),
-      )
       .map((cmd) => ({
+        rank: rankTriggerMatch(q, [cmd.name], [cmd.description, cmd.inputHint ?? ""]),
+        cmd,
+      }))
+      .filter((entry): entry is NonNullable<typeof entry> & { rank: number } => entry.rank !== null)
+      .sort((a, b) => a.rank - b.rank)
+      .map(({ cmd }) => ({
         section: t("composer.trigger.section.providerCommands", {
           provider: activeProvider?.name ?? t("composer.model.providerFallback"),
         }),
@@ -3874,8 +3929,10 @@ export function ChatComposer({
           minRows={mode === "draft" && !isCompact ? 3 : 2}
           catalog={promptCatalog}
           triggerOpen={Boolean(triggerState && triggerCandidates.length > 0)}
+          triggerVisible={Boolean(triggerState)}
           sendShortcut={sendShortcut}
-          onChange={setPrompt}
+          onChange={handleEditorChange}
+          onReferencesInit={setEditorReferences}
           onTriggerChange={handleTriggerChange}
           onTriggerNav={handleTriggerNav}
           onSubmit={handleEditorSubmit}

@@ -109,4 +109,36 @@ describe("computeAttachmentCitationSync", () => {
       pruneTrackedLocalIds: ["loc_gone"],
     });
   });
+
+  it("never soft-deletes when AST editorReferences still contain the inline chip during ASCII/IME typing before it", () => {
+    const autoCited = new Map<string, AutoCitedAttachmentState>([["loc_1", "synced"]]);
+    const active = [{ localId: "loc_1", recordId: "att_abc" }];
+
+    // Even if raw prompt temporarily looks like "kan@att_abc " (pinyin before chip), AST still holds the node
+    expect(
+      computeAttachmentCitationSync({
+        prompt: "kan@att_abc ",
+        editorReferences: [{ kind: "attachment", raw: "@att_abc" }],
+        activeAttachments: active,
+        autoCitedMap: autoCited,
+        softDeletedAttachments: [],
+      }),
+    ).toEqual({
+      markSynced: [],
+      softDeleteLocalIds: [],
+      restoreLocalIds: [],
+      pruneTrackedLocalIds: [],
+    });
+
+    // When the inline ReferenceNode is actually removed from AST, soft-delete fires cleanly
+    expect(
+      computeAttachmentCitationSync({
+        prompt: "kan ",
+        editorReferences: [],
+        activeAttachments: active,
+        autoCitedMap: autoCited,
+        softDeletedAttachments: [],
+      }).softDeleteLocalIds,
+    ).toEqual(["loc_1"]);
+  });
 });

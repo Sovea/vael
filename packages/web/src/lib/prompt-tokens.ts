@@ -10,6 +10,107 @@ import {
 
 export type PromptReferenceKind = "skill" | "repo" | "command" | "task" | "preset" | "attachment";
 
+export type PromptSigil = "$" | "@" | "/";
+
+export interface ComposerInlineReference {
+  readonly kind: PromptReferenceKind;
+  readonly raw: string;
+  readonly sigil: PromptSigil;
+  readonly name: string;
+}
+
+export type SerializedPromptPart =
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "reference"; readonly sigil: PromptSigil; readonly raw: string };
+
+/**
+ * Characters that bind to `@` as part of an email address, handle, or escaped sequence.
+ * Everything else (start of line, whitespace, CJK characters, CJK/Latin punctuation)
+ * is a valid left boundary for `@` mentions and inline references.
+ */
+const AT_BLOCKED_LEFT_RE = /[a-zA-Z0-9._%+-\\]/;
+
+/**
+ * Characters that bind to `$` as part of an identifier, currency chain, or escaped sequence.
+ */
+const DOLLAR_BLOCKED_LEFT_RE = /[a-zA-Z0-9_$\\]/;
+
+/**
+ * Characters immediately following a reference body that indicate a compound path,
+ * scoped npm package (e.g. `@vael/shared`), or chained handle rather than a standalone token.
+ */
+const TOKEN_BLOCKED_RIGHT_RE = /[a-zA-Z0-9_/@-]/;
+
+/**
+ * Single source of truth for whether a sigil (`@`, `$`, `/`) has a valid left boundary.
+ */
+export function isValidReferenceLeftBoundary(
+  sigil: PromptSigil,
+  charBefore: string | undefined,
+  textBeforeOnLine?: string,
+): boolean {
+  if (sigil === "/") {
+    if (textBeforeOnLine !== undefined) {
+      return textBeforeOnLine.trim().length === 0;
+    }
+    return !charBefore || /\s/.test(charBefore);
+  }
+  if (!charBefore) return true;
+  if (sigil === "@") return !AT_BLOCKED_LEFT_RE.test(charBefore);
+  return !DOLLAR_BLOCKED_LEFT_RE.test(charBefore);
+}
+
+/**
+ * Single source of truth for whether a reference token has a valid right boundary.
+ */
+export function isValidReferenceRightBoundary(
+  sigil: PromptSigil,
+  charAfter: string | undefined,
+): boolean {
+  if (!charAfter) return true;
+  if (sigil === "/") {
+    return !/[a-zA-Z0-9_/-]/.test(charAfter);
+  }
+  return !TOKEN_BLOCKED_RIGHT_RE.test(charAfter);
+}
+
+/**
+ * Serializes inline text and structured reference parts into a canonical prompt string,
+ * inserting a single separating space only when adjacent text would otherwise merge into
+ * or invalidate the reference token boundary during round-trip parsing.
+ */
+export function serializePromptParts(parts: readonly SerializedPromptPart[]): string {
+  let out = "";
+  let prevReferenceSigil: PromptSigil | null = null;
+
+  for (const part of parts) {
+    if (part.kind === "text") {
+      if (part.text.length === 0) continue;
+      if (prevReferenceSigil && !isValidReferenceRightBoundary(prevReferenceSigil, part.text[0])) {
+        out += " ";
+      }
+      out += part.text;
+      prevReferenceSigil = null;
+      continue;
+    }
+
+    if (prevReferenceSigil) {
+      out += " ";
+    } else if (out.length > 0 && part.sigil !== "/") {
+      const lastChar = out[out.length - 1];
+      const lineStart = out.lastIndexOf("\n") + 1;
+      const beforeOnLine = out.slice(lineStart);
+      if (!isValidReferenceLeftBoundary(part.sigil, lastChar, beforeOnLine)) {
+        out += " ";
+      }
+    }
+    out += part.raw;
+    prevReferenceSigil = part.sigil;
+  }
+
+  return out;
+}
+
 export interface PromptAttachmentCatalogEntry {
   id?: string | null;
   localId?: string;
@@ -149,8 +250,8 @@ export function tokenizePromptReferences(
     if (att.localId) attachmentMap.set(att.localId.toLowerCase(), att);
   }
 
-  // Match $, @, or line-start / tokens without capturing trailing sentence punctuation
-  const regex = /(?<![a-zA-Z0-9_\\])([$@/])([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
+  // Match $, @, or / tokens and validate boundaries via the shared boundary primitives.
+  const regex = /([$@/])([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
   const segments: PromptSegment[] = [];
   let cursor = 0;
 
@@ -166,12 +267,23 @@ export function tokenizePromptReferences(
 
   for (const match of text.matchAll(regex)) {
     const startIdx = match.index ?? 0;
-    const sigil = match[1] as "$" | "@" | "/";
+    const sigil = match[1] as PromptSigil;
     const rawTokenBody = match[2] ?? "";
     const trimmedBody = rawTokenBody.replace(/[._-]+$/, "");
     if (!trimmedBody) continue;
 
     const endIdx = startIdx + 1 + trimmedBody.length;
+    const charBefore = startIdx > 0 ? text[startIdx - 1] : undefined;
+    const lineStart = text.lastIndexOf("\n", startIdx - 1) + 1;
+    const beforeOnLine = text.slice(lineStart, startIdx);
+    if (!isValidReferenceLeftBoundary(sigil, charBefore, beforeOnLine)) {
+      continue;
+    }
+    const charAfter = endIdx < text.length ? text[endIdx] : undefined;
+    if (!isValidReferenceRightBoundary(sigil, charAfter)) {
+      continue;
+    }
+
     const raw = text.slice(startIdx, endIdx);
     const lower = trimmedBody.toLowerCase();
 
@@ -226,11 +338,6 @@ export function tokenizePromptReferences(
         }
       }
     } else if (sigil === "@") {
-      // Avoid matching email addresses like user@domain
-      const charBefore = startIdx > 0 ? text[startIdx - 1] : "";
-      if (charBefore && /[a-zA-Z0-9._%+-]/.test(charBefore)) {
-        continue;
-      }
       const matchedAttachment = attachmentMap.get(lower);
       if (matchedAttachment) {
         resolved = {
@@ -305,22 +412,17 @@ export function tokenizePromptReferences(
         }
       }
     } else if (sigil === "/") {
-      // Only treat /command as a slash command at the start of the prompt or a new line
-      const lineStart = text.lastIndexOf("\n", startIdx - 1) + 1;
-      const beforeOnLine = text.slice(lineStart, startIdx);
-      if (beforeOnLine.trim().length === 0) {
-        const desc = commandMap.get(lower);
-        if (desc !== undefined) {
-          resolved = {
-            kind: "command",
-            start: startIdx,
-            raw,
-            sigil: "/",
-            name: trimmedBody,
-            label: trimmedBody,
-            tooltip: desc,
-          };
-        }
+      const desc = commandMap.get(lower);
+      if (desc !== undefined) {
+        resolved = {
+          kind: "command",
+          start: startIdx,
+          raw,
+          sigil: "/",
+          name: trimmedBody,
+          label: trimmedBody,
+          tooltip: desc,
+        };
       }
     }
 
@@ -351,6 +453,56 @@ export function extractCitedAttachmentIds(
   const cited = new Set<string>();
   if (!text || attachments.length === 0) return cited;
 
+  const lookup = buildAttachmentIdLookup(attachments);
+
+  const regex = /@([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
+  for (const match of text.matchAll(regex)) {
+    const startIdx = match.index ?? 0;
+    const rawId = (match[1] ?? "").replace(/[._-]+$/, "");
+    if (!rawId) continue;
+    const endIdx = startIdx + 1 + rawId.length;
+    const charBefore = startIdx > 0 ? text[startIdx - 1] : undefined;
+    const charAfter = endIdx < text.length ? text[endIdx] : undefined;
+    if (
+      !isValidReferenceLeftBoundary("@", charBefore) ||
+      !isValidReferenceRightBoundary("@", charAfter)
+    ) {
+      continue;
+    }
+    const matchedKeys = lookup.get(rawId.toLowerCase());
+    if (matchedKeys) {
+      for (const k of matchedKeys) cited.add(k);
+    }
+  }
+  return cited;
+}
+
+/**
+ * Return the set of attachment IDs (and/or localIds) directly present as inline
+ * `ReferenceNode`s in the composer editor AST, independent of surrounding text.
+ */
+export function extractCitedAttachmentIdsFromReferences(
+  references: ReadonlyArray<Pick<ComposerInlineReference, "kind" | "raw">>,
+  attachments: ReadonlyArray<{ id?: string | null; localId?: string }>,
+): Set<string> {
+  const cited = new Set<string>();
+  if (references.length === 0 || attachments.length === 0) return cited;
+
+  const lookup = buildAttachmentIdLookup(attachments);
+  for (const ref of references) {
+    if (ref.kind !== "attachment") continue;
+    const rawId = ref.raw.startsWith("@") ? ref.raw.slice(1) : ref.raw;
+    const matchedKeys = lookup.get(rawId.toLowerCase());
+    if (matchedKeys) {
+      for (const k of matchedKeys) cited.add(k);
+    }
+  }
+  return cited;
+}
+
+function buildAttachmentIdLookup(
+  attachments: ReadonlyArray<{ id?: string | null; localId?: string }>,
+): Map<string, string[]> {
   const lookup = new Map<string, string[]>();
   for (const att of attachments) {
     const keys: string[] = [];
@@ -360,16 +512,7 @@ export function extractCitedAttachmentIds(
       lookup.set(key.toLowerCase(), keys);
     }
   }
-
-  const regex = /(?<![a-zA-Z0-9._%+-])@([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
-  for (const match of text.matchAll(regex)) {
-    const rawId = (match[1] ?? "").replace(/[._-]+$/, "").toLowerCase();
-    const matchedKeys = lookup.get(rawId);
-    if (matchedKeys) {
-      for (const k of matchedKeys) cited.add(k);
-    }
-  }
-  return cited;
+  return lookup;
 }
 
 /**
@@ -379,6 +522,17 @@ export function extractCitedAttachmentIds(
 export function rewriteInlineAttachmentToken(text: string, fromId: string, toId: string): string {
   if (!text || !fromId || !toId || fromId === toId) return text;
   const escaped = fromId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re = new RegExp(`(?<![a-zA-Z0-9._%+-])@${escaped}(?![a-zA-Z0-9_-])`, "g");
-  return text.replace(re, `@${toId}`);
+  const re = new RegExp(`@${escaped}`, "g");
+  return text.replace(re, (match, offset: number, source: string) => {
+    const charBefore = offset > 0 ? source[offset - 1] : undefined;
+    const charAfter =
+      offset + match.length < source.length ? source[offset + match.length] : undefined;
+    if (
+      !isValidReferenceLeftBoundary("@", charBefore) ||
+      !isValidReferenceRightBoundary("@", charAfter)
+    ) {
+      return match;
+    }
+    return `@${toId}`;
+  });
 }
