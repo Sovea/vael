@@ -249,20 +249,107 @@
   opacity: 0.78;
 }
 
-/* Active spine: sequential light cascade down the 3 collapsed dots into the rail beam */
-.workSpine[data-state="active"] .spineNode[data-kind="collapsed"]::before,
-.workSpine[data-state="active"] .spineNode[data-kind="collapsed"] .spineCollapsedDot,
-.workSpine[data-state="active"] .spineNode[data-kind="collapsed"]::after {
+/* Active spine: sequential light cascade down the top collapsed three-dots into the rail beam */
+.workSpine[data-state="active"]
+  .ledgerList
+  > .earlierRow:first-child
+  > .spineNode[data-kind="collapsed"]::before,
+.workSpine[data-state="active"]
+  .ledgerList
+  > .earlierRow:first-child
+  > .spineNode[data-kind="collapsed"]
+  .spineCollapsedDot,
+.workSpine[data-state="active"]
+  .ledgerList
+  > .earlierRow:first-child
+  > .spineNode[data-kind="collapsed"]::after {
   will-change: transform, opacity, background-color;
   animation: spineCollapsedDotPulse var(--spine-cycle) linear infinite;
 }
 
-.workSpine[data-state="active"] .spineNode[data-kind="collapsed"] .spineCollapsedDot {
+.workSpine[data-state="active"]
+  .ledgerList
+  > .earlierRow:first-child
+  > .spineNode[data-kind="collapsed"]
+  .spineCollapsedDot {
   animation-delay: calc(var(--spine-cycle) * 0.032);
 }
 
-.workSpine[data-state="active"] .spineNode[data-kind="collapsed"]::after {
+.workSpine[data-state="active"]
+  .ledgerList
+  > .earlierRow:first-child
+  > .spineNode[data-kind="collapsed"]::after {
   animation-delay: calc(var(--spine-cycle) * 0.064);
+}
+
+/* Active spine without collapsed three-dots: subtle origin pulse on the topmost circle node */
+.workSpine[data-state="active"]
+  .ledgerList
+  > .ledgerRow:first-child
+  > .spineNode[data-kind="done"] {
+  will-change: transform, border-color, background-color, box-shadow;
+  animation: spineOriginNodePulse var(--spine-cycle) linear infinite;
+}
+
+.workSpine[data-state="active"]
+  .ledgerList
+  > .ledgerRow:first-child
+  > .spineNode[data-kind="failed"] {
+  will-change: transform, background-color, box-shadow;
+  animation: spineOriginNodeFailedPulse var(--spine-cycle) linear infinite;
+}
+
+@keyframes spineOriginNodePulse {
+  0% {
+    border-color: color-mix(
+      in srgb,
+      var(--frontier-done-node, var(--border-strong)) 88%,
+      transparent
+    );
+    background: var(--bg-canvas);
+    box-shadow: 0 0 0 0 transparent;
+    transform: translate(-50%, -50%) scale(1);
+    animation-timing-function: cubic-bezier(0.25, 0.1, 0.25, 1);
+  }
+  8% {
+    border-color: var(--frontier-live);
+    background: color-mix(in srgb, var(--frontier-live) 28%, var(--bg-canvas));
+    box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--frontier-live) 22%, transparent);
+    transform: translate(-50%, -50%) scale(1.14);
+    animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  22%,
+  100% {
+    border-color: color-mix(
+      in srgb,
+      var(--frontier-done-node, var(--border-strong)) 88%,
+      transparent
+    );
+    background: var(--bg-canvas);
+    box-shadow: 0 0 0 0 transparent;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+@keyframes spineOriginNodeFailedPulse {
+  0% {
+    background: var(--status-failed-bg);
+    box-shadow: 0 0 0 0 transparent;
+    transform: translate(-50%, -50%) scale(1);
+    animation-timing-function: cubic-bezier(0.25, 0.1, 0.25, 1);
+  }
+  8% {
+    background: color-mix(in srgb, var(--status-failed) 34%, var(--bg-canvas));
+    box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--status-failed) 24%, transparent);
+    transform: translate(-50%, -50%) scale(1.14);
+    animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  22%,
+  100% {
+    background: var(--status-failed-bg);
+    box-shadow: 0 0 0 0 transparent;
+    transform: translate(-50%, -50%) scale(1);
+  }
 }
 
 @keyframes spineCollapsedDotPulse {
@@ -1262,9 +1349,27 @@ button.frontierTarget:hover {
 @media (prefers-reduced-motion: reduce) {
   .spineRailTrack,
   .spineRailBeam,
-  .workSpine[data-state="active"] .spineNode[data-kind="collapsed"]::before,
-  .workSpine[data-state="active"] .spineNode[data-kind="collapsed"] .spineCollapsedDot,
-  .workSpine[data-state="active"] .spineNode[data-kind="collapsed"]::after,
+  .workSpine[data-state="active"]
+    .ledgerList
+    > .earlierRow:first-child
+    > .spineNode[data-kind="collapsed"]::before,
+  .workSpine[data-state="active"]
+    .ledgerList
+    > .earlierRow:first-child
+    > .spineNode[data-kind="collapsed"]
+    .spineCollapsedDot,
+  .workSpine[data-state="active"]
+    .ledgerList
+    > .earlierRow:first-child
+    > .spineNode[data-kind="collapsed"]::after,
+  .workSpine[data-state="active"]
+    .ledgerList
+    > .ledgerRow:first-child
+    > .spineNode[data-kind="done"],
+  .workSpine[data-state="active"]
+    .ledgerList
+    > .ledgerRow:first-child
+    > .spineNode[data-kind="failed"],
   .frontierDiamond,
   .frontierRipple,
   .frontierVerb,

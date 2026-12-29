@@ -3,7 +3,15 @@ import { useT } from "@vael/i18n/react";
 import type { RunRecord, RunToolCallRecord, RunTranscriptBlock, VaelEvent } from "@vael/shared";
 import { ArrowDown, ChevronRight, CornerDownRight, FileCode2, PanelRightOpen } from "lucide-react";
 import * as m from "motion/react-m";
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { vaelApi } from "../api/client.js";
 import {
   ACTIVE_COMPRESS_THRESHOLD,
@@ -565,6 +573,8 @@ export function LiveWorkSpine({
   const [expandedGroupKeys, setExpandedGroupKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [earlierPhasesExpanded, setEarlierPhasesExpanded] = useState(false);
   const [whisperExpanded, setWhisperExpanded] = useState(false);
+  const spineRailSegmentRef = useRef<HTMLDivElement | null>(null);
+  const spineCycleAnchorRef = useRef<number | null>(null);
 
   const toggleWorkGroup = useCallback((groupKey: string) => {
     setExpandedGroupKeys((prev) => {
@@ -756,6 +766,59 @@ export function LiveWorkSpine({
     return () => window.cancelAnimationFrame(raf);
   }, [settlingIntermediateOpen]);
 
+  const hasNodesAboveFrontier = activeTailSettledTools.length > 0;
+  const spineCycleLayoutKey =
+    isTurnActive && showFrontier && live.phase !== "blocked" && hasNodesAboveFrontier
+      ? `${activeTailCanCompress ? 1 : 0}:${activeTailExpanded ? 1 : 0}:${activeTailSettledTools.length}`
+      : null;
+
+  // Keep every infinite cycle animation inside the active spine (origin circle / collapsed
+  // three-dots, rail beam, frontier diamond, ripple, verb shimmer) phase-locked to a single
+  // timeline anchor so dynamically mounted nodes (e.g. when earlier steps first compress) join
+  // the exact current beat without jarring or resetting the running beam.
+  useLayoutEffect(() => {
+    if (!spineCycleLayoutKey) {
+      spineCycleAnchorRef.current = null;
+      return;
+    }
+
+    const alignCycleAnimations = () => {
+      const el = spineRailSegmentRef.current;
+      if (!el || typeof el.getAnimations !== "function") return;
+      const infiniteAnims = el.getAnimations({ subtree: true }).filter((anim) => {
+        const timing = anim.effect?.getTiming();
+        return timing?.iterations === Number.POSITIVE_INFINITY;
+      });
+      if (infiniteAnims.length === 0) return;
+
+      let anchor = spineCycleAnchorRef.current;
+      if (anchor === null) {
+        let earliest: number | null = null;
+        for (const anim of infiniteAnims) {
+          if (typeof anim.startTime === "number" && Number.isFinite(anim.startTime)) {
+            earliest = earliest === null ? anim.startTime : Math.min(earliest, anim.startTime);
+          }
+        }
+        const timelineNow =
+          typeof document !== "undefined" && typeof document.timeline?.currentTime === "number"
+            ? document.timeline.currentTime
+            : 0;
+        anchor = earliest ?? timelineNow;
+        spineCycleAnchorRef.current = anchor;
+      }
+
+      for (const anim of infiniteAnims) {
+        if (typeof anim.startTime !== "number" || Math.abs(anim.startTime - anchor) > 1) {
+          anim.startTime = anchor;
+        }
+      }
+    };
+
+    alignCycleAnimations();
+    const rafId = window.requestAnimationFrame(alignCycleAnimations);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [spineCycleLayoutKey]);
+
   const replyText = isTurnActive ? trailingStreamingProse : finalText;
   const hasActiveProcessFlow =
     runMountEvents.length > 0 ||
@@ -873,7 +936,6 @@ export function LiveWorkSpine({
 
               {showFrontier &&
                 (() => {
-                  const hasNodesAboveFrontier = activeTailSettledTools.length > 0;
                   const activeToolsList = live.phase === "tools" ? live.activeTools : [];
                   const primaryActiveTool = activeToolsList[0] ?? null;
                   const parallelTailTools = activeToolsList.slice(1);
@@ -929,7 +991,7 @@ export function LiveWorkSpine({
                       data-single={isSingleNode ? "true" : "false"}
                       data-has-incoming={hasNodesAboveFrontier ? "true" : "false"}
                     >
-                      <div className={styles.spineRailSegment}>
+                      <div ref={spineRailSegmentRef} className={styles.spineRailSegment}>
                         {hasNodesAboveFrontier && (
                           <div className={styles.spineRailTrack} aria-hidden="true">
                             <span className={styles.spineRailLine} />
