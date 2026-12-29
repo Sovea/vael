@@ -368,3 +368,104 @@ export function computeAboveViewportChunkShift(params: {
   }
   return delta;
 }
+
+/**
+ * Computes the target `scrollTop` when the scroll container's `clientHeight`
+ * changes without a width change (primarily mobile virtual keyboard open/close).
+ *
+ * - In `following_bottom`, keeps the viewport pinned to the new bottom.
+ * - In `user_reading`, anchors the bottom edge of the visible area (`scrollTop +=
+ *   prevClientHeight - nextClientHeight`, clamped to `[0, maxScrollTop]`) so the
+ *   lines immediately above the composer stay visible when the keyboard rises and
+ *   return symmetrically when it closes.
+ * - Returns `null` when no `scrollTop` adjustment is needed.
+ */
+export function computeClientHeightScrollCompensation(params: {
+  prevClientHeight: number;
+  nextClientHeight: number;
+  scrollTop: number;
+  scrollHeight: number;
+  mode: "following_bottom" | "user_reading" | "pending_target_run";
+}): number | null {
+  const { prevClientHeight, nextClientHeight, scrollTop, scrollHeight, mode } = params;
+  if (prevClientHeight <= 0 || nextClientHeight <= 0) return null;
+  if (mode === "pending_target_run") return null;
+
+  const heightDelta = prevClientHeight - nextClientHeight;
+  if (Math.abs(heightDelta) <= RESTORE_EPSILON_PX) return null;
+
+  const maxScrollTop = Math.max(0, scrollHeight - nextClientHeight);
+  const nextTop =
+    mode === "following_bottom"
+      ? maxScrollTop
+      : Math.max(0, Math.min(maxScrollTop, scrollTop + heightDelta));
+
+  if (Math.abs(nextTop - scrollTop) <= RESTORE_EPSILON_PX) return null;
+  return nextTop;
+}
+
+/**
+ * Decides whether a non-programmatic scroll event reaching the bottom threshold
+ * should re-attach `following_bottom`.
+ *
+ * Allows re-attaching either within the recent downward gesture window OR on any
+ * actual downward `scrollTop` advance (`wasScrollingDown`), so long mobile
+ * momentum-scroll glides (> 400ms after finger lift) reliably re-attach without
+ * letting passive streaming content growth falsely pull a reader back to bottom.
+ */
+export function shouldReattachToBottom(params: {
+  wasScrollingUp: boolean;
+  wasScrollingDown: boolean;
+  distanceFromBottom: number;
+  reattachThresholdPx: number;
+  msSinceDownwardGesture: number;
+  gestureWindowMs: number;
+}): boolean {
+  const {
+    wasScrollingUp,
+    wasScrollingDown,
+    distanceFromBottom,
+    reattachThresholdPx,
+    msSinceDownwardGesture,
+    gestureWindowMs,
+  } = params;
+  if (wasScrollingUp) return false;
+  if (distanceFromBottom > reattachThresholdPx) return false;
+  return wasScrollingDown || msSinceDownwardGesture < gestureWindowMs;
+}
+
+/**
+ * Detects native browser `scroll` events caused by layout geometry changes
+ * (container `clientHeight` change from soft keyboard, or `scrollHeight` shrink
+ * from collapsing execution steps clamping `scrollTop` to the new maximum) so
+ * they are never misclassified as an intentional upward user scroll.
+ */
+export function isLayoutClampScrollEvent(params: {
+  prevClientHeight: number;
+  nextClientHeight: number;
+  prevScrollHeight: number;
+  nextScrollHeight: number;
+  currentScrollTop: number;
+}): boolean {
+  const {
+    prevClientHeight,
+    nextClientHeight,
+    prevScrollHeight,
+    nextScrollHeight,
+    currentScrollTop,
+  } = params;
+  if (
+    prevClientHeight > 0 &&
+    nextClientHeight > 0 &&
+    Math.abs(nextClientHeight - prevClientHeight) > RESTORE_EPSILON_PX
+  ) {
+    return true;
+  }
+  if (prevScrollHeight > 0 && nextScrollHeight < prevScrollHeight - 1) {
+    const maxScrollTop = Math.max(0, nextScrollHeight - nextClientHeight);
+    if (currentScrollTop >= maxScrollTop - 2) {
+      return true;
+    }
+  }
+  return false;
+}

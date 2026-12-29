@@ -3,9 +3,12 @@ import {
   type AnchorElementLike,
   captureReadingAnchor,
   computeAboveViewportChunkShift,
+  computeClientHeightScrollCompensation,
   createElementTopAnchor,
+  isLayoutClampScrollEvent,
   restoreReadingAnchor,
   type ScrollContainerLike,
+  shouldReattachToBottom,
 } from "./timeline-scroll-anchor.js";
 
 interface FakeNodeOptions {
@@ -342,5 +345,177 @@ describe("timeline-scroll-anchor", () => {
         viewportTop: 44,
       }),
     ).toBe(0);
+  });
+
+  it("compensates scrollTop symmetrically across mobile keyboard height shrink and restore", () => {
+    // Keyboard opens in user_reading mode: clientHeight shrinks 620 -> 300 (+320px scrollTop).
+    const openedTop = computeClientHeightScrollCompensation({
+      prevClientHeight: 620,
+      nextClientHeight: 300,
+      scrollTop: 540,
+      scrollHeight: 2000,
+      mode: "user_reading",
+    });
+    expect(openedTop).toBe(860);
+
+    // Keyboard closes: clientHeight grows 300 -> 620 (-320px scrollTop) back to exact origin.
+    const closedTop = computeClientHeightScrollCompensation({
+      prevClientHeight: 300,
+      nextClientHeight: 620,
+      scrollTop: 860,
+      scrollHeight: 2000,
+      mode: "user_reading",
+    });
+    expect(closedTop).toBe(540);
+
+    // Short thread clamps cleanly to maxScrollTop and returns to 0 on close.
+    expect(
+      computeClientHeightScrollCompensation({
+        prevClientHeight: 620,
+        nextClientHeight: 300,
+        scrollTop: 0,
+        scrollHeight: 420,
+        mode: "user_reading",
+      }),
+    ).toBe(120);
+
+    // following_bottom snaps straight to the new bottom.
+    expect(
+      computeClientHeightScrollCompensation({
+        prevClientHeight: 620,
+        nextClientHeight: 300,
+        scrollTop: 1380,
+        scrollHeight: 2000,
+        mode: "following_bottom",
+      }),
+    ).toBe(1700);
+
+    // pending_target_run never mutates scrollTop.
+    expect(
+      computeClientHeightScrollCompensation({
+        prevClientHeight: 620,
+        nextClientHeight: 300,
+        scrollTop: 400,
+        scrollHeight: 2000,
+        mode: "pending_target_run",
+      }),
+    ).toBeNull();
+  });
+
+  it("re-attaches to bottom on long mobile momentum scrolls while ignoring passive growth", () => {
+    // Long momentum scroll finishes 1.2s after touchend with positive downward advance -> reattach!
+    expect(
+      shouldReattachToBottom({
+        wasScrollingUp: false,
+        wasScrollingDown: true,
+        distanceFromBottom: 6,
+        reattachThresholdPx: 28,
+        msSinceDownwardGesture: 1200,
+        gestureWindowMs: 400,
+      }),
+    ).toBe(true);
+
+    // Passive layout/streaming event without downward scrollTop advance after window -> ignore.
+    expect(
+      shouldReattachToBottom({
+        wasScrollingUp: false,
+        wasScrollingDown: false,
+        distanceFromBottom: 12,
+        reattachThresholdPx: 28,
+        msSinceDownwardGesture: 1200,
+        gestureWindowMs: 400,
+      }),
+    ).toBe(false);
+
+    // Short gesture within window still reattaches even if final delta is sub-pixel.
+    expect(
+      shouldReattachToBottom({
+        wasScrollingUp: false,
+        wasScrollingDown: false,
+        distanceFromBottom: 12,
+        reattachThresholdPx: 28,
+        msSinceDownwardGesture: 120,
+        gestureWindowMs: 400,
+      }),
+    ).toBe(true);
+
+    // Upward scroll never reattaches.
+    expect(
+      shouldReattachToBottom({
+        wasScrollingUp: true,
+        wasScrollingDown: false,
+        distanceFromBottom: 4,
+        reattachThresholdPx: 28,
+        msSinceDownwardGesture: 50,
+        gestureWindowMs: 400,
+      }),
+    ).toBe(false);
+  });
+
+  it("detects layout clamp scroll events from keyboard resize or above-viewport collapse", () => {
+    // Container height changed (keyboard close expanding clientHeight 300 -> 620).
+    expect(
+      isLayoutClampScrollEvent({
+        prevClientHeight: 300,
+        nextClientHeight: 620,
+        prevScrollHeight: 2000,
+        nextScrollHeight: 2000,
+        currentScrollTop: 1380,
+      }),
+    ).toBe(true);
+
+    // Content collapsed (LiveWorkSpine settled) shrinking scrollHeight 1600 -> 1300 and clamping to bottom.
+    expect(
+      isLayoutClampScrollEvent({
+        prevClientHeight: 600,
+        nextClientHeight: 600,
+        prevScrollHeight: 1600,
+        nextScrollHeight: 1300,
+        currentScrollTop: 700,
+      }),
+    ).toBe(true);
+
+    // Normal user upward scroll with unchanged geometry is NOT a layout clamp.
+    expect(
+      isLayoutClampScrollEvent({
+        prevClientHeight: 600,
+        nextClientHeight: 600,
+        prevScrollHeight: 2000,
+        nextScrollHeight: 2000,
+        currentScrollTop: 1100,
+      }),
+    ).toBe(false);
+  });
+
+  it("keeps reading anchor pinned during same-width collapse above the anchored block", () => {
+    const replyParagraph = new FakeNode({ isBlock: true, top: 180, height: 120 });
+    const turn = new FakeNode({
+      itemKey: "run:live",
+      top: -120,
+      height: 500,
+      children: [replyParagraph],
+    });
+    const scrollEl = makeScrollContainer({
+      scrollTop: 900,
+      scrollHeight: 2200,
+      clientHeight: 600,
+      items: [turn],
+    });
+
+    const anchor = captureReadingAnchor(scrollEl);
+    expect(anchor?.node).toBe(replyParagraph);
+    expect(anchor?.offsetPx).toBe(180);
+
+    // LiveWorkSpine collapses 140px above replyParagraph -> replyParagraph shifts up from 180 -> 40.
+    replyParagraph.top = 40;
+    scrollEl.scrollHeight = 2060;
+    expect(restoreReadingAnchor(scrollEl, anchor)).toBe(true);
+    expect(scrollEl.scrollTop).toBe(760);
+
+    // Streaming appends below replyParagraph -> replyParagraph.top stays 180 => no-op.
+    replyParagraph.top = 180;
+    scrollEl.scrollHeight = 2240;
+    expect(restoreReadingAnchor(scrollEl, anchor)).toBe(false);
+    expect(scrollEl.scrollTop).toBe(760);
   });
 });

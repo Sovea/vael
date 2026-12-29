@@ -233,6 +233,37 @@ describe("deriveRunLiveState", () => {
       receiptLabel: "Redirected",
     });
   });
+
+  it("stays in thinking phase between tool batches instead of regressing to waking session", () => {
+    const postToolGapBlocks: RunTranscriptBlock[] = [
+      { kind: "thought", text: "**Earlier thought**\nOld stale reasoning from step 1." },
+      {
+        kind: "tool",
+        tool: { id: "t1", name: "read_file", status: "completed", input: { path: "src/pwa.ts" } },
+      },
+      {
+        kind: "tool",
+        tool: {
+          id: "t2",
+          name: "read_file",
+          status: "completed",
+          input: { path: "src/ComposerEditor.tsx" },
+        },
+      },
+    ];
+    expect(
+      deriveRunLiveState({
+        run: makeRun({ status: "running" }),
+        blocks: postToolGapBlocks,
+      }),
+    ).toMatchObject({
+      phase: "thinking",
+      tone: "live",
+      frontierLabel: "Thinking",
+      latestThought: null,
+      thoughtFocus: null,
+    });
+  });
 });
 
 describe("time formatters", () => {

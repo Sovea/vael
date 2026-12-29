@@ -42,7 +42,7 @@ export type RunLivePhase =
 
 export const ACTIVE_RECENT_STEPS_WINDOW = 2;
 export const ACTIVE_COMPRESS_THRESHOLD = 3;
-export const ACTIVE_VISIBLE_SEGMENTS_LIMIT = 4;
+export const ACTIVE_VISIBLE_SEGMENTS_LIMIT = 12;
 export const SETTLED_AUTO_EXPAND_MAX_ENTRIES = 3;
 export const LEDGER_PAGE_SIZE = 20;
 
@@ -682,7 +682,7 @@ export function deriveRunLiveState(params: {
       phase = "streaming";
     } else if (waitingChildrenCount > 0) {
       phase = "subagents";
-    } else if (hasTrailingThought) {
+    } else if (hasTrailingThought || stepCount > 0 || thoughtCount > 0) {
       phase = "thinking";
     } else {
       phase = "waking";
@@ -696,7 +696,7 @@ export function deriveRunLiveState(params: {
   const tone: RunLiveSummary["tone"] =
     phase === "blocked" ? "blocked" : phase === "settled" ? "settled" : "live";
 
-  const whisper = latestThought ? extractThoughtWhisper(latestThought) : null;
+  const whisper = hasTrailingThought && latestThought ? extractThoughtWhisper(latestThought) : null;
 
   // Concise single-line frontier label for floating pills and collapsed subagent cards.
   let frontierLabel = wakingLabel;
