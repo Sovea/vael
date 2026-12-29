@@ -88,15 +88,20 @@
   transform: translateX(-50%);
   border-radius: 2px;
   background: var(--frontier-spine);
-  transition: background-color 220ms var(--ease-out);
 }
 
-.workSpine[data-state="blocked"] .spineRailLine {
-  background: color-mix(in srgb, var(--brand-gold) 55%, var(--frontier-spine));
-}
-
-.workSpine[data-state="blocked"][data-blocked-kind="permission"] .spineRailLine {
-  background: color-mix(in srgb, var(--status-approval) 58%, var(--frontier-spine));
+/* Soft top fade-in mask keeps the traveling beam from colliding hard against the top ring */
+.spineRailBeamMask {
+  position: absolute;
+  inset: 0;
+  mask-image: linear-gradient(to bottom, transparent 0px, transparent 5px, #000 13px, #000 100%);
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    transparent 5px,
+    #000 13px,
+    #000 100%
+  );
 }
 
 /* GPU-composited downward light current:
@@ -122,6 +127,21 @@
   );
   will-change: transform, opacity;
   animation: spineBeamTravel var(--spine-cycle) linear infinite;
+}
+
+/* Color bridge when the top uncollapsed origin step failed: rose cools into live indigo/lavender */
+.workSpine[data-state="active"][data-origin="failed"] .spineRailBeam {
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    transparent 22%,
+    color-mix(in srgb, var(--status-failed) 42%, transparent) 40%,
+    color-mix(in srgb, var(--status-failed) 62%, var(--frontier-live)) 56%,
+    var(--frontier-live) 72%,
+    var(--frontier-live-end, var(--frontier-live)) 86%,
+    color-mix(in srgb, var(--frontier-live-end, var(--frontier-live)) 44%, transparent) 94%,
+    transparent 100%
+  );
 }
 
 @keyframes spineBeamTravel {
@@ -218,9 +238,10 @@
   background: var(--bg-canvas);
 }
 
+/* Opaque canvas-blended fill guarantees the rail & beam NEVER bleed through the ring center */
 .spineNode[data-kind="failed"] {
-  border-color: var(--status-failed);
-  background: var(--status-failed-bg);
+  border-color: color-mix(in srgb, var(--status-failed) 72%, var(--border-strong));
+  background: color-mix(in srgb, var(--status-failed) 12%, var(--bg-canvas));
 }
 
 /* Collapsed earlier-steps node: vertical three micro-dots */
@@ -246,10 +267,10 @@
   height: 2px;
   border-radius: 50%;
   background: var(--text-muted);
-  opacity: 0.78;
+  opacity: 0.68;
 }
 
-/* Active spine: sequential light cascade down the top collapsed three-dots into the rail beam */
+/* Active spine: crisp sequential light cascade down the top collapsed three-dots */
 .workSpine[data-state="active"]
   .ledgerList
   > .earlierRow:first-child
@@ -263,7 +284,7 @@
   .ledgerList
   > .earlierRow:first-child
   > .spineNode[data-kind="collapsed"]::after {
-  will-change: transform, opacity, background-color;
+  will-change: opacity, background-color;
   animation: spineCollapsedDotPulse var(--spine-cycle) linear infinite;
 }
 
@@ -282,40 +303,38 @@
   animation-delay: calc(var(--spine-cycle) * 0.064);
 }
 
-/* Active spine without collapsed three-dots: subtle origin pulse on the topmost circle node */
+/* Active spine without collapsed three-dots: pure 1.5px hairline border trace (zero scale, zero glow) */
 .workSpine[data-state="active"]
   .ledgerList
   > .ledgerRow:first-child
   > .spineNode[data-kind="done"] {
-  will-change: transform, border-color, background-color, box-shadow;
-  animation: spineOriginNodePulse var(--spine-cycle) linear infinite;
+  will-change: border-color;
+  animation: spineOriginRingTrace var(--spine-cycle) linear infinite;
 }
 
 .workSpine[data-state="active"]
   .ledgerList
   > .ledgerRow:first-child
   > .spineNode[data-kind="failed"] {
-  will-change: transform, background-color, box-shadow;
-  animation: spineOriginNodeFailedPulse var(--spine-cycle) linear infinite;
+  will-change: border-color;
+  animation: spineOriginFailedRingTrace var(--spine-cycle) linear infinite;
 }
 
-@keyframes spineOriginNodePulse {
+@keyframes spineOriginRingTrace {
   0% {
     border-color: color-mix(
       in srgb,
       var(--frontier-done-node, var(--border-strong)) 88%,
       transparent
     );
-    background: var(--bg-canvas);
-    box-shadow: 0 0 0 0 transparent;
-    transform: translate(-50%, -50%) scale(1);
     animation-timing-function: cubic-bezier(0.25, 0.1, 0.25, 1);
   }
   8% {
-    border-color: var(--frontier-live);
-    background: color-mix(in srgb, var(--frontier-live) 28%, var(--bg-canvas));
-    box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--frontier-live) 22%, transparent);
-    transform: translate(-50%, -50%) scale(1.14);
+    border-color: color-mix(
+      in srgb,
+      var(--frontier-live) 86%,
+      var(--frontier-done-node, var(--border-strong))
+    );
     animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
   }
   22%,
@@ -325,51 +344,39 @@
       var(--frontier-done-node, var(--border-strong)) 88%,
       transparent
     );
-    background: var(--bg-canvas);
-    box-shadow: 0 0 0 0 transparent;
-    transform: translate(-50%, -50%) scale(1);
   }
 }
 
-@keyframes spineOriginNodeFailedPulse {
+@keyframes spineOriginFailedRingTrace {
   0% {
-    background: var(--status-failed-bg);
-    box-shadow: 0 0 0 0 transparent;
-    transform: translate(-50%, -50%) scale(1);
+    border-color: color-mix(in srgb, var(--status-failed) 68%, var(--border-strong));
     animation-timing-function: cubic-bezier(0.25, 0.1, 0.25, 1);
   }
   8% {
-    background: color-mix(in srgb, var(--status-failed) 34%, var(--bg-canvas));
-    box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--status-failed) 24%, transparent);
-    transform: translate(-50%, -50%) scale(1.14);
+    border-color: var(--status-failed);
     animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
   }
   22%,
   100% {
-    background: var(--status-failed-bg);
-    box-shadow: 0 0 0 0 transparent;
-    transform: translate(-50%, -50%) scale(1);
+    border-color: color-mix(in srgb, var(--status-failed) 68%, var(--border-strong));
   }
 }
 
 @keyframes spineCollapsedDotPulse {
   0% {
     background: var(--text-muted);
-    opacity: 0.75;
-    transform: scale(1);
+    opacity: 0.62;
     animation-timing-function: ease-out;
   }
   7% {
     background: var(--frontier-live);
     opacity: 1;
-    transform: scale(1.26);
     animation-timing-function: ease-in-out;
   }
   18%,
   100% {
     background: var(--text-muted);
-    opacity: 0.75;
-    transform: scale(1);
+    opacity: 0.62;
   }
 }
 
@@ -750,12 +757,11 @@
   animation-name: frontierSingleRipple;
 }
 
+/* Restrained Blocked State: semantic tint ONLY on the 7px diamond with a calm slow standby breath */
 .frontier[data-tone="blocked"] .frontierDiamond {
   background: var(--brand-gold);
-  animation: none;
   filter: none;
-  opacity: 1;
-  transform: rotate(45deg);
+  animation: frontierBlockedIdle 3.2s ease-in-out infinite;
 }
 
 .frontier[data-tone="blocked"][data-blocked-kind="permission"] .frontierDiamond {
@@ -764,6 +770,18 @@
 
 .frontier[data-tone="blocked"] .frontierRipple {
   display: none;
+}
+
+@keyframes frontierBlockedIdle {
+  0%,
+  100% {
+    transform: rotate(45deg) scale(0.94);
+    opacity: 0.7;
+  }
+  50% {
+    transform: rotate(45deg) scale(1.03);
+    opacity: 1;
+  }
 }
 
 /* Organic multi-node ignition: subtle live poise while current descends,
@@ -897,16 +915,14 @@
   animation-name: inkSweepSingle;
 }
 
+/* Blocked label stays calm neutral ink — zero harsh yellow/purple text flood */
 .frontier[data-tone="blocked"] .frontierVerb {
   background: none;
   -webkit-background-clip: initial;
   background-clip: initial;
-  color: var(--status-decision);
+  color: var(--text-primary);
+  font-weight: 560;
   animation: none;
-}
-
-.frontier[data-tone="blocked"][data-blocked-kind="permission"] .frontierVerb {
-  color: var(--status-approval);
 }
 
 @keyframes inkSweep {
@@ -1347,6 +1363,12 @@ button.frontierTarget:hover {
 
 /* Reduced Motion Accessibility */
 @media (prefers-reduced-motion: reduce) {
+  .frontierDiamond {
+    transform: rotate(45deg);
+    opacity: 1;
+    filter: none;
+  }
+
   .spineRailTrack,
   .spineRailBeam,
   .workSpine[data-state="active"]
@@ -1371,6 +1393,7 @@ button.frontierTarget:hover {
     > .ledgerRow:first-child
     > .spineNode[data-kind="failed"],
   .frontierDiamond,
+  .frontier[data-tone="blocked"] .frontierDiamond,
   .frontierRipple,
   .frontierVerb,
   .inkCaret,
@@ -1383,12 +1406,6 @@ button.frontierTarget:hover {
   .spineRailBeam,
   .frontierRipple {
     display: none;
-  }
-
-  .frontierDiamond {
-    transform: rotate(45deg);
-    opacity: 1;
-    filter: none;
   }
 
   .frontierVerb {

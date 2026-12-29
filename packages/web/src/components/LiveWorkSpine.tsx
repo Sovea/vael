@@ -573,7 +573,7 @@ export function LiveWorkSpine({
   const [expandedGroupKeys, setExpandedGroupKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [earlierPhasesExpanded, setEarlierPhasesExpanded] = useState(false);
   const [whisperExpanded, setWhisperExpanded] = useState(false);
-  const spineRailSegmentRef = useRef<HTMLDivElement | null>(null);
+  const workSpineRef = useRef<HTMLDivElement | null>(null);
   const spineCycleAnchorRef = useRef<number | null>(null);
 
   const toggleWorkGroup = useCallback((groupKey: string) => {
@@ -767,15 +767,20 @@ export function LiveWorkSpine({
   }, [settlingIntermediateOpen]);
 
   const hasNodesAboveFrontier = activeTailSettledTools.length > 0;
+  const activeParallelCount = live.phase === "tools" ? Math.max(0, live.activeTools.length - 1) : 0;
+  const firstVisibleTailEntry = !activeTailCanCompress ? activeTailVisibleTools[0] : undefined;
+  const spineOriginKind =
+    firstVisibleTailEntry?.kind === "tool" && firstVisibleTailEntry.tool.status === "failed"
+      ? "failed"
+      : "normal";
   const spineCycleLayoutKey =
     isTurnActive && showFrontier && live.phase !== "blocked" && hasNodesAboveFrontier
-      ? `${activeTailCanCompress ? 1 : 0}:${activeTailExpanded ? 1 : 0}:${activeTailSettledTools.length}`
+      ? `${activeTailCanCompress ? 1 : 0}:${activeTailExpanded ? 1 : 0}:${activeTailSettledTools.length}:${activeParallelCount}:${spineOriginKind}`
       : null;
 
-  // Keep every infinite cycle animation inside the active spine (origin circle / collapsed
-  // three-dots, rail beam, frontier diamond, ripple, verb shimmer) phase-locked to a single
-  // timeline anchor so dynamically mounted nodes (e.g. when earlier steps first compress) join
-  // the exact current beat without jarring or resetting the running beam.
+  // Keep every infinite cycle animation inside the active work spine (origin circle / collapsed
+  // three-dots, rail beam, frontier diamond, ripple, and primary/parallel verb shimmers)
+  // phase-locked to a single timeline anchor so dynamically mounted nodes join the exact beat.
   useLayoutEffect(() => {
     if (!spineCycleLayoutKey) {
       spineCycleAnchorRef.current = null;
@@ -783,7 +788,7 @@ export function LiveWorkSpine({
     }
 
     const alignCycleAnimations = () => {
-      const el = spineRailSegmentRef.current;
+      const el = workSpineRef.current;
       if (!el || typeof el.getAnimations !== "function") return;
       const infiniteAnims = el.getAnimations({ subtree: true }).filter((anim) => {
         const timing = anim.effect?.getTiming();
@@ -983,19 +988,25 @@ export function LiveWorkSpine({
 
                   return (
                     <div
+                      ref={workSpineRef}
                       className={styles.workSpine}
                       data-state={live.phase === "blocked" ? "blocked" : "active"}
                       data-blocked-kind={
                         live.phase === "blocked" ? (live.blockedReason ?? undefined) : undefined
                       }
+                      data-origin={spineOriginKind === "failed" ? "failed" : undefined}
                       data-single={isSingleNode ? "true" : "false"}
                       data-has-incoming={hasNodesAboveFrontier ? "true" : "false"}
                     >
-                      <div ref={spineRailSegmentRef} className={styles.spineRailSegment}>
+                      <div className={styles.spineRailSegment}>
                         {hasNodesAboveFrontier && (
                           <div className={styles.spineRailTrack} aria-hidden="true">
                             <span className={styles.spineRailLine} />
-                            {live.phase !== "blocked" && <span className={styles.spineRailBeam} />}
+                            {live.phase !== "blocked" && (
+                              <span className={styles.spineRailBeamMask}>
+                                <span className={styles.spineRailBeam} />
+                              </span>
+                            )}
                           </div>
                         )}
 
