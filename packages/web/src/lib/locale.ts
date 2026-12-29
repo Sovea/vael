@@ -31,7 +31,7 @@ export function getBrowserLocales(): string[] {
   return langs;
 }
 
-function readUrlLocaleOverride(): LocalePreference | null {
+export function readUrlLocaleOverride(): LocalePreference | null {
   if (typeof window === "undefined") return null;
   try {
     const param = new URLSearchParams(window.location.search).get("locale")?.trim();

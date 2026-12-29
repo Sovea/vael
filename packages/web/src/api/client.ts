@@ -19,6 +19,7 @@ import type {
   ForkTaskInput,
   ForkTaskResult,
   GlobalSettings,
+  GlobalSettingsPatch,
   GlobalSkillRecord,
   HubAddressesResponse,
   HubAuthStatus,
@@ -853,7 +854,7 @@ export const vaelApi = {
     }
   },
   getSettings: () => apiFetch<{ settings: GlobalSettings }>("GET", "/api/settings"),
-  updateSettings: (patch: Partial<GlobalSettings>) =>
+  updateSettings: (patch: GlobalSettingsPatch) =>
     apiFetch<{ settings: GlobalSettings }>("PUT", "/api/settings", patch),
   getPushStatus: (endpoint?: string) =>
     apiFetch<PushStatus>(

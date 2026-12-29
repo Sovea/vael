@@ -31,7 +31,6 @@ export const commonEn = {
   "boot.starting": "Starting {brand}…",
   "dialog.closeAria": "Close dialog",
   "language.system": "Follow system",
-  "scope.browser": "This browser",
   "select.filterPlaceholder": "Filter options…",
   "select.noMatching": "No matching options",
   "select.noOptions": "No options available",

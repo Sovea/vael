@@ -1,4 +1,5 @@
 export * from "./archive.js";
+export * from "./env-file.js";
 export * from "./exec.js";
 export * from "./fs-security.js";
 export * from "./process-tree.js";

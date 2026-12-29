@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -58,10 +58,69 @@ function parseLaunchctlPrintPid(output: string): number | null {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
+function unescapeXml(value: string): string {
+  return value
+    .replace(/&apos;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&gt;/g, ">")
+    .replace(/&lt;/g, "<")
+    .replace(/&amp;/g, "&");
+}
+
+/**
+ * Extracts user-configured `<key>EnvironmentVariables</key>` entries and `--data-dir` from an
+ * existing macOS `launchd` plist so `restart()` preserves custom configuration across upgrades.
+ */
+export function parseLaunchdPlistUserMetadata(xml: string): {
+  env: Record<string, string>;
+  dataDir: string | null;
+} {
+  const env: Record<string, string> = {};
+  let dataDir: string | null = null;
+
+  const envBlockMatch = /<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(xml);
+  if (envBlockMatch?.[1]) {
+    const pairRe = /<key>([\s\S]*?)<\/key>\s*<string>([\s\S]*?)<\/string>/g;
+    for (const match of envBlockMatch[1].matchAll(pairRe)) {
+      const key = unescapeXml(match[1] ?? "").trim();
+      const val = unescapeXml(match[2] ?? "");
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+        env[key] = val;
+      }
+    }
+  }
+
+  const argsBlockMatch = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(xml);
+  if (argsBlockMatch?.[1]) {
+    const args: string[] = [];
+    const strRe = /<string>([\s\S]*?)<\/string>/g;
+    for (const match of argsBlockMatch[1].matchAll(strRe)) {
+      args.push(unescapeXml(match[1] ?? ""));
+    }
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (arg === "--data-dir") {
+        const next = args[i + 1];
+        if (next?.trim()) dataDir = next.trim();
+        break;
+      }
+      if (arg?.startsWith("--data-dir=")) {
+        const val = arg.slice("--data-dir=".length).trim();
+        if (val) dataDir = val;
+        break;
+      }
+    }
+  }
+
+  return { env, dataDir };
+}
+
 /**
  * Generates a macOS launchd user agent plist pointing only to `--data-dir`.
  * Uses `KeepAlive -> { SuccessfulExit: false }` so clean stops/drains stay stopped while crashes recover.
- * Persists strictly allowlisted non-secret path variables (`PATH`, `PNPM_HOME`) when provided.
+ * Persists strictly allowlisted non-secret path variables (`PATH`, `PNPM_HOME`) when provided,
+ * and preserves user-authored `EnvironmentVariables` entries when `preservedEnv` is supplied
+ * during upgrade `restart()`.
  */
 export function renderLaunchdPlist(options: {
   label: string;
@@ -71,11 +130,23 @@ export function renderLaunchdPlist(options: {
   logPath: string;
   autostart: boolean;
   env?: Record<string, string>;
+  preservedEnv?: Record<string, string>;
 }): string {
   const resolvedDir = path.resolve(options.dataDir);
   const resolvedLog = path.resolve(options.logPath);
   const safeEnv = filterAllowlistedServiceEnv(options.env);
-  const envEntries = Object.entries(safeEnv);
+  const mergedEnv: Record<string, string> = {};
+  if (options.preservedEnv) {
+    for (const [key, val] of Object.entries(options.preservedEnv)) {
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && val.length > 0 && !(key in safeEnv)) {
+        mergedEnv[key] = val;
+      }
+    }
+  }
+  for (const [key, val] of Object.entries(safeEnv)) {
+    mergedEnv[key] = val;
+  }
+  const envEntries = Object.entries(mergedEnv);
   const envBlock =
     envEntries.length > 0
       ? [
@@ -242,14 +313,25 @@ export const launchdBackend: ServiceBackend = {
   },
 
   isInstalled(spec: ManagedServiceSpec): { installed: boolean; filePath: string | null } {
-    if (!isUsingDefaultDataDir(spec)) return { installed: false, filePath: null };
     if ((spec.platform ?? process.platform) !== "darwin") {
       return { installed: false, filePath: null };
     }
     const filePath = launchdPlistFilePath(spec.launchdLabel, spec.homeDir ?? os.homedir());
-    return existsSync(filePath)
-      ? { installed: true, filePath }
-      : { installed: false, filePath: null };
+    if (!existsSync(filePath)) {
+      return { installed: false, filePath: null };
+    }
+    if (isUsingDefaultDataDir(spec)) {
+      return { installed: true, filePath };
+    }
+    try {
+      const meta = parseLaunchdPlistUserMetadata(readFileSync(filePath, "utf8"));
+      if (meta.dataDir && path.resolve(meta.dataDir) === path.resolve(spec.dataDir)) {
+        return { installed: true, filePath };
+      }
+    } catch {
+      // Ignore unreadable plist
+    }
+    return { installed: false, filePath: null };
   },
 
   async start(
@@ -324,7 +406,17 @@ export const launchdBackend: ServiceBackend = {
     const installed = this.isInstalled(spec);
     const autostart = await readPlistAutostart(installed.filePath);
 
-    if (installed.filePath && isUsingDefaultDataDir(spec)) {
+    if (installed.filePath) {
+      let preservedEnv: Record<string, string> | undefined;
+      try {
+        const existingXml = await readFile(installed.filePath, "utf8");
+        const existingMeta = parseLaunchdPlistUserMetadata(existingXml);
+        if (Object.keys(existingMeta.env).length > 0) {
+          preservedEnv = existingMeta.env;
+        }
+      } catch {
+        // Proceed without preserved env if plist cannot be read
+      }
       await bootoutLaunchdService(domain, spec.launchdLabel, {
         readPid: spec.readPid,
         deps: ldeps,
@@ -340,6 +432,7 @@ export const launchdBackend: ServiceBackend = {
         logPath: spec.logPath,
         autostart,
         env: serviceEnv,
+        preservedEnv,
       });
       await writeFile(installed.filePath, refreshedPlist, "utf8");
       await bootstrapLaunchdService(domain, installed.filePath, { deps: ldeps });

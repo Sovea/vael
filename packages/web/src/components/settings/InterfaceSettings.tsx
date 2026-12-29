@@ -200,7 +200,7 @@ export function InterfaceSettings() {
     <SettingsPage
       title={t("settings.interface.title")}
       subtitle={t("settings.interface.subtitle")}
-      scopeLabel={t("common.scope.browser")}
+      scopeLabel={t("settings.scope.hubAndDevice")}
     >
       <SettingsSection title={t("settings.interface.composerSectionTitle")}>
         <SettingsSheet>

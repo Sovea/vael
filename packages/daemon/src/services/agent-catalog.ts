@@ -9,6 +9,7 @@ import type {
   AuthSessionState,
   DelegationPolicy,
   GlobalSettings,
+  GlobalSettingsPatch,
   GlobalSkillRecord,
   OrchestratorPreview,
   OrchestratorReadyAgent,
@@ -25,6 +26,8 @@ import {
   createPrefixedId,
   evaluatePresetSchedulability,
   GlobalSettingsSchema,
+  mergeGlobalSettingsForStorage,
+  parseGlobalSettingsLenient,
   sanitizeStoredAcpOptions,
   slugify,
   VaelError,
@@ -240,40 +243,73 @@ export class AgentCatalogService extends ControlPlaneService {
 
   // --- Global & Per-Node Agent Settings ---
 
-  getSettings(): GlobalSettings {
+  private readRawGlobalSettingsRow(): {
+    row: typeof vaelSettings.$inferSelect | undefined;
+    rawParsed: unknown;
+    jsonCorrupt: boolean;
+  } {
     const row = this.ctx.db.select().from(vaelSettings).where(eq(vaelSettings.key, "global")).get();
     if (!row) {
-      return GlobalSettingsSchema.parse({});
+      return { row: undefined, rawParsed: undefined, jsonCorrupt: false };
     }
     try {
-      return GlobalSettingsSchema.parse(JSON.parse(row.valueJson));
+      return { row, rawParsed: JSON.parse(row.valueJson) as unknown, jsonCorrupt: false };
     } catch {
-      return GlobalSettingsSchema.parse({});
+      return { row, rawParsed: undefined, jsonCorrupt: true };
     }
   }
 
-  updateSettings(patch: Partial<GlobalSettings>): GlobalSettings {
-    const merged = GlobalSettingsSchema.parse({
-      ...this.getSettings(),
-      ...patch,
-    });
+  getSettings(): GlobalSettings {
+    const { row, rawParsed, jsonCorrupt } = this.readRawGlobalSettingsRow();
+    if (!row) {
+      return GlobalSettingsSchema.parse({});
+    }
+    if (jsonCorrupt) {
+      this.ctx.logger.warn("Corrupt JSON in vael_settings(key='global'); falling back to defaults");
+      return GlobalSettingsSchema.parse({});
+    }
+    const { settings, invalidFields } = parseGlobalSettingsLenient(rawParsed);
+    if (invalidFields.length > 0) {
+      this.ctx.logger.warn(
+        { invalidFields },
+        "Recovered invalid field(s) in vael_settings(key='global') while preserving valid settings",
+      );
+    }
+    return settings;
+  }
+
+  updateSettings(patch: GlobalSettingsPatch): GlobalSettings {
     const now = Date.now();
+    let updatedSettings: GlobalSettings | null = null;
     this.ctx.uow.run(() => {
-      const existing = this.ctx.db
-        .select()
-        .from(vaelSettings)
-        .where(eq(vaelSettings.key, "global"))
-        .get();
+      const { row: existing, rawParsed, jsonCorrupt } = this.readRawGlobalSettingsRow();
+      if (jsonCorrupt) {
+        this.ctx.logger.warn(
+          "Corrupt JSON in vael_settings(key='global') during update; rebuilding from patch + defaults",
+        );
+      }
+      const {
+        settings: merged,
+        storagePayload,
+        invalidFields,
+      } = mergeGlobalSettingsForStorage(rawParsed, patch);
+      if (invalidFields.length > 0) {
+        this.ctx.logger.warn(
+          { invalidFields },
+          "Recovered invalid field(s) in vael_settings(key='global') during update",
+        );
+      }
+      const serialized = JSON.stringify(storagePayload);
       if (existing) {
         this.ctx.db
           .update(vaelSettings)
-          .set({ valueJson: JSON.stringify(merged), updatedAt: now })
+          .set({ valueJson: serialized, updatedAt: now })
           .where(eq(vaelSettings.key, "global"))
           .run();
       } else {
         this.ctx.db
           .insert(vaelSettings)
-          .values({ key: "global", valueJson: JSON.stringify(merged), updatedAt: now })
+          .values({ key: "global", valueJson: serialized, updatedAt: now })
           .run();
       }
       this.ctx.insertEventInTx({
@@ -281,8 +317,9 @@ export class AgentCatalogService extends ControlPlaneService {
         payload: merged,
         now,
       });
+      updatedSettings = merged;
     });
-    return merged;
+    return updatedSettings ?? this.getSettings();
   }
 
   getAgentConfigRow(nodeId: string, agentId: string) {

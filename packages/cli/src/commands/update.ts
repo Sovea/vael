@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { readDaemonConfig } from "@vael/daemon";
 import {
   installGlobalPackageVersion,
@@ -17,6 +19,7 @@ import {
 import type { Command } from "commander";
 import { resolveUpdateTargetVersion } from "../argv.js";
 import {
+  discoverInstalledServiceDataDir,
   drainLocalServiceUntilIdle,
   fetchDaemonHealth,
   fetchNodeServerHealth,
@@ -64,6 +67,32 @@ export function evaluateLocalUpdateDrainPlan(
     blockingDescriptions.push(`${labels.nodeLabel} (${nodeSnap.activeRuns} active run(s))`);
   }
   return { daemonNeedsDrain, nodeNeedsDrain, blockingDescriptions };
+}
+
+export function evaluateOrphanedDaemonRestartGuard(options: {
+  daemonSnap: Pick<LocalServiceSnapshot, "running" | "orphanedListener" | "pid">;
+  daemonDataDir: string;
+  hasDaemonConfig: boolean;
+  hasDaemonDb: boolean;
+  cliBin?: string;
+  daemonBin?: string;
+}): { blocked: boolean; reason: string | null } {
+  if (!options.daemonSnap.running || !options.daemonSnap.orphanedListener) {
+    return { blocked: false, reason: null };
+  }
+  if (options.hasDaemonConfig || options.hasDaemonDb) {
+    return { blocked: false, reason: null };
+  }
+  const cliBin = options.cliBin ?? BRAND.cli;
+  const daemonBin = options.daemonBin ?? BRAND.daemonBin;
+  const pidPart = options.daemonSnap.pid ? ` (pid=${options.daemonSnap.pid})` : "";
+  return {
+    blocked: true,
+    reason:
+      `Detected a running ${daemonBin} listener${pidPart}, but '${path.resolve(options.daemonDataDir)}' has no existing daemon.json or database and does not own its control socket. ` +
+      `Refusing to restart into an uninitialized data directory (which would lose settings). ` +
+      `Re-run with '${cliBin} update --data-dir <actual-data-dir>' or '${cliBin} update --no-restart'.`,
+  };
 }
 
 export interface FleetNodeUpdateOutcome {
@@ -161,6 +190,7 @@ export function registerUpdateCommands(program: Command, ctx: CliCommandContext)
           dataDir: string;
           nodeDataDir: string;
         },
+        cmd: Command,
       ) => {
         const meta = readRuntimePackageMetadata({ fromModuleUrl: entryModuleUrl });
         const registryUrl = resolveEffectiveRegistry({
@@ -303,11 +333,27 @@ export function registerUpdateCommands(program: Command, ctx: CliCommandContext)
           );
         }
 
-        const daemonSpec = buildDaemonServiceSpec(opts.dataDir);
-        const nodeSpec = buildNodeServiceSpec(opts.nodeDataDir);
+        const explicitDaemonDir =
+          cmd.getOptionValueSource("dataDir") === "cli" || Boolean(readBrandEnv("DATA_DIR"));
+        const explicitNodeDir =
+          cmd.getOptionValueSource("nodeDataDir") === "cli" ||
+          Boolean(readBrandEnv("NODE_DATA_DIR"));
+
+        const discoveredDaemonDir = explicitDaemonDir
+          ? null
+          : discoverInstalledServiceDataDir(buildDaemonServiceSpec(opts.dataDir));
+        const discoveredNodeDir = explicitNodeDir
+          ? null
+          : discoverInstalledServiceDataDir(buildNodeServiceSpec(opts.nodeDataDir));
+
+        const effectiveDaemonDataDir = discoveredDaemonDir ?? opts.dataDir;
+        const effectiveNodeDataDir = discoveredNodeDir ?? opts.nodeDataDir;
+
+        const daemonSpec = buildDaemonServiceSpec(effectiveDaemonDataDir);
+        const nodeSpec = buildNodeServiceSpec(effectiveNodeDataDir);
         const [daemonCfg, nodeCfg] = await Promise.all([
-          readDaemonConfig(opts.dataDir),
-          readNodeConfig(opts.nodeDataDir),
+          readDaemonConfig(effectiveDaemonDataDir),
+          readNodeConfig(effectiveNodeDataDir),
         ]);
         const daemonProbe = daemonProbeUrl(
           daemonCfg?.host ?? "127.0.0.1",
@@ -336,6 +382,18 @@ export function registerUpdateCommands(program: Command, ctx: CliCommandContext)
                 : undefined,
           }),
         ]);
+
+        const orphanGuard = evaluateOrphanedDaemonRestartGuard({
+          daemonSnap,
+          daemonDataDir: effectiveDaemonDataDir,
+          hasDaemonConfig: Boolean(daemonCfg),
+          hasDaemonDb: existsSync(
+            path.join(path.resolve(effectiveDaemonDataDir), `${BRAND.cli}.db`),
+          ),
+        });
+        if (opts.restart && orphanGuard.blocked && orphanGuard.reason) {
+          throw new Error(orphanGuard.reason);
+        }
 
         const drainPlan = evaluateLocalUpdateDrainPlan(daemonSnap, nodeSnap, {
           daemonLabel: BRAND.daemonBin,
@@ -369,7 +427,7 @@ export function registerUpdateCommands(program: Command, ctx: CliCommandContext)
             await drainLocalServiceUntilIdle({
               kind: "daemon",
               label: BRAND.daemonBin,
-              dataDir: opts.dataDir,
+              dataDir: effectiveDaemonDataDir,
               timeoutSec: waitTimeoutSec,
               onProgress: (runs) => {
                 if (!jsonMode) {
@@ -386,7 +444,7 @@ export function registerUpdateCommands(program: Command, ctx: CliCommandContext)
             await drainLocalServiceUntilIdle({
               kind: "node",
               label: BRAND.nodeBin,
-              dataDir: opts.nodeDataDir,
+              dataDir: effectiveNodeDataDir,
               timeoutSec: waitTimeoutSec,
               onProgress: (runs) => {
                 if (!jsonMode) {
@@ -450,10 +508,10 @@ export function registerUpdateCommands(program: Command, ctx: CliCommandContext)
               daemonLabel: BRAND.daemonBin,
               nodeLabel: BRAND.nodeBin,
               daemonRunning: daemonSnap.running,
-              daemonDataDir: opts.dataDir,
+              daemonDataDir: effectiveDaemonDataDir,
               daemonWaitIdle: opts.wait && drainPlan.daemonNeedsDrain && !stopBeforeInstall,
               nodeRunning: nodeSnap.running,
-              nodeDataDir: opts.nodeDataDir,
+              nodeDataDir: effectiveNodeDataDir,
               nodeWaitIdle: opts.wait && drainPlan.nodeNeedsDrain && !stopBeforeInstall,
               waitTimeoutSec,
               waitDaemonReady: daemonSnap.running

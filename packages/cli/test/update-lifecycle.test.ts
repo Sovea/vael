@@ -1,13 +1,24 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { startLocalControlServer } from "@vael/node";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { evaluateLocalUpdateDrainPlan } from "../src/commands/update.js";
 import {
+  evaluateLocalUpdateDrainPlan,
+  evaluateOrphanedDaemonRestartGuard,
+} from "../src/commands/update.js";
+import {
+  discoverInstalledServiceDataDir,
   drainLocalServiceUntilIdle,
+  launchdPlistFilePath,
   type ManagedServiceSpec,
+  parseLaunchdPlistUserMetadata,
+  parseSystemdUnitUserMetadata,
   probeLocalService,
+  renderLaunchdPlist,
+  renderSystemdUserUnit,
+  restartManagedProcess,
+  systemdUnitFilePath,
 } from "../src/runtime-manager.js";
 
 describe("Unified local update lifecycle (probe, drain plan, and wait-idle rollback)", () => {
@@ -226,5 +237,170 @@ describe("Unified local update lifecycle (probe, drain plan, and wait-idle rollb
     } finally {
       await ipc.close();
     }
+  });
+
+  it("extracts and preserves user-authored env vars and custom --data-dir across systemd and launchd restarts", async () => {
+    const homeDir = path.join(tmpRoot, "home");
+    const defaultDataDir = path.join(homeDir, ".vael");
+    const customDataDir = path.join(tmpRoot, "custom-hub-data");
+    await mkdir(customDataDir, { recursive: true });
+
+    // 1. systemd unit round-trip with user-added Environment= lines and custom --data-dir
+    const rawSystemdUnit = [
+      "[Unit]",
+      "Description=Vael Daemon",
+      "",
+      "[Service]",
+      "Type=simple",
+      `ExecStart="/usr/bin/node" "/opt/vael-v1/dist/bin.js" "--data-dir" "${customDataDir}"`,
+      'Environment="PATH=/usr/local/bin:/usr/bin"',
+      'Environment="HTTP_PROXY=http://127.0.0.1:7890"',
+      "Environment=VAEL_LOG_LEVEL=debug",
+      `EnvironmentFile=-${path.join(customDataDir, "env")}`,
+      "",
+      "[Install]",
+      "WantedBy=default.target",
+    ].join("\n");
+
+    const parsedSystemd = parseSystemdUnitUserMetadata(rawSystemdUnit);
+    expect(parsedSystemd.dataDir).toBe(customDataDir);
+    expect(parsedSystemd.env).toEqual({
+      PATH: "/usr/local/bin:/usr/bin",
+      HTTP_PROXY: "http://127.0.0.1:7890",
+      VAEL_LOG_LEVEL: "debug",
+    });
+
+    const rerenderedSystemd = renderSystemdUserUnit({
+      description: "Vael Daemon",
+      nodeExecutable: "/usr/bin/node",
+      entryScript: "/opt/vael-v2/dist/bin.js",
+      dataDir: customDataDir,
+      logPath: path.join(customDataDir, "vaeld.log"),
+      env: { PATH: "/opt/node/bin:/usr/bin" },
+      preservedEnv: parsedSystemd.env,
+    });
+    expect(rerenderedSystemd).toContain('Environment="PATH=/opt/node/bin:/usr/bin"');
+    expect(rerenderedSystemd).toContain('Environment="HTTP_PROXY=http://127.0.0.1:7890"');
+    expect(rerenderedSystemd).toContain('Environment="VAEL_LOG_LEVEL=debug"');
+
+    // Discover custom --data-dir from installed systemd unit
+    const unitPath = systemdUnitFilePath("vaeld.service", homeDir);
+    await mkdir(path.dirname(unitPath), { recursive: true });
+    await writeFile(unitPath, rawSystemdUnit, "utf8");
+    const discoveredLinux = await discoverInstalledServiceDataDir({
+      systemdUnit: "vaeld.service",
+      launchdLabel: "io.vael.daemon",
+      homeDir,
+      platform: "linux",
+    });
+    expect(discoveredLinux).toBe(path.resolve(customDataDir));
+
+    // 2. launchd plist round-trip + restartManagedProcess preserves user-added EnvironmentVariables
+    const rawPlist = renderLaunchdPlist({
+      label: "io.vael.daemon",
+      nodeExecutable: "/usr/local/bin/node",
+      entryScript: "/opt/vael-v1/dist/bin.js",
+      dataDir: defaultDataDir,
+      logPath: path.join(defaultDataDir, "vaeld.log"),
+      autostart: true,
+      env: { PATH: "/usr/local/bin:/usr/bin" },
+      preservedEnv: {
+        HTTP_PROXY: "http://127.0.0.1:7890",
+        NO_PROXY: "localhost,127.0.0.1",
+      },
+    });
+    const parsedPlist = parseLaunchdPlistUserMetadata(rawPlist);
+    expect(parsedPlist.dataDir).toBe(path.resolve(defaultDataDir));
+    expect(parsedPlist.env).toEqual({
+      PATH: "/usr/local/bin:/usr/bin",
+      HTTP_PROXY: "http://127.0.0.1:7890",
+      NO_PROXY: "localhost,127.0.0.1",
+    });
+
+    const plistPath = launchdPlistFilePath("io.vael.daemon", homeDir);
+    await mkdir(path.dirname(plistPath), { recursive: true });
+    await writeFile(plistPath, rawPlist, "utf8");
+
+    const discoveredDarwin = await discoverInstalledServiceDataDir({
+      systemdUnit: "vaeld.service",
+      launchdLabel: "io.vael.daemon",
+      homeDir,
+      platform: "darwin",
+    });
+    expect(discoveredDarwin).toBe(path.resolve(defaultDataDir));
+
+    const spec: ManagedServiceSpec = {
+      kind: "daemon",
+      description: "Vael Daemon",
+      systemdUnit: "vaeld.service",
+      launchdLabel: "io.vael.daemon",
+      defaultDataDir,
+      dataDir: defaultDataDir,
+      entryScript: "/opt/vael-v2/dist/bin.js",
+      logPath: path.join(defaultDataDir, "vaeld.log"),
+      readPid: async () => null,
+      clearPid: async () => {},
+      homeDir,
+      platform: "darwin",
+    };
+
+    const restartRes = await restartManagedProcess(spec, {
+      waitReady: async () => true,
+      launchdDeps: {
+        execLaunchctl: async (args) => {
+          if (args[0] === "print") throw new Error("Could not find service");
+          return { stdout: "", stderr: "" };
+        },
+        isAlive: () => false,
+        sleep: async () => {},
+      },
+    });
+    expect(restartRes.backend).toBe("launchd");
+    const updatedPlist = await readFile(plistPath, "utf8");
+    expect(updatedPlist).toContain("/opt/vael-v2/dist/bin.js");
+    expect(updatedPlist).toContain("<key>HTTP_PROXY</key>");
+    expect(updatedPlist).toContain("<string>http://127.0.0.1:7890</string>");
+    expect(updatedPlist).toContain("<key>NO_PROXY</key>");
+    expect(updatedPlist).toContain("<string>localhost,127.0.0.1</string>");
+  });
+
+  it("blocks orphaned daemon restart when effective dataDir has neither daemon.json nor SQLite DB", async () => {
+    const emptyDir = path.join(tmpRoot, "empty-default-dir");
+    await mkdir(emptyDir, { recursive: true });
+
+    const blocked = evaluateOrphanedDaemonRestartGuard({
+      daemonSnap: { running: true, orphanedListener: true, pid: 4321 },
+      daemonDataDir: emptyDir,
+      hasDaemonConfig: false,
+      hasDaemonDb: false,
+    });
+    expect(blocked.blocked).toBe(true);
+    expect(blocked.reason).toContain("Refusing to restart into an uninitialized data directory");
+
+    // Once daemon.json or DB exists, restart is allowed
+    const allowedWithConfig = evaluateOrphanedDaemonRestartGuard({
+      daemonSnap: { running: true, orphanedListener: true, pid: 4321 },
+      daemonDataDir: emptyDir,
+      hasDaemonConfig: true,
+      hasDaemonDb: false,
+    });
+    expect(allowedWithConfig.blocked).toBe(false);
+
+    const allowedWithDb = evaluateOrphanedDaemonRestartGuard({
+      daemonSnap: { running: true, orphanedListener: true, pid: 4321 },
+      daemonDataDir: emptyDir,
+      hasDaemonConfig: false,
+      hasDaemonDb: true,
+    });
+    expect(allowedWithDb.blocked).toBe(false);
+
+    // Non-orphaned running daemon is never blocked by this guard
+    const allowedManaged = evaluateOrphanedDaemonRestartGuard({
+      daemonSnap: { running: true, orphanedListener: false, pid: 4321 },
+      daemonDataDir: emptyDir,
+      hasDaemonConfig: false,
+      hasDaemonDb: false,
+    });
+    expect(allowedManaged.blocked).toBe(false);
   });
 });

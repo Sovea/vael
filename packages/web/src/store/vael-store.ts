@@ -3,6 +3,7 @@ import {
   isLocalePreference,
   type LocalePreference,
   type MessageCatalog,
+  PSEUDO_LOCALE,
   type RuntimeLocale,
 } from "@vael/i18n";
 import { getCachedWebLocaleCatalog, loadWebLocaleCatalog, webEnMessages } from "@vael/i18n/web";
@@ -17,6 +18,7 @@ import {
   type ClientSyncMode,
   countAttentionBadge,
   type GlobalSettings,
+  type GlobalSettingsPatch,
   type GlobalSkillRecord,
   type HubMigrationState,
   type NodeRecord,
@@ -30,6 +32,7 @@ import {
   type RunStreamMessage,
   type RunTranscript,
   type StartAgentAuthInput,
+  type SyncedUiPreferences,
   type SystemUpdateStatus,
   type TaskDetail,
   type TerminalSessionRecord,
@@ -55,6 +58,7 @@ import type { SendShortcutMode } from "../lib/input-device.js";
 import {
   applyResolvedLocale,
   loadLocalePreference,
+  readUrlLocaleOverride,
   resolveBrowserLocale,
   saveLocalePreference,
 } from "../lib/locale.js";
@@ -81,6 +85,13 @@ import {
   saveThemePreference,
   type ThemePreference,
 } from "../lib/theme.js";
+import {
+  arePalettePreferencesEqual,
+  extractSyncedUiPreferencePatch,
+  readExplicitLocalSyncedPreferences,
+  reconcileHubUiPreferences,
+  UI_PREFS_STORAGE_KEY,
+} from "../lib/ui-preferences-sync.js";
 import { ManagedWsTransport } from "../lib/ws-transport.js";
 import {
   appendEventBounded,
@@ -175,7 +186,6 @@ export interface TimelineFocusTarget {
   seq: number;
 }
 
-const UI_PREFS_STORAGE_KEY = "vael.uiPreferences.v1";
 const INSPECTOR_TABS_STORAGE_KEY = "vael.inspectorTabs.v1";
 const LAST_ROUTE_STORAGE_KEY = "vael.lastRoute.v1";
 const VALID_TOOLS = new Set<InspectorToolId>([
@@ -634,6 +644,8 @@ interface VaelStoreState {
   timelineFocusTarget: TimelineFocusTarget | null;
 
   settings: GlobalSettings;
+  /** True once authoritative Hub settings have been loaded at least once in this session. */
+  settingsHydrated: boolean;
   systemUpdate: SystemUpdateStatus | null;
   serverVersion: string | null;
   initialWebBuildHash: string | null;
@@ -788,7 +800,8 @@ interface VaelStoreState {
   checkSystemUpdate: () => Promise<SystemUpdateStatus | null>;
   refreshAgents: (forceRegistryRefresh?: boolean, nodeId?: string) => Promise<void>;
   refreshProfiles: () => Promise<void>;
-  updateSettings: (patch: Partial<GlobalSettings>) => Promise<GlobalSettings>;
+  refreshSettings: () => Promise<GlobalSettings | null>;
+  updateSettings: (patch: GlobalSettingsPatch) => Promise<GlobalSettings>;
   upsertProfile: (input: UpsertAgentProfileInput) => Promise<AgentProfile>;
   deleteProfile: (profileId: string) => Promise<void>;
   probeAgent: (agentId: string, nodeId?: string) => Promise<AgentProbeResult>;
@@ -847,6 +860,143 @@ function maybeNotifyUser(ev: VaelEvent): void {
 
 function syncAppBadge(tasks: readonly TaskDetail[]): void {
   void getHostBridge().setBadgeCount(countAttentionBadge(tasks));
+}
+
+let pendingHubUiPrefsPatch: SyncedUiPreferences = {};
+let hubUiPrefsSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let hubUiPrefsSyncGeneration = 0;
+let hubUiPrefsBackfillInFlight = false;
+
+function scheduleHubUiPreferencesPush(patch: SyncedUiPreferences, debounceMs = 150): void {
+  if (useVaelStore.getState().hubAuthStatus !== "authenticated") return;
+  pendingHubUiPrefsPatch = { ...pendingHubUiPrefsPatch, ...patch };
+  hubUiPrefsSyncGeneration += 1;
+  const gen = hubUiPrefsSyncGeneration;
+  if (hubUiPrefsSyncTimer) {
+    clearTimeout(hubUiPrefsSyncTimer);
+  }
+  hubUiPrefsSyncTimer = setTimeout(() => {
+    hubUiPrefsSyncTimer = null;
+    const toSend = pendingHubUiPrefsPatch;
+    pendingHubUiPrefsPatch = {};
+    if (Object.keys(toSend).length === 0) return;
+    if (useVaelStore.getState().hubAuthStatus !== "authenticated") return;
+    void vaelApi
+      .updateSettings({ uiPreferences: toSend })
+      .then((res) => {
+        if (hubUiPrefsSyncGeneration === gen) {
+          useVaelStore.setState({ settings: res.settings, settingsHydrated: true });
+        }
+      })
+      .catch(() => {
+        // Offline or auth error: localStorage boot cache keeps the preference active locally.
+      });
+  }, debounceMs);
+}
+
+function applyLocaleFromHub(preference: LocalePreference): void {
+  const current = useVaelStore.getState();
+  if (current.localePreference === preference) return;
+  saveLocalePreference(preference);
+  const resolved = resolveBrowserLocale(preference);
+  const cached = getCachedWebLocaleCatalog(resolved);
+  if (cached) {
+    applyResolvedLocale(resolved, cached);
+    syncActiveStoreTranslator(resolved, cached);
+    useVaelStore.setState({
+      localePreference: preference,
+      locale: resolved,
+      localeMessages: cached,
+    });
+  } else {
+    useVaelStore.setState({ localePreference: preference, locale: resolved });
+    void loadWebLocaleCatalog(resolved).then((messages) => {
+      if (useVaelStore.getState().locale !== resolved) return;
+      applyResolvedLocale(resolved, messages);
+      syncActiveStoreTranslator(resolved, messages);
+      useVaelStore.setState({ localeMessages: messages });
+    });
+  }
+  const host = getHostBridge();
+  if (host.setLocale) {
+    void host.setLocale(preference);
+  }
+  void getExistingPushSubscription().then((sub) => {
+    if (sub?.endpoint) {
+      void vaelApi.updatePushLocale(sub.endpoint, resolved).catch(() => undefined);
+    }
+  });
+}
+
+function applyHubSettings(settings: GlobalSettings): void {
+  useVaelStore.setState({ settings, settingsHydrated: true });
+
+  const pendingKeys = new Set(
+    Object.keys(pendingHubUiPrefsPatch) as Array<keyof SyncedUiPreferences>,
+  );
+  const localExplicit = readExplicitLocalSyncedPreferences();
+  const { toApply, backfillPatch } = reconcileHubUiPreferences(
+    settings.uiPreferences,
+    localExplicit,
+    {
+      hasUrlLocaleOverride: Boolean(readUrlLocaleOverride()),
+      pendingKeys,
+    },
+  );
+
+  const state = useVaelStore.getState();
+
+  if (toApply.theme && toApply.theme !== state.themePreference) {
+    saveThemePreference(toApply.theme);
+    const resolved = resolveTheme(toApply.theme, state.systemTheme);
+    applyResolvedTheme(resolved);
+    applyPaletteToDocument(toApply.palette ?? state.palettePreference, resolved);
+    useVaelStore.setState({ themePreference: toApply.theme, theme: resolved });
+  }
+
+  if (toApply.palette && !arePalettePreferencesEqual(toApply.palette, state.palettePreference)) {
+    savePalettePreference(toApply.palette);
+    applyPaletteToDocument(toApply.palette, useVaelStore.getState().theme);
+    useVaelStore.setState({ palettePreference: toApply.palette });
+  }
+
+  if (toApply.locale) {
+    applyLocaleFromHub(toApply.locale);
+  }
+
+  if (toApply.uiPatch) {
+    const curUi = useVaelStore.getState().uiPreferences;
+    const nextUi: UiPreferences = { ...curUi, ...toApply.uiPatch };
+    const changed =
+      nextUi.sendShortcut !== curUi.sendShortcut ||
+      nextUi.diffDefaultExpand !== curUi.diffDefaultExpand ||
+      nextUi.diffDefaultStyle !== curUi.diffDefaultStyle ||
+      nextUi.sidebarGroupBy !== curUi.sidebarGroupBy ||
+      nextUi.terminalDock !== curUi.terminalDock;
+    if (changed) {
+      saveUiPreferences(nextUi);
+      useVaelStore.setState({ uiPreferences: nextUi });
+    }
+  }
+
+  if (
+    backfillPatch &&
+    !hubUiPrefsBackfillInFlight &&
+    useVaelStore.getState().hubAuthStatus === "authenticated"
+  ) {
+    hubUiPrefsBackfillInFlight = true;
+    void vaelApi
+      .updateSettings({ uiPreferences: backfillPatch })
+      .then((res) => {
+        useVaelStore.setState({ settings: res.settings, settingsHydrated: true });
+      })
+      .catch(() => {
+        // Retry naturally on next settings hydration if offline.
+      })
+      .finally(() => {
+        hubUiPrefsBackfillInFlight = false;
+      });
+  }
 }
 
 type LivePermissionDelta =
@@ -931,7 +1081,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     maxAttachmentSizeMb: 100,
     maxAttachmentsPerTurn: 50,
     maxFileDownloadSizeMb: 100,
+    uiPreferences: {},
   },
+  settingsHydrated: false,
   systemUpdate: null,
   serverVersion: null,
   initialWebBuildHash: null,
@@ -970,6 +1122,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     applyResolvedTheme(resolved);
     applyPaletteToDocument(get().palettePreference, resolved);
     set({ themePreference: preference, theme: resolved });
+    scheduleHubUiPreferencesPush({ theme: preference }, 120);
   },
 
   setTheme(theme) {
@@ -994,6 +1147,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     savePalettePreference(preference);
     applyPaletteToDocument(preference, get().theme);
     set({ palettePreference: preference });
+    scheduleHubUiPreferencesPush({ palette: preference }, 250);
   },
 
   syncPalettePreferenceFromStorage(preference) {
@@ -1028,6 +1182,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         void vaelApi.updatePushLocale(sub.endpoint, resolved).catch(() => undefined);
       }
     });
+    if (preference !== PSEUDO_LOCALE) {
+      scheduleHubUiPreferencesPush({ locale: preference }, 120);
+    }
   },
 
   syncLocalePreferenceFromExternal(preference) {
@@ -1084,6 +1241,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     const next: UiPreferences = { ...get().uiPreferences, ...patch };
     saveUiPreferences(next);
     set({ uiPreferences: next });
+    const syncedPatch = extractSyncedUiPreferencePatch(patch);
+    if (syncedPatch) {
+      scheduleHubUiPreferencesPush(syncedPatch, 150);
+    }
   },
 
   openInspectorTab(tool) {
@@ -1618,6 +1779,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         tasks: hydratedTasks,
         nodes: nodesRes.nodes,
         settings: settingsRes?.settings ?? prevState.settings,
+        settingsHydrated: Boolean(settingsRes) || prevState.settingsHydrated,
         repos: reposRes?.repos ?? prevState.repos,
         repoEdges: edgesRes.edges,
         profiles: profilesRes?.profiles ?? prevState.profiles,
@@ -1632,6 +1794,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         bootstrapped: true,
         errorBanner: null,
       });
+      if (settingsRes?.settings) {
+        applyHubSettings(settingsRes.settings);
+      }
       syncAppBadge(hydratedTasks);
 
       // Hydrate default-node agent catalog non-blockingly so slow registry refreshes never stall first paint.
@@ -2460,9 +2625,19 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     set({ profiles });
   },
 
+  async refreshSettings() {
+    try {
+      const { settings } = await vaelApi.getSettings();
+      applyHubSettings(settings);
+      return settings;
+    } catch {
+      return null;
+    }
+  },
+
   async updateSettings(patch) {
     const { settings } = await vaelApi.updateSettings(patch);
-    set({ settings });
+    applyHubSettings(settings);
     return settings;
   },
 
@@ -2821,11 +2996,32 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         const nodesPromise = get()
           .refreshNodes()
           .catch(() => {});
+        const settingsPromise = get()
+          .refreshSettings()
+          .catch(() => {});
+        const profilesPromise = get()
+          .refreshProfiles()
+          .catch(() => {});
+        const reposPromise = get()
+          .refreshRepos()
+          .catch(() => {});
+        const agentsPromise = get()
+          .refreshAgents()
+          .catch(() => {});
         const updatePromise = get()
           .refreshSystemUpdate()
           .catch(() => {});
 
-        await Promise.allSettled([resyncLivePromise, tasksPromise, nodesPromise, updatePromise]);
+        await Promise.allSettled([
+          resyncLivePromise,
+          tasksPromise,
+          nodesPromise,
+          settingsPromise,
+          profilesPromise,
+          reposPromise,
+          agentsPromise,
+          updatePromise,
+        ]);
       })().finally(() => {
         inFlightResync = null;
         lastResyncCompletedAt = Date.now();
@@ -3125,8 +3321,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
               if (staleDomains?.repos) void get().refreshRepos();
               if (staleDomains?.agents) void get().refreshAgents();
               if (staleDomains?.profiles) void get().refreshProfiles();
-              if (staleDomains?.settings) {
-                void vaelApi.getSettings().then((r) => set({ settings: r.settings }));
+              if (staleDomains?.settings || !get().settingsHydrated) {
+                void get().refreshSettings();
               }
 
               maybeClearSyncing();
@@ -3359,7 +3555,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             } else if (ev.type.startsWith("profile.")) {
               void get().refreshProfiles();
             } else if (ev.type === "settings.updated") {
-              void vaelApi.getSettings().then((r) => set({ settings: r.settings }));
+              void get().refreshSettings();
             } else if (needsRefresh) {
               // Fallback for events whose effects the snapshots do not cover.
               scheduleRefresh();

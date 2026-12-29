@@ -17,6 +17,9 @@ export interface LocalControlDrainOptions {
 export interface LocalControlStatusPayload {
   kind: LocalControlKind;
   pid: number;
+  dataDir?: string;
+  host?: string;
+  port?: number;
   activeRuns?: number;
   draining?: boolean;
   mode?: string;

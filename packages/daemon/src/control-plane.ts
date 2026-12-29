@@ -39,6 +39,7 @@ import type {
   ForkTaskInput,
   ForkTaskResult,
   GlobalSettings,
+  GlobalSettingsPatch,
   GlobalSkillRecord,
   HubDrainStatus,
   HubPairingCodeRecord,
@@ -260,7 +261,7 @@ export class VaelControlPlane {
           this.getRunFallbackHandoff(runId, dispatchId),
         );
       }
-      this.services.nodes.registerNodeExecutor(localExecutor);
+      this.services.nodes.registerNodeExecutor(localExecutor, { preserveHubMetadata: true });
     }
   }
 
@@ -616,7 +617,7 @@ export class VaelControlPlane {
     return this.services.agents.getSettings();
   }
 
-  updateSettings(patch: Partial<GlobalSettings>): GlobalSettings {
+  updateSettings(patch: GlobalSettingsPatch): GlobalSettings {
     return this.services.agents.updateSettings(patch);
   }
 

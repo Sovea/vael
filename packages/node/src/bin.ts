@@ -21,6 +21,7 @@ import {
   writeNodePidFile,
 } from "./node-runtime.js";
 import { VaelNodeServer } from "./node-server.js";
+import { extractDataDirFromArgv, loadDataDirEnvFileSync } from "./platform/env-file.js";
 import { VaelNodeWsClient } from "./remote-client.js";
 
 interface NodeCliOptions {
@@ -283,6 +284,7 @@ async function runServeMode(
         status: () => ({
           kind: "node",
           pid: process.pid,
+          dataDir: path.resolve(cli.dataDir),
           nodeId: resolvedNodeId,
           appVersion: server.descriptor.appVersion ?? null,
           activeRuns: server.getActiveRunCount(),
@@ -325,7 +327,15 @@ async function runServeMode(
 }
 
 async function main(): Promise<void> {
-  const cli = parseArgs(process.argv.slice(2));
+  const rawArgv = process.argv.slice(2);
+  const initialDataDir =
+    extractDataDirFromArgv(rawArgv) ??
+    readBrandEnv("NODE_DATA_DIR") ??
+    readBrandEnv("DATA_DIR") ??
+    path.join(os.homedir(), BRAND.nodeDataDirName);
+  loadDataDirEnvFileSync(initialDataDir);
+
+  const cli = parseArgs(rawArgv);
   const persisted = await readNodeConfig(cli.dataDir);
   const loggerOptions = {
     name: BRAND.nodeBin,
@@ -422,6 +432,7 @@ async function main(): Promise<void> {
         status: () => ({
           kind: "node",
           pid: process.pid,
+          dataDir: path.resolve(cli.dataDir),
           nodeId: resolvedNodeId,
           appVersion: client.descriptor.appVersion ?? null,
           activeRuns: client.getActiveRunCount(),

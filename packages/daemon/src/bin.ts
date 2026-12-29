@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 import os from "node:os";
 import path from "node:path";
-import { type LocalControlServerHandle, startLocalControlServer } from "@vael/node";
+import {
+  extractDataDirFromArgv,
+  type LocalControlServerHandle,
+  loadDataDirEnvFileSync,
+  startLocalControlServer,
+} from "@vael/node";
 import { BRAND, readBrandEnv } from "@vael/shared";
 import pino from "pino";
 import { VaelControlPlane } from "./control-plane.js";
@@ -94,7 +99,14 @@ function parseArgs(argv: string[]): {
 }
 
 async function main() {
-  const cli = parseArgs(process.argv.slice(2));
+  const rawArgv = process.argv.slice(2);
+  const initialDataDir =
+    extractDataDirFromArgv(rawArgv) ??
+    readBrandEnv("DATA_DIR") ??
+    path.join(os.homedir(), BRAND.dataDirName);
+  loadDataDirEnvFileSync(initialDataDir);
+
+  const cli = parseArgs(rawArgv);
   const persisted = await readDaemonConfig(cli.dataDir);
 
   const host = cli.host ?? persisted?.host ?? "127.0.0.1";
@@ -204,6 +216,9 @@ async function main() {
           return {
             kind: "daemon",
             pid: process.pid,
+            dataDir: path.resolve(cli.dataDir),
+            host: bound.host,
+            port: bound.port,
             appVersion: server.appVersion,
             activeRuns: runtime.activeRuns,
             draining: runtime.draining,

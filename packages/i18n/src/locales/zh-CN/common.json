@@ -31,7 +31,6 @@
   "boot.starting": "正在启动 {brand}…",
   "dialog.closeAria": "关闭对话框",
   "language.system": "跟随系统",
-  "scope.browser": "当前浏览器",
   "select.filterPlaceholder": "筛选选项…",
   "select.noMatching": "没有匹配的选项",
   "select.noOptions": "暂无可用选项",

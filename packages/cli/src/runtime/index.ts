@@ -1,4 +1,6 @@
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import {
   execManaged,
@@ -11,8 +13,17 @@ import {
   sendLocalControlCommand,
 } from "@vael/node";
 import { detachedBackend, stopDetachedProcess } from "./backends/detached.js";
-import { launchdBackend } from "./backends/launchd.js";
-import { getSystemdUnitStatus, systemdUserBackend } from "./backends/systemd-user.js";
+import {
+  launchdBackend,
+  launchdPlistFilePath,
+  parseLaunchdPlistUserMetadata,
+} from "./backends/launchd.js";
+import {
+  getSystemdUnitStatus,
+  parseSystemdUnitUserMetadata,
+  systemdUnitFilePath,
+  systemdUserBackend,
+} from "./backends/systemd-user.js";
 import { windowsTaskBackend } from "./backends/windows-task.js";
 import {
   classifyLiveListenerBackend,
@@ -41,12 +52,14 @@ export {
   isTransientLaunchdBootstrapError,
   launchdBackend,
   launchdPlistFilePath,
+  parseLaunchdPlistUserMetadata,
   renderLaunchdPlist,
 } from "./backends/launchd.js";
 export {
   checkLinuxLingerWarning,
   getSystemdUnitStatus,
   isSystemdUserAvailable,
+  parseSystemdUnitUserMetadata,
   renderSystemdUserUnit,
   systemdUnitFilePath,
   systemdUserBackend,
@@ -96,6 +109,43 @@ function findInstalledBackend(spec: ManagedServiceSpec): ServiceBackend | null {
       return backend;
     }
   }
+  return null;
+}
+
+/**
+ * Inspects an already-installed OS service definition (`systemd --user` unit on Linux or
+ * `launchd` plist on macOS) and returns the `--data-dir` it is configured to run with, if any.
+ * Used by `update` when `--data-dir` / `DATA_DIR` was not explicitly passed so upgrades restart
+ * the exact data directory owned by the installed service instead of drifting back to defaults.
+ */
+export function discoverInstalledServiceDataDir(
+  spec: Pick<ManagedServiceSpec, "systemdUnit" | "launchdLabel" | "platform" | "homeDir">,
+): string | null {
+  const platform = spec.platform ?? process.platform;
+  const homeDir = spec.homeDir ?? os.homedir();
+
+  if (platform === "linux") {
+    const unitPath = systemdUnitFilePath(spec.systemdUnit, homeDir);
+    if (!existsSync(unitPath)) return null;
+    try {
+      const meta = parseSystemdUnitUserMetadata(readFileSync(unitPath, "utf8"));
+      return meta.dataDir ? path.resolve(meta.dataDir) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  if (platform === "darwin") {
+    const plistPath = launchdPlistFilePath(spec.launchdLabel, homeDir);
+    if (!existsSync(plistPath)) return null;
+    try {
+      const meta = parseLaunchdPlistUserMetadata(readFileSync(plistPath, "utf8"));
+      return meta.dataDir ? path.resolve(meta.dataDir) : null;
+    } catch {
+      return null;
+    }
+  }
+
   return null;
 }
 

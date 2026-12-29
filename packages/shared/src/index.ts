@@ -10,6 +10,7 @@ export * from "./orchestrator.js";
 export * from "./pairing.js";
 export * from "./protocol.js";
 export * from "./proxy.js";
+export * from "./settings.js";
 export * from "./task-attention.js";
 export * from "./task-title.js";
 export * from "./text.js";

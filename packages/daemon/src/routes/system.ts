@@ -1,6 +1,6 @@
 import {
   BRAND,
-  GlobalSettingsSchema,
+  GlobalSettingsPatchSchema,
   HUB_CAPABILITIES,
   HubHandoffPushInputSchema,
   MIN_PROTOCOL_VERSION,
@@ -216,7 +216,7 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
   app.get("/api/settings", (c) => c.json({ settings: ctx.controlPlane.getSettings() }));
 
   app.put("/api/settings", async (c) => {
-    const body = GlobalSettingsSchema.partial().parse(await c.req.json());
+    const body = GlobalSettingsPatchSchema.parse(await c.req.json());
     const settings = ctx.controlPlane.updateSettings(body);
     return c.json({ settings });
   });

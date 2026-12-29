@@ -35,7 +35,7 @@ export const settingsEn = {
   "appearance.palette.tint.subtle": "Subtle",
   "appearance.palette.title": "Accent & surface tint",
   "appearance.subtitle":
-    "Personalize display language, theme mode, and accent palette for this browser.",
+    "Personalize display language, theme mode, and accent palette. Synced with your Hub and cached locally for instant startup.",
   "appearance.theme.currentlyDark": "Currently dark",
   "appearance.theme.currentlyLight": "Currently light",
   "appearance.theme.dark": "Dark",
@@ -305,7 +305,7 @@ export const settingsEn = {
     "Keyboard behavior, diff viewer defaults, standalone app installation, and push alerts.",
   "interface.title": "Interface",
   "nav.appearance.description":
-    "Display language, theme mode, and calibrated OKLCH color palette for this browser.",
+    "Display language, theme mode, and calibrated OKLCH color palette synced with your Hub.",
   "nav.appearance.label": "Appearance",
   "nav.appearance.shortLabel": "Appearance",
   "nav.backup.description":
@@ -385,6 +385,8 @@ export const settingsEn = {
   "pwa.rowTitle": "Desktop & mobile app (PWA)",
   "pwa.standaloneBadge": "Standalone",
   "scope.controlPlane": "Control plane",
+  "scope.hubAndDevice": "Hub & this device",
+  "scope.hubSynced": "Synced via Hub",
   "sidebar.alert.hubMigrated": "Hub migrated",
   "sidebar.alert.noProvider": "No provider configured",
   "sidebar.alert.updateAvailable": "Update available",

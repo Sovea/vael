@@ -964,6 +964,14 @@ export const UtilityModelConfigSchema = z.object({
 });
 export type UtilityModelConfig = z.infer<typeof UtilityModelConfigSchema>;
 
+export const UtilityModelConfigPatchSchema = z.object({
+  mode: UtilityModelModeSchema.optional(),
+  nodeId: z.string().nullable().optional(),
+  agentId: z.string().nullable().optional(),
+  model: z.string().nullable().optional(),
+});
+export type UtilityModelConfigPatch = z.infer<typeof UtilityModelConfigPatchSchema>;
+
 export const DEFAULT_UTILITY_MODEL_CONFIG: UtilityModelConfig = {
   mode: "auto",
   nodeId: null,
@@ -982,6 +990,82 @@ export const MAX_FILE_DOWNLOAD_SIZE_MB = 2048;
 export const DEFAULT_MAX_ATTACHMENTS_PER_TURN = 50;
 export const MIN_ATTACHMENTS_PER_TURN = 5;
 export const MAX_ATTACHMENTS_PER_TURN = 200;
+
+export const SyncedThemePreferenceSchema = z.enum(["system", "dark", "light"]);
+export type SyncedThemePreference = z.infer<typeof SyncedThemePreferenceSchema>;
+
+export const SyncedPaletteIdSchema = z.enum([
+  "velvet",
+  "prism",
+  "atelier",
+  "jade",
+  "mono",
+  "custom",
+]);
+export type SyncedPaletteId = z.infer<typeof SyncedPaletteIdSchema>;
+
+export const SyncedPaletteHarmonySchema = z.enum([
+  "analogous",
+  "cool-split",
+  "warm-gold",
+  "monochrome",
+]);
+export type SyncedPaletteHarmony = z.infer<typeof SyncedPaletteHarmonySchema>;
+
+export const SyncedPaletteChromaSchema = z.enum(["muted", "balanced", "vivid"]);
+export type SyncedPaletteChroma = z.infer<typeof SyncedPaletteChromaSchema>;
+
+export const SyncedPaletteTintSchema = z.enum(["neutral", "subtle", "rich"]);
+export type SyncedPaletteTint = z.infer<typeof SyncedPaletteTintSchema>;
+
+export const SyncedCustomPaletteSeedSchema = z.object({
+  hue: z.number().finite(),
+  harmony: SyncedPaletteHarmonySchema,
+  chroma: SyncedPaletteChromaSchema,
+  tint: SyncedPaletteTintSchema,
+});
+export type SyncedCustomPaletteSeed = z.infer<typeof SyncedCustomPaletteSeedSchema>;
+
+export const SyncedPalettePreferenceSchema = z.object({
+  id: SyncedPaletteIdSchema,
+  custom: SyncedCustomPaletteSeedSchema,
+});
+export type SyncedPalettePreference = z.infer<typeof SyncedPalettePreferenceSchema>;
+
+export const SyncedSendShortcutSchema = z.enum(["mod_enter", "enter"]);
+export type SyncedSendShortcut = z.infer<typeof SyncedSendShortcutSchema>;
+
+export const SyncedDiffDefaultExpandSchema = z.enum(["auto", "expanded", "collapsed"]);
+export type SyncedDiffDefaultExpand = z.infer<typeof SyncedDiffDefaultExpandSchema>;
+
+export const SyncedDiffDefaultStyleSchema = z.enum(["unified", "split"]);
+export type SyncedDiffDefaultStyle = z.infer<typeof SyncedDiffDefaultStyleSchema>;
+
+export const SyncedSidebarGroupBySchema = z.enum(["status", "repo", "machine"]);
+export type SyncedSidebarGroupBy = z.infer<typeof SyncedSidebarGroupBySchema>;
+
+export const SyncedTerminalDockSchema = z.enum(["right", "bottom"]);
+export type SyncedTerminalDock = z.infer<typeof SyncedTerminalDockSchema>;
+
+/**
+ * Sparse user-level appearance & interface preferences synchronized via Hub settings.
+ *
+ * Every field is optional so `undefined` means "not configured on Hub yet" (preserving
+ * existing browser localStorage on first upgrade until seeded or explicitly changed).
+ * Viewport/device geometry (`sidebarWidth`, `sidebarCollapsed`, `inspectorWidth`, etc.)
+ * intentionally stays browser-local and is never placed here.
+ */
+export const SyncedUiPreferencesSchema = z.object({
+  locale: z.string().min(1).max(32).optional(),
+  theme: SyncedThemePreferenceSchema.optional(),
+  palette: SyncedPalettePreferenceSchema.optional(),
+  sendShortcut: SyncedSendShortcutSchema.optional(),
+  diffDefaultExpand: SyncedDiffDefaultExpandSchema.optional(),
+  diffDefaultStyle: SyncedDiffDefaultStyleSchema.optional(),
+  sidebarGroupBy: SyncedSidebarGroupBySchema.optional(),
+  terminalDock: SyncedTerminalDockSchema.optional(),
+});
+export type SyncedUiPreferences = z.infer<typeof SyncedUiPreferencesSchema>;
 
 export const GlobalSettingsSchema = z.object({
   defaultLeadAgentId: z.string().default(""),
@@ -1016,8 +1100,49 @@ export const GlobalSettingsSchema = z.object({
     .min(MIN_FILE_DOWNLOAD_SIZE_MB)
     .max(MAX_FILE_DOWNLOAD_SIZE_MB)
     .default(DEFAULT_MAX_FILE_DOWNLOAD_SIZE_MB),
+  /** Hub-persisted appearance & interface preferences (with localStorage used as zero-FOUC cache). */
+  uiPreferences: SyncedUiPreferencesSchema.default({}),
 });
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
+
+/**
+ * Sparse patch schema for `PUT /api/settings`.
+ *
+ * IMPORTANT: Fields intentionally omit `.default(...)` (unlike `GlobalSettingsSchema.partial()`
+ * where Zod still evaluates `.default(...)` on omitted keys!) so sparse partial updates never
+ * overwrite unrelated settings back to defaults.
+ */
+export const GlobalSettingsPatchSchema = z.object({
+  defaultLeadAgentId: z.string().optional(),
+  defaultLeadModel: z.string().optional(),
+  autoResumeInterruptedRuns: z.boolean().optional(),
+  delegationPolicy: DelegationPolicySchema.optional(),
+  defaultBaseStrategy: DefaultBaseStrategySchema.optional(),
+  defaultMountMode: MountModeSchema.optional(),
+  fetchRemoteOnMount: z.boolean().optional(),
+  counselEnabled: z.boolean().optional(),
+  utilityModel: UtilityModelConfigPatchSchema.optional(),
+  maxAttachmentSizeMb: z
+    .number()
+    .int()
+    .min(MIN_ATTACHMENT_SIZE_MB)
+    .max(MAX_ATTACHMENT_SIZE_MB)
+    .optional(),
+  maxAttachmentsPerTurn: z
+    .number()
+    .int()
+    .min(MIN_ATTACHMENTS_PER_TURN)
+    .max(MAX_ATTACHMENTS_PER_TURN)
+    .optional(),
+  maxFileDownloadSizeMb: z
+    .number()
+    .int()
+    .min(MIN_FILE_DOWNLOAD_SIZE_MB)
+    .max(MAX_FILE_DOWNLOAD_SIZE_MB)
+    .optional(),
+  uiPreferences: SyncedUiPreferencesSchema.optional(),
+});
+export type GlobalSettingsPatch = z.infer<typeof GlobalSettingsPatchSchema>;
 
 export const AgentProfileSchema = z.object({
   id: z.string(),

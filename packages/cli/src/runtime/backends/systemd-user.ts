@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -34,10 +34,114 @@ export function systemdUnitFilePath(unitName: string, homeDir = os.homedir()): s
   return path.join(homeDir, ".config", "systemd", "user", unitName);
 }
 
+function unescapeSystemdQuoted(raw: string): string {
+  return raw.replace(/%%/g, "%").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+}
+
+function tokenizeSystemdExecStart(line: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  let hasToken = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === undefined) break;
+    if (inQuotes) {
+      if (ch === "\\" && i + 1 < line.length) {
+        current += line[i + 1];
+        i += 1;
+        hasToken = true;
+        continue;
+      }
+      if (ch === '"') {
+        inQuotes = false;
+        hasToken = true;
+        continue;
+      }
+      current += ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push(current);
+  return tokens;
+}
+
+/**
+ * Extracts user-configured `Environment=` entries and `--data-dir` from an existing
+ * `systemd --user` unit file so `restart()` preserves custom configuration across upgrades.
+ */
+export function parseSystemdUnitUserMetadata(content: string): {
+  env: Record<string, string>;
+  dataDir: string | null;
+} {
+  const env: Record<string, string> = {};
+  let dataDir: string | null = null;
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+
+    if (line.startsWith("Environment=")) {
+      const rest = line.slice("Environment=".length).trim();
+      const entry =
+        rest.length >= 2 && rest.startsWith('"') && rest.endsWith('"')
+          ? unescapeSystemdQuoted(rest.slice(1, -1))
+          : rest;
+      const eqIdx = entry.indexOf("=");
+      if (eqIdx > 0) {
+        const key = entry.slice(0, eqIdx).trim();
+        const val = entry.slice(eqIdx + 1);
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+          env[key] = val;
+        }
+      }
+      continue;
+    }
+
+    if (line.startsWith("ExecStart=")) {
+      const tokens = tokenizeSystemdExecStart(line.slice("ExecStart=".length).trim());
+      for (let i = 0; i < tokens.length; i += 1) {
+        const tok = tokens[i];
+        if (tok === "--data-dir") {
+          const next = tokens[i + 1];
+          if (next?.trim()) dataDir = next.trim();
+          break;
+        }
+        if (tok?.startsWith("--data-dir=")) {
+          const val = tok.slice("--data-dir=".length).trim();
+          if (val) dataDir = val;
+          break;
+        }
+      }
+    }
+  }
+
+  return { env, dataDir };
+}
+
 /**
  * Generates a systemd --user unit file pointing only to `--data-dir` (never embedding tokens).
  * Persists strictly allowlisted non-secret path variables (`PATH`, `PNPM_HOME`) before
  * `EnvironmentFile=-<dataDir>/env` so user overrides in `<dataDir>/env` still take precedence.
+ * When `preservedEnv` is supplied (only during upgrade `restart()` from an already-installed unit),
+ * preserves existing user-authored `Environment=` entries that are not part of the refreshed
+ * toolchain allowlist.
  * Uses `Restart=on-failure` so intentional stops or graceful `--drain` exits (code 0) stay stopped
  * while crashes restart automatically.
  */
@@ -48,6 +152,7 @@ export function renderSystemdUserUnit(options: {
   dataDir: string;
   logPath?: string;
   env?: Record<string, string>;
+  preservedEnv?: Record<string, string>;
 }): string {
   const resolvedDataDir = path.resolve(options.dataDir);
   const execStart = [options.nodeExecutable, options.entryScript, "--data-dir", resolvedDataDir]
@@ -55,7 +160,18 @@ export function renderSystemdUserUnit(options: {
     .join(" ");
 
   const safeEnv = filterAllowlistedServiceEnv(options.env);
-  const envLines = Object.entries(safeEnv).map(([key, val]) =>
+  const mergedEnv: Record<string, string> = {};
+  if (options.preservedEnv) {
+    for (const [key, val] of Object.entries(options.preservedEnv)) {
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && val.length > 0 && !(key in safeEnv)) {
+        mergedEnv[key] = val;
+      }
+    }
+  }
+  for (const [key, val] of Object.entries(safeEnv)) {
+    mergedEnv[key] = val;
+  }
+  const envLines = Object.entries(mergedEnv).map(([key, val]) =>
     formatSystemdEnvironmentLine(key, val),
   );
 
@@ -170,13 +286,24 @@ export const systemdUserBackend: ServiceBackend = {
   },
 
   isInstalled(spec: ManagedServiceSpec): { installed: boolean; filePath: string | null } {
-    if (!isUsingDefaultDataDir(spec)) return { installed: false, filePath: null };
     const platform = spec.platform ?? process.platform;
     if (platform !== "linux") return { installed: false, filePath: null };
     const filePath = systemdUnitFilePath(spec.systemdUnit, spec.homeDir ?? os.homedir());
-    return existsSync(filePath)
-      ? { installed: true, filePath }
-      : { installed: false, filePath: null };
+    if (!existsSync(filePath)) {
+      return { installed: false, filePath: null };
+    }
+    if (isUsingDefaultDataDir(spec)) {
+      return { installed: true, filePath };
+    }
+    try {
+      const meta = parseSystemdUnitUserMetadata(readFileSync(filePath, "utf8"));
+      if (meta.dataDir && path.resolve(meta.dataDir) === path.resolve(spec.dataDir)) {
+        return { installed: true, filePath };
+      }
+    } catch {
+      // Ignore unreadable unit file
+    }
+    return { installed: false, filePath: null };
   },
 
   async start(
@@ -254,7 +381,17 @@ export const systemdUserBackend: ServiceBackend = {
     const checkLinger = sdeps?.checkLinger ?? checkLinuxLingerWarning;
     const installed = this.isInstalled(spec);
 
-    if (installed.filePath && isUsingDefaultDataDir(spec)) {
+    if (installed.filePath) {
+      let preservedEnv: Record<string, string> | undefined;
+      try {
+        const existingRaw = await readFile(installed.filePath, "utf8");
+        const existingMeta = parseSystemdUnitUserMetadata(existingRaw);
+        if (Object.keys(existingMeta.env).length > 0) {
+          preservedEnv = existingMeta.env;
+        }
+      } catch {
+        // Proceed without preserved env if existing unit cannot be read
+      }
       const serviceEnv = await resolveManagedServiceEnv({ nodeExecutable: process.execPath });
       const refreshedUnit = renderSystemdUserUnit({
         description: spec.description,
@@ -263,6 +400,7 @@ export const systemdUserBackend: ServiceBackend = {
         dataDir: spec.dataDir,
         logPath: spec.logPath,
         env: serviceEnv,
+        preservedEnv,
       });
       await writeFile(installed.filePath, refreshedUnit, "utf8");
       await execSystemctl(["--user", "daemon-reload"]);

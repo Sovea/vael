@@ -50,7 +50,7 @@ export function AppearanceSettings() {
     <SettingsPage
       title={t("settings.appearance.title")}
       subtitle={t("settings.appearance.subtitle")}
-      scopeLabel={t("common.scope.browser")}
+      scopeLabel={t("settings.scope.hubSynced")}
     >
       <SettingsSection title={t("settings.appearance.language.sectionTitle")}>
         <SettingsSheet>
