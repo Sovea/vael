@@ -4,6 +4,7 @@ import {
   captureReadingAnchor,
   computeAboveViewportChunkShift,
   computeClientHeightScrollCompensation,
+  computeDampedFollowScrollTop,
   createElementTopAnchor,
   isLayoutClampScrollEvent,
   restoreReadingAnchor,
@@ -517,5 +518,63 @@ describe("timeline-scroll-anchor", () => {
     scrollEl.scrollHeight = 2240;
     expect(restoreReadingAnchor(scrollEl, anchor)).toBe(false);
     expect(scrollEl.scrollTop).toBe(760);
+  });
+
+  it("glides smoothly toward bottom during streaming and stays frame-rate independent", () => {
+    // 60Hz single frame (16.67ms)
+    const step60 = computeDampedFollowScrollTop({
+      currentScrollTop: 1000,
+      targetScrollTop: 1046,
+      dtMs: 16.6667,
+    });
+    expect(step60.settled).toBe(false);
+    expect(step60.nextScrollTop).toBeGreaterThan(1000);
+    expect(step60.nextScrollTop).toBeLessThan(1046);
+
+    // 120Hz two frames (2 x 8.3333ms) should match 60Hz single frame to sub-pixel precision
+    const step120a = computeDampedFollowScrollTop({
+      currentScrollTop: 1000,
+      targetScrollTop: 1046,
+      dtMs: 8.33335,
+    });
+    const step120b = computeDampedFollowScrollTop({
+      currentScrollTop: step120a.nextScrollTop,
+      targetScrollTop: 1046,
+      dtMs: 8.33335,
+    });
+    expect(Math.abs(step120b.nextScrollTop - step60.nextScrollTop)).toBeLessThan(0.01);
+
+    // Converges and settles within ~250ms
+    let pos = 1000;
+    let settled = false;
+    for (let i = 0; i < 25; i += 1) {
+      const next = computeDampedFollowScrollTop({
+        currentScrollTop: pos,
+        targetScrollTop: 1046,
+        dtMs: 16,
+      });
+      pos = next.nextScrollTop;
+      if (next.settled) {
+        settled = true;
+        break;
+      }
+    }
+    expect(settled).toBe(true);
+    expect(pos).toBe(1046);
+
+    // Large jump (> 240px) or shrinking content snaps immediately
+    const bigJump = computeDampedFollowScrollTop({
+      currentScrollTop: 500,
+      targetScrollTop: 1000,
+      dtMs: 16,
+    });
+    expect(bigJump).toEqual({ nextScrollTop: 1000, settled: true });
+
+    const shrink = computeDampedFollowScrollTop({
+      currentScrollTop: 1000,
+      targetScrollTop: 940,
+      dtMs: 16,
+    });
+    expect(shrink).toEqual({ nextScrollTop: 940, settled: true });
   });
 });

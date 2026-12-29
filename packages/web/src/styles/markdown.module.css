@@ -184,10 +184,10 @@
   border-inline-start-color: var(--border-subtle);
 }
 
-/* Smooth 180ms streaming fade-in & zero-width inline soft-glow dot caret */
+/* Smooth 120ms streaming fade-in (starts at 0.22 opacity so inline code pills never render as empty grey boxes) & zero-width inline soft-glow dot caret */
 @keyframes vaelStreamFadeIn {
   from {
-    opacity: 0;
+    opacity: 0.22;
   }
 }
 
@@ -204,7 +204,11 @@
 }
 
 .markdown :global([data-markdown][data-animated="true"]) {
-  animation: vaelStreamFadeIn 180ms var(--ease-out) backwards;
+  animation: vaelStreamFadeIn 120ms var(--ease-out) backwards;
+}
+
+.markdown :global([data-streaming] :not(pre) > [data-markdown="code"]) {
+  animation: vaelStreamFadeIn 120ms var(--ease-out) backwards;
 }
 
 .markdown :global([data-markdown="caret"][data-shape="circle"]) {
@@ -243,6 +247,7 @@
   cursor: default;
 }
 
+.markdown :global([data-markdown="a"][href^="#vael-file="]:not([data-markdown-incomplete])),
 .markdown :global([data-markdown="a"][data-vael-file-link="true"]),
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]) {
   display: inline;
@@ -265,6 +270,7 @@
     box-shadow 140ms var(--ease-out);
 }
 
+.markdown :global([data-markdown="a"][href^="#vael-file="]:not([data-markdown-incomplete])::before),
 .markdown :global([data-markdown="a"][data-vael-file-link="true"]::before),
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]::before) {
   content: "";
@@ -283,6 +289,7 @@
     center / contain no-repeat;
 }
 
+.markdown :global([data-markdown="a"][href^="#vael-file="]:not([data-markdown-incomplete]):hover),
 .markdown :global([data-markdown="a"][data-vael-file-link="true"]:hover),
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]:hover) {
   color: var(--ref-file-fg-hover);
@@ -290,17 +297,25 @@
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-theme) 28%, transparent);
 }
 
+.markdown
+  :global([data-markdown="a"][href^="#vael-file="]:not([data-markdown-incomplete]):hover::before),
 .markdown :global([data-markdown="a"][data-vael-file-link="true"]:hover::before),
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]:hover::before) {
   background-color: var(--accent-theme);
 }
 
+.markdown
+  :global([data-markdown="a"][href^="#vael-file="]:not([data-markdown-incomplete]):focus-visible),
 .markdown :global([data-markdown="a"][data-vael-file-link="true"]:focus-visible),
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]:focus-visible) {
   outline: 1.5px solid var(--accent-interactive);
   outline-offset: 2px;
 }
 
+.markdown
+  :global(
+    [data-markdown="a"][href^="#vael-file="]:not([data-markdown-incomplete]) [data-markdown="code"]
+  ),
 .markdown :global([data-markdown="a"][data-vael-file-link="true"] [data-markdown="code"]) {
   padding: 0;
   border: 0;
@@ -311,6 +326,7 @@
 }
 
 /* In-app task deep links & task ID inline references (Editorial micro-pill) */
+.markdown :global([data-markdown="a"][href^="#vael-task="]:not([data-markdown-incomplete])),
 .markdown :global([data-markdown="a"][data-vael-task-link="true"]),
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-task-ref]) {
   display: inline;
@@ -330,10 +346,12 @@
     box-shadow 140ms var(--ease-out);
 }
 
+.markdown :global([data-markdown="a"][href^="#vael-task="]:not([data-markdown-incomplete])),
 .markdown :global([data-markdown="a"][data-vael-task-link="true"]) {
   font-weight: 500;
 }
 
+.markdown :global([data-markdown="a"][href^="#vael-task="]:not([data-markdown-incomplete]):hover),
 .markdown :global([data-markdown="a"][data-vael-task-link="true"]:hover),
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-task-ref]:hover) {
   background: var(--accent-theme-soft);
@@ -342,9 +360,12 @@
 
 @media (prefers-reduced-motion: reduce) {
   .markdown :global([data-markdown][data-animated="true"]),
+  .markdown :global([data-streaming] :not(pre) > [data-markdown="code"]),
   .markdown :global([data-markdown="caret"][data-shape="circle"]::after),
+  .markdown :global([data-markdown="a"][href^="#vael-file="]),
   .markdown :global([data-markdown="a"][data-vael-file-link="true"]),
   .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]),
+  .markdown :global([data-markdown="a"][href^="#vael-task="]),
   .markdown :global([data-markdown="a"][data-vael-task-link="true"]),
   .markdown :global(:not(pre) > [data-markdown="code"][data-vael-task-ref]),
   .markdown :global(img[data-vael-image-path]),

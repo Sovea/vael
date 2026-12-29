@@ -1639,7 +1639,7 @@ export const RunTurn = memo(function RunTurn({
           )
         )}
 
-        {!isStreaming && (canSeekCounsel || assistantTextForCopy.length > 0) && (
+        {!isStreaming && (canSeekCounsel || assistantTextForCopy.length > 0) ? (
           <div className={styles.agentTurnFooter}>
             <div
               className={styles.agentTurnActions}
@@ -1672,6 +1672,11 @@ export const RunTurn = memo(function RunTurn({
               )}
             </div>
           </div>
+        ) : (
+          isStreaming &&
+          assistantTextForCopy.length > 0 && (
+            <div className={styles.agentTurnFooter} data-streaming-slot="true" aria-hidden="true" />
+          )
         )}
       </div>
 

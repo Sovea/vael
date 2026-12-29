@@ -92,7 +92,7 @@ import {
 } from "./support.js";
 
 /** Live stream ops are coalesced per run for this long before a `vael.runStream` broadcast. */
-const STREAM_COALESCE_MS = 50;
+const STREAM_COALESCE_MS = 28;
 /** Bounded per-run stream history retained in memory for incremental client resume. */
 const MAX_STREAM_HISTORY_MESSAGES = 256;
 const MAX_STREAM_HISTORY_CHARS = 256_000;

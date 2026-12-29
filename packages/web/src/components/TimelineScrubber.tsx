@@ -1,4 +1,5 @@
 import { useT } from "@vael/i18n/react";
+import { stripMarkdownToPlainText } from "@vael/shared";
 import { Loader2 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import * as m from "motion/react-m";
@@ -10,6 +11,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/timeline-scrubber.module.css";
 import ui from "../styles/ui.module.css";
 import { VAEL_SPRING_SNAPPY } from "../ui/index.js";
@@ -43,6 +45,18 @@ function getTickWidth(distance: number): number {
   if (distance === 2) return 14;
   if (distance === 3) return 11;
   return 9;
+}
+
+function ScrubberItemPreview({ item }: { item: TimelineScrubberItem }) {
+  const isActive = item.tone === "active";
+  const liveTranscript = useVaelStore((s) => (isActive ? s.liveTranscripts[item.id] : undefined));
+  const livePreview =
+    isActive && liveTranscript?.assistantText
+      ? stripMarkdownToPlainText(liveTranscript.assistantText, 180)
+      : "";
+  const text = livePreview || item.preview;
+  if (!text) return null;
+  return <div className={styles.previewBody}>{text}</div>;
 }
 
 export function TimelineScrubber({
@@ -465,9 +479,7 @@ export function TimelineScrubber({
               )}
             </div>
             <div className={styles.previewHeadline}>{hoverTarget.item.headline}</div>
-            {hoverTarget.item.preview && (
-              <div className={styles.previewBody}>{hoverTarget.item.preview}</div>
-            )}
+            <ScrubberItemPreview item={hoverTarget.item} />
           </m.div>
         )}
 

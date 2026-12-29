@@ -93,6 +93,7 @@ import {
 import {
   captureReadingAnchor,
   computeClientHeightScrollCompensation,
+  computeDampedFollowScrollTop,
   createElementTopAnchor,
   isLayoutClampScrollEvent,
   restoreReadingAnchor,
@@ -136,6 +137,74 @@ import { TimelineScrubber, type TimelineScrubberItem } from "./TimelineScrubber.
 
 const EMPTY_EVENTS: VaelEvent[] = [];
 const EMPTY_DECISIONS: DecisionRecord[] = [];
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+/**
+ * Isolated leaf subscription for the floating LiveFrontierPill so streaming
+ * `liveTranscripts` updates never re-render the parent `TaskDetailView`.
+ */
+function ActiveRunFrontierPill({
+  activeRun,
+  activeEvents,
+  mountEventCount,
+  hasPendingPermission,
+  hasPendingDecision,
+  onJumpToLive,
+}: {
+  activeRun: RunRecord;
+  activeEvents: VaelEvent[];
+  mountEventCount: number;
+  hasPendingPermission: boolean;
+  hasPendingDecision: boolean;
+  onJumpToLive: () => void;
+}) {
+  const { t } = useT();
+  const liveTranscript = useVaelStore((s) => s.liveTranscripts[activeRun.id]);
+
+  const frontier = useMemo(() => {
+    const transcript =
+      activeRun.transcript ??
+      liveTranscript ??
+      buildTranscriptFromEvents(activeEvents, activeRun.summary ?? undefined);
+    const activeBlocks = getTranscriptBlocks(transcript, activeRun.summary ?? undefined);
+    const startedEvent = activeEvents.find((ev) => ev.type === "run.started");
+    return deriveRunLiveState({
+      run: activeRun,
+      blocks: activeBlocks,
+      mountEventCount,
+      hasPendingPermission,
+      hasPendingDecision,
+      hasDeltaContext: startedEvent?.payload.hasDeltaContext === true,
+      t,
+    });
+  }, [
+    activeRun,
+    activeEvents,
+    liveTranscript,
+    mountEventCount,
+    hasPendingPermission,
+    hasPendingDecision,
+    t,
+  ]);
+
+  return (
+    <LiveFrontierPill
+      label={frontier.frontierLabel}
+      tone={frontier.tone === "blocked" ? "blocked" : "live"}
+      blockedReason={frontier.blockedReason}
+      startedAt={activeRun.startedAt}
+      createdAt={activeRun.createdAt}
+      paused={frontier.tone === "blocked"}
+      onClick={onJumpToLive}
+    />
+  );
+}
 
 import { DecisionCard } from "./task/DecisionCard.js";
 import { MountedRepoActions, MountedRepoChip } from "./task/MountedRepoActions.js";
@@ -186,7 +255,6 @@ export function TaskDetailView({
   const repos = useVaelStore((s) => s.repos);
   const tasks = useVaelStore((s) => s.tasks);
   const selectedTaskId = useVaelStore((s) => s.selectedTaskId);
-  const liveTranscripts = useVaelStore((s) => s.liveTranscripts);
   const targetRunId = useVaelStore((s) => s.targetRunId);
   const targetRunNonce = useVaelStore((s) => s.targetRunNonce);
   const clearTargetRunId = useVaelStore((s) => s.clearTargetRunId);
@@ -369,6 +437,8 @@ export function TaskDetailView({
   const programmaticScrollTimerRef = useRef<number | null>(null);
   const lastUserDownwardGestureAtRef = useRef(0);
   const followRafRef = useRef<number | null>(null);
+  const dampedFollowRafRef = useRef<number | null>(null);
+  const dampedFollowLastTsRef = useRef<number>(0);
   const visibleSyncRafRef = useRef<number | null>(null);
   const scrollToBottomRef = useRef<() => void>(() => {});
   const detailsToggleSuppressedUntilRef = useRef(0);
@@ -395,6 +465,9 @@ export function TaskDetailView({
       }
       if (followRafRef.current !== null) {
         window.cancelAnimationFrame(followRafRef.current);
+      }
+      if (dampedFollowRafRef.current !== null) {
+        window.cancelAnimationFrame(dampedFollowRafRef.current);
       }
       if (visibleSyncRafRef.current !== null) {
         window.cancelAnimationFrame(visibleSyncRafRef.current);
@@ -895,12 +968,7 @@ export function TaskDetailView({
         id: run.id,
         index: earlierCount + idx + 1,
         headline: formatScrubberHeadline(run, t),
-        preview: extractRunPreviewText(
-          run,
-          eventsByRun.get(run.id) ?? EMPTY_EVENTS,
-          liveTranscripts[run.id],
-          t,
-        ),
+        preview: extractRunPreviewText(run, eventsByRun.get(run.id) ?? EMPTY_EVENTS, undefined, t),
         metaLabel,
         tone: isEditingThis
           ? "decision"
@@ -944,7 +1012,6 @@ export function TaskDetailView({
     agentNameById,
     profileNameById,
     eventsByRun,
-    liveTranscripts,
     editingTurn,
     t,
   ]);
@@ -1656,6 +1723,10 @@ export function TaskDetailView({
       window.cancelAnimationFrame(followRafRef.current);
       followRafRef.current = null;
     }
+    if (dampedFollowRafRef.current !== null) {
+      window.cancelAnimationFrame(dampedFollowRafRef.current);
+      dampedFollowRafRef.current = null;
+    }
   }, []);
 
   const markProgrammaticScroll = useCallback(() => {
@@ -1670,12 +1741,42 @@ export function TaskDetailView({
   }, []);
 
   const snapToBottomSync = useCallback(() => {
+    cancelPendingFollowFrames();
     const el = timelineScrollRef.current;
     if (!el) return;
     markProgrammaticScroll();
     el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
     prevScrollTopRef.current = el.scrollTop;
     lastScrollHeightRef.current = el.scrollHeight;
+  }, [cancelPendingFollowFrames, markProgrammaticScroll]);
+
+  const scheduleDampedFollowToBottom = useCallback(() => {
+    if (dampedFollowRafRef.current !== null) return;
+    dampedFollowLastTsRef.current = performance.now();
+    const step = (now: number) => {
+      dampedFollowRafRef.current = null;
+      if (scrollModeRef.current !== "following_bottom") return;
+      const el = timelineScrollRef.current;
+      if (!el) return;
+      const dtMs = now - dampedFollowLastTsRef.current;
+      dampedFollowLastTsRef.current = now;
+      const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      const { nextScrollTop, settled } = computeDampedFollowScrollTop({
+        currentScrollTop: el.scrollTop,
+        targetScrollTop: targetTop,
+        dtMs,
+      });
+      if (Math.abs(nextScrollTop - el.scrollTop) > 0.25) {
+        markProgrammaticScroll();
+        el.scrollTop = nextScrollTop;
+        prevScrollTopRef.current = el.scrollTop;
+        lastScrollHeightRef.current = el.scrollHeight;
+      }
+      if (!settled && scrollModeRef.current === "following_bottom") {
+        dampedFollowRafRef.current = window.requestAnimationFrame(step);
+      }
+    };
+    dampedFollowRafRef.current = window.requestAnimationFrame(step);
   }, [markProgrammaticScroll]);
 
   const scrollToBottomImmediate = useCallback(() => {
@@ -2024,7 +2125,18 @@ export function TaskDetailView({
       if (scrollModeRef.current === "following_bottom") {
         const dist = getDistanceFromBottom();
         if (dist > 1) {
-          snapToBottomSync();
+          if (
+            !widthChanged &&
+            !clientHeightChanged &&
+            contentGrew &&
+            activeRunRef.current &&
+            !prefersReducedMotion() &&
+            dist <= 240
+          ) {
+            scheduleDampedFollowToBottom();
+          } else {
+            snapToBottomSync();
+          }
         }
         if (widthChanged) {
           scheduleSyncVisibleRunIds();
@@ -2076,7 +2188,13 @@ export function TaskDetailView({
         window.cancelAnimationFrame(viewportSyncRaf);
       }
     };
-  }, [getDistanceFromBottom, markProgrammaticScroll, scheduleSyncVisibleRunIds, snapToBottomSync]);
+  }, [
+    getDistanceFromBottom,
+    markProgrammaticScroll,
+    scheduleDampedFollowToBottom,
+    scheduleSyncVisibleRunIds,
+    snapToBottomSync,
+  ]);
 
   const handleTimelineScroll = useCallback(() => {
     const el = timelineScrollRef.current;
@@ -2750,38 +2868,6 @@ export function TaskDetailView({
       setDeleting(false);
     }
   }
-
-  const activeRunFrontier = useMemo(() => {
-    if (!activeRun) return null;
-    const activeEvents = eventsByRun.get(activeRun.id) ?? EMPTY_EVENTS;
-    const transcript =
-      activeRun.transcript ??
-      liveTranscripts[activeRun.id] ??
-      buildTranscriptFromEvents(activeEvents, activeRun.summary ?? undefined);
-    const activeBlocks = getTranscriptBlocks(transcript, activeRun.summary ?? undefined);
-    const startedEvent = activeEvents.find((ev) => ev.type === "run.started");
-    const hasPendingPermission = (pendingPermissionsByRunId.get(activeRun.id)?.length ?? 0) > 0;
-    const hasPendingDecision = (decisionsByRun.get(activeRun.id) ?? EMPTY_DECISIONS).some(
-      (d) => d.status === "pending",
-    );
-    return deriveRunLiveState({
-      run: activeRun,
-      blocks: activeBlocks,
-      mountEventCount: (mountEventsByRunId.get(activeRun.id) ?? EMPTY_EVENTS).length,
-      hasPendingPermission,
-      hasPendingDecision,
-      hasDeltaContext: startedEvent?.payload.hasDeltaContext === true,
-      t,
-    });
-  }, [
-    activeRun,
-    eventsByRun,
-    liveTranscripts,
-    pendingPermissionsByRunId,
-    decisionsByRun,
-    mountEventsByRunId,
-    t,
-  ]);
 
   const renderedRunIds = new Set(task.runs.map((r) => r.id));
   const knownRunIds = new Set([
@@ -4324,16 +4410,19 @@ export function TaskDetailView({
 
             <AnimatePresence>
               {showScrollToBottom &&
-                (activeRun && activeRunFrontier ? (
-                  <LiveFrontierPill
+                (activeRun ? (
+                  <ActiveRunFrontierPill
                     key="live-frontier-pill"
-                    label={activeRunFrontier.frontierLabel}
-                    tone={activeRunFrontier.tone === "blocked" ? "blocked" : "live"}
-                    blockedReason={activeRunFrontier.blockedReason}
-                    startedAt={activeRun.startedAt}
-                    createdAt={activeRun.createdAt}
-                    paused={activeRunFrontier.tone === "blocked"}
-                    onClick={() => enterFollowing()}
+                    activeRun={activeRun}
+                    activeEvents={eventsByRun.get(activeRun.id) ?? EMPTY_EVENTS}
+                    mountEventCount={(mountEventsByRunId.get(activeRun.id) ?? EMPTY_EVENTS).length}
+                    hasPendingPermission={
+                      (pendingPermissionsByRunId.get(activeRun.id)?.length ?? 0) > 0
+                    }
+                    hasPendingDecision={(decisionsByRun.get(activeRun.id) ?? EMPTY_DECISIONS).some(
+                      (d) => d.status === "pending",
+                    )}
+                    onJumpToLive={() => enterFollowing()}
                   />
                 ) : (
                   <div key="scroll-to-bottom-pill" className={styles.scrollToBottomAnchor}>

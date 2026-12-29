@@ -469,3 +469,49 @@ export function isLayoutClampScrollEvent(params: {
   }
   return false;
 }
+
+const DEFAULT_DAMPED_FOLLOW_LAMBDA = 16;
+const DEFAULT_DAMPED_SNAP_THRESHOLD_PX = 0.75;
+const DEFAULT_DAMPED_INSTANT_JUMP_PX = 240;
+const DAMPED_MAX_DT_MS = 48;
+
+/**
+ * Computes one frame of frame-rate-independent exponentially damped follow scrolling
+ * (`scrollTop += gap * (1 - exp(-lambda * dt))`) for smooth bottom-tracking while
+ * streaming prose grows line by line.
+ *
+ * - Small/moderate streaming growth (`<= instantJumpThresholdPx`): glides smoothly over ~80–110ms
+ *   at 60Hz, 90Hz, and 120Hz with identical physical response.
+ * - Large jumps (`> instantJumpThresholdPx`) or shrinking content (`gap <= 0`): snaps immediately
+ *   so fast bursts or step collapses never lag behind.
+ */
+export function computeDampedFollowScrollTop(params: {
+  currentScrollTop: number;
+  targetScrollTop: number;
+  dtMs: number;
+  lambda?: number;
+  snapThresholdPx?: number;
+  instantJumpThresholdPx?: number;
+}): { nextScrollTop: number; settled: boolean } {
+  const {
+    currentScrollTop,
+    targetScrollTop,
+    dtMs,
+    lambda = DEFAULT_DAMPED_FOLLOW_LAMBDA,
+    snapThresholdPx = DEFAULT_DAMPED_SNAP_THRESHOLD_PX,
+    instantJumpThresholdPx = DEFAULT_DAMPED_INSTANT_JUMP_PX,
+  } = params;
+
+  const gap = targetScrollTop - currentScrollTop;
+  if (gap <= snapThresholdPx || gap > instantJumpThresholdPx) {
+    return { nextScrollTop: targetScrollTop, settled: true };
+  }
+
+  const clampedDtSec = Math.min(DAMPED_MAX_DT_MS, Math.max(4, dtMs)) / 1000;
+  const alpha = 1 - Math.exp(-lambda * clampedDtSec);
+  const nextScrollTop = currentScrollTop + gap * alpha;
+  if (targetScrollTop - nextScrollTop <= snapThresholdPx) {
+    return { nextScrollTop: targetScrollTop, settled: true };
+  }
+  return { nextScrollTop, settled: false };
+}
