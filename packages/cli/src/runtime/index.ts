@@ -94,7 +94,13 @@ export {
   type NodeServerHealthPayload,
   type ReadinessEvaluation,
 } from "./health.js";
-export { viewManagedLogs } from "./logs.js";
+export {
+  formatLogLine,
+  matchesLogFilter,
+  parseLogLevelThreshold,
+  readTailLinesFromFile,
+  viewManagedLogs,
+} from "./logs.js";
 export * from "./types.js";
 
 const MANAGED_BACKENDS: readonly ServiceBackend[] = [

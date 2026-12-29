@@ -69,6 +69,7 @@ import {
   type TerminalSessionRecord,
   VaelError,
 } from "@vael/shared";
+import type { Logger } from "pino";
 import type { WebSocket } from "ws";
 
 /**
@@ -78,6 +79,7 @@ import type { WebSocket } from "ws";
 export class RemoteWsNodeExecutor implements NodeExecutor {
   readonly descriptor: NodeDescriptor;
   private readonly ws: WebSocket;
+  private readonly logger?: Logger;
   private rpcSeq = 1;
   private readonly pending = new Map<
     number,
@@ -104,9 +106,10 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
   private readonly authStateListeners = new Map<string, (state: AuthSessionState) => void>();
   private readonly terminalEventListeners = new Set<NodeTerminalEventListener>();
 
-  constructor(descriptor: NodeDescriptor, ws: WebSocket) {
+  constructor(descriptor: NodeDescriptor, ws: WebSocket, logger?: Logger) {
     this.descriptor = { ...descriptor, transport: "ws" };
     this.ws = ws;
+    this.logger = logger;
   }
 
   handleRpcResponse(id: number, result: unknown, error?: { message?: string }): void {
@@ -209,6 +212,7 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     }
 
     const id = this.rpcSeq++;
+    const startedAt = Date.now();
     const progressAgentId = options?.progressAgentId;
 
     const cleanupProgressLink = () => {
@@ -227,6 +231,11 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
         const timer = setTimeout(() => {
           this.pending.delete(id);
           cleanupProgressLink();
+          const durationMs = Date.now() - startedAt;
+          this.logger?.warn(
+            { nodeId: this.descriptor.id, method, durationMs, timeoutMs },
+            "Remote node RPC timed out",
+          );
           reject(
             new VaelError(
               "INTERNAL_ERROR",
@@ -241,10 +250,27 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
       const entry = {
         resolve: (val: unknown) => {
           cleanupProgressLink();
+          const durationMs = Date.now() - startedAt;
+          if (durationMs >= 1_000) {
+            this.logger?.warn(
+              { nodeId: this.descriptor.id, method, durationMs },
+              "Slow remote node RPC",
+            );
+          } else {
+            this.logger?.debug(
+              { nodeId: this.descriptor.id, method, durationMs },
+              "Remote node RPC completed",
+            );
+          }
           resolve(val as T);
         },
         reject: (err: Error) => {
           cleanupProgressLink();
+          const durationMs = Date.now() - startedAt;
+          this.logger?.warn(
+            { nodeId: this.descriptor.id, method, durationMs, err: err.message },
+            "Remote node RPC failed",
+          );
           reject(err);
         },
         timer: armTimer(),

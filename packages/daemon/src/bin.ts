@@ -2,13 +2,15 @@
 import os from "node:os";
 import path from "node:path";
 import {
+  createVaelLogger,
   extractDataDirFromArgv,
+  installProcessErrorLogging,
   type LocalControlServerHandle,
   loadDataDirEnvFileSync,
+  setGitCommandLogger,
   startLocalControlServer,
 } from "@vael/node";
 import { BRAND, readBrandEnv } from "@vael/shared";
-import pino from "pino";
 import { VaelControlPlane } from "./control-plane.js";
 import {
   readDaemonConfig,
@@ -121,16 +123,13 @@ async function main() {
     caPath: cli.tlsCaPath ?? persisted?.tlsCaPath,
   });
 
-  const loggerOptions = {
+  const logger = createVaelLogger({
     name: BRAND.daemonBin,
     level: readBrandEnv("LOG_LEVEL") ?? "info",
-  };
-  const logger = cli.logFile
-    ? pino(
-        loggerOptions,
-        pino.destination({ dest: path.resolve(cli.logFile), append: true, mkdir: true }),
-      )
-    : pino(loggerOptions);
+    logFile: cli.logFile,
+  });
+  installProcessErrorLogging(logger, BRAND.daemonBin);
+  setGitCommandLogger(logger.child({ component: "git" }));
 
   const auth = await resolveDaemonAuthToken({
     host,

@@ -495,15 +495,36 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
     .description(t("cli.cmd.daemon.logs.description"))
     .option("-n, --lines <n>", "Number of trailing lines to print", "80")
     .option("-f, --follow", "Stream log output continuously", false)
+    .option("--pretty", "Format JSON log lines for human reading (default on TTY)")
+    .option("--raw", "Print raw NDJSON log lines without formatting", false)
+    .option("--level <level>", "Filter by minimum log level (trace|debug|info|warn|error|fatal)")
+    .option("--grep <text>", "Filter log lines containing text (case-insensitive)")
     .option(
       "--data-dir <dir>",
       "Data directory",
       readBrandEnv("DATA_DIR") ?? DEFAULT_DAEMON_DATA_DIR,
     )
-    .action(async (opts: { lines: string; follow: boolean; dataDir: string }) => {
-      const spec = buildDaemonServiceSpec(opts.dataDir);
-      await viewManagedLogs(spec, { lines: Number(opts.lines) || 80, follow: opts.follow });
-    });
+    .action(
+      async (opts: {
+        lines: string;
+        follow: boolean;
+        pretty?: boolean;
+        raw?: boolean;
+        level?: string;
+        grep?: string;
+        dataDir: string;
+      }) => {
+        const spec = buildDaemonServiceSpec(opts.dataDir);
+        await viewManagedLogs(spec, {
+          lines: Number(opts.lines) || 80,
+          follow: opts.follow,
+          pretty: opts.pretty,
+          raw: opts.raw,
+          level: opts.level,
+          grep: opts.grep,
+        });
+      },
+    );
 
   daemonCmd
     .command("token")

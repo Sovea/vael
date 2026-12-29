@@ -270,6 +270,31 @@ export class VaelServer {
     // Async br/gzip compression for compressible JSON and text responses.
     app.use("*", httpCompressionMiddleware());
 
+    // Local structured request timing observer (zero telemetry): logs slow (>=1s) or 5xx
+    // API requests at warn/error level while keeping fast requests quiet at debug level.
+    app.use("/api/*", async (c, next) => {
+      const startedAt = Date.now();
+      await next();
+      const durationMs = Date.now() - startedAt;
+      const status = c.res.status;
+      if (status >= 500) {
+        server.controlPlane.logger.error(
+          { method: c.req.method, path: c.req.path, status, durationMs },
+          "HTTP request failed",
+        );
+      } else if (durationMs >= 1_000) {
+        server.controlPlane.logger.warn(
+          { method: c.req.method, path: c.req.path, status, durationMs },
+          "Slow HTTP request",
+        );
+      } else {
+        server.controlPlane.logger.debug(
+          { method: c.req.method, path: c.req.path, status, durationMs },
+          "HTTP request",
+        );
+      }
+    });
+
     // User/Client API auth (MCP endpoints use their own run-scoped token; /api/auth/status is
     // an unauthenticated probe returning only booleans so browsers can render the Auth Gate;
     // /api/nodes/pair-exchange authenticates via a single-use Hub pairing code;
@@ -1184,7 +1209,11 @@ export class VaelServer {
 
           const draining = Boolean(p.draining);
           const activeRuns = Array.isArray(p.activeRuns) ? p.activeRuns : [];
-          remoteExecutor = new RemoteWsNodeExecutor(mergedDescriptor, ws);
+          remoteExecutor = new RemoteWsNodeExecutor(
+            mergedDescriptor,
+            ws,
+            this.controlPlane.logger.child({ component: "remote-node" }),
+          );
           const prevWs = this.wsNodeById.get(mergedDescriptor.id);
           this.wsNodeById.set(mergedDescriptor.id, ws);
           if (prevWs && prevWs !== ws) {

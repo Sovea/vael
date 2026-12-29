@@ -1,8 +1,24 @@
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { type DefaultBaseStrategy, type RepoRefEntry, VaelError } from "@vael/shared";
+import type { Logger } from "pino";
 
 const execFileAsync = promisify(execFile);
+const SLOW_GIT_WARN_MS = 1_000;
+
+let gitCommandLogger: Logger | null = null;
+
+/** Registers a local logger for slow/failed Git commands (zero telemetry). */
+export function setGitCommandLogger(logger: Logger | null): void {
+  gitCommandLogger = logger;
+}
+
+function sanitizeGitArgsForLog(args: readonly string[]): string[] {
+  return args.map((arg) =>
+    // Scrub embedded credentials in clone/fetch URLs like https://user:token@host/repo.git
+    arg.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/@\s]+)@/gi, "$1[REDACTED]@"),
+  );
+}
 
 export interface GitExecResult {
   stdout: string;
@@ -29,9 +45,15 @@ export async function execGitRaw(args: string[], cwd: string): Promise<GitExecRe
 async function runGit(
   args: string[],
   cwd: string,
-  options: { timeoutMs: number; extraEnv?: Record<string, string>; trim: boolean },
+  options: {
+    timeoutMs: number;
+    extraEnv?: Record<string, string>;
+    trim: boolean;
+    quietError?: boolean;
+  },
 ): Promise<GitExecResult> {
   const { timeoutMs, extraEnv } = options;
+  const startedAt = Date.now();
   try {
     const { stdout, stderr } = await execFileAsync("git", args, {
       cwd,
@@ -43,10 +65,36 @@ async function runGit(
         ...extraEnv,
       },
     });
+    const durationMs = Date.now() - startedAt;
+    if (gitCommandLogger && durationMs >= SLOW_GIT_WARN_MS) {
+      gitCommandLogger.warn(
+        { args: sanitizeGitArgsForLog(args), cwd, durationMs },
+        "Slow git command",
+      );
+    }
     return { stdout: options.trim ? stdout.trim() : stdout, stderr: stderr.trim() };
   } catch (err) {
-    const e = err as Error & { stderr?: string; stdout?: string; code?: number | string };
+    const durationMs = Date.now() - startedAt;
+    const e = err as Error & {
+      stderr?: string;
+      stdout?: string;
+      code?: number | string;
+      killed?: boolean;
+    };
     const stderr = (e.stderr ?? "").trim();
+    if (gitCommandLogger && (!options.quietError || e.killed || durationMs >= SLOW_GIT_WARN_MS)) {
+      gitCommandLogger.warn(
+        {
+          args: sanitizeGitArgsForLog(args),
+          cwd,
+          durationMs,
+          exitCode: e.code,
+          timedOut: Boolean(e.killed),
+          stderr: stderr.slice(0, 300),
+        },
+        e.killed ? "Git command timed out" : "Git command failed",
+      );
+    }
     throw new VaelError(
       "GIT_ERROR",
       `git ${args.join(" ")} failed in ${cwd}: ${stderr || e.message}`,
@@ -61,7 +109,7 @@ export async function tryExecGit(
   timeoutMs = 15_000,
 ): Promise<GitExecResult | null> {
   try {
-    return await execGit(args, cwd, timeoutMs);
+    return await runGit(args, cwd, { timeoutMs, trim: true, quietError: true });
   } catch {
     return null;
   }

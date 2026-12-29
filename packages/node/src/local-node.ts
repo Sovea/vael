@@ -72,6 +72,7 @@ import {
   VaelError,
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
+import type { Logger } from "pino";
 import { materializeRunAttachments } from "./attachments.js";
 import {
   captureWorkspaceCheckpoint,
@@ -116,6 +117,7 @@ export interface LocalNodeOptions {
   capabilities?: string[];
   updateStrategy?: UpdateStrategy;
   onSelfUpdate?: (input: NodeSelfUpdateRequest) => Promise<NodeSelfUpdateResult>;
+  logger?: Logger;
 }
 
 export class LocalInProcessNode implements NodeExecutor {
@@ -169,7 +171,9 @@ export class LocalInProcessNode implements NodeExecutor {
       updateStrategy,
       detectedSystemProxy: detectSystemProxyFromEnv(process.env).displayUrl,
     };
-    this.worktreeManager = new WorktreeManager(options.dataDir);
+    this.worktreeManager = new WorktreeManager(options.dataDir, {
+      logger: options.logger?.child({ component: "worktree" }),
+    });
     this.terminalManager = new TerminalManager({
       nodeId: this.descriptor.id,
       getTaskDir: (taskId) => this.worktreeManager.getTaskDir(taskId),

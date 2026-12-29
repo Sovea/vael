@@ -38,6 +38,7 @@ import {
   VaelError,
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
+import type { Logger } from "pino";
 
 import {
   execGit,
@@ -281,16 +282,34 @@ function readWorktreeStatus(worktreePath: string) {
 export class WorktreeManager {
   private readonly repoLock = new KeyedAsyncLock();
   private readonly workspaceLock = new KeyedAsyncLock();
+  private readonly logger?: Logger;
   readonly dataDir: string;
   readonly tasksDir: string;
   readonly repoPoolDir: string;
   readonly trashReaper: TrashReaper;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, options?: { logger?: Logger }) {
     this.dataDir = path.resolve(dataDir);
     this.tasksDir = path.join(this.dataDir, "tasks");
     this.repoPoolDir = path.join(this.dataDir, "repo-pool");
-    this.trashReaper = new TrashReaper(this.dataDir);
+    this.logger = options?.logger;
+    this.trashReaper = new TrashReaper(this.dataDir, {
+      onReaped: ({ trashPath, durationMs, error }) => {
+        if (error) {
+          this.logger?.warn(
+            { trashPath, durationMs, err: error },
+            "TrashReaper failed to remove entry",
+          );
+        } else if (durationMs >= 5_000) {
+          this.logger?.info(
+            { trashPath, durationMs },
+            "TrashReaper completed large background removal",
+          );
+        } else {
+          this.logger?.debug({ trashPath, durationMs }, "TrashReaper removed entry");
+        }
+      },
+    });
     void this.trashReaper.sweepStaleTrash();
   }
 
@@ -361,6 +380,9 @@ export class WorktreeManager {
   }
 
   async mountRepo(input: NodeMountRepoRequest): Promise<NodeMountRepoResult> {
+    const mountStartedAt = Date.now();
+    let fetchMs = 0;
+    let checkoutMs = 0;
     const { workspaceDir, envFilePath } = await this.ensureTaskWorkspaceFiles({
       taskId: input.taskId,
       specMd: input.specMd,
@@ -441,12 +463,16 @@ export class WorktreeManager {
           input.barePath ?? path.join(this.repoPoolDir, `${input.repoSlug}.git`);
         barePath = resolvedBarePath;
         if (!(await pathExists(resolvedBarePath))) {
+          const cloneStart = Date.now();
           await execGit(["clone", "--bare", input.remoteUrl, resolvedBarePath], this.repoPoolDir);
+          fetchMs += Date.now() - cloneStart;
         } else if (input.fetchRemote) {
+          const fetchStart = Date.now();
           const fetchRes = await tryFetchRemoteBestEffort(resolvedBarePath, {
             isBare: true,
             targetRef: targetFetchRef,
           });
+          fetchMs += Date.now() - fetchStart;
           fetchWarning = fetchRes.warning;
         }
         sourceGitDir = resolvedBarePath;
@@ -460,10 +486,12 @@ export class WorktreeManager {
         (input.baseStrategy === "remote_default" || Boolean(input.baseRef?.trim()));
 
       if (needsRemoteFetchForLocal) {
+        const fetchStart = Date.now();
         const fetchRes = await tryFetchRemoteBestEffort(sourceGitDir, {
           isBare: false,
           targetRef: targetFetchRef,
         });
+        fetchMs += Date.now() - fetchStart;
         fetchWarning = fetchRes.warning;
       }
 
@@ -483,6 +511,7 @@ export class WorktreeManager {
       );
 
       let branchName: string;
+      const checkoutStart = Date.now();
       if (input.existingBranchName) {
         const exists = await hasGitRef(sourceGitDir, `refs/heads/${input.existingBranchName}`);
         if (!exists) {
@@ -519,6 +548,7 @@ export class WorktreeManager {
           sourceGitDir,
         );
       }
+      checkoutMs = Date.now() - checkoutStart;
 
       const headShaRes = await tryExecGit(["rev-parse", "--short", "HEAD"], worktreePath);
       const headSha = headShaRes?.stdout || null;
@@ -535,6 +565,7 @@ export class WorktreeManager {
     });
 
     // Copy configured untracked local env files outside repoLock so concurrent mounts don't wait.
+    const envCopyStart = Date.now();
     if (gitMountOutcome.copyEnvFiles && input.localPath && input.envCopyPatterns.length > 0) {
       await Promise.all(
         input.envCopyPatterns.map(async (relFile) => {
@@ -549,7 +580,9 @@ export class WorktreeManager {
         }),
       );
     }
+    const envCopyMs = Date.now() - envCopyStart;
 
+    const projectStart = Date.now();
     const projected = await this.workspaceLock.withLock(input.taskId, () =>
       projectWorkspaceContext({
         taskId: input.taskId,
@@ -569,7 +602,24 @@ export class WorktreeManager {
         },
       }),
     );
+    const projectMs = Date.now() - projectStart;
     const currentRepoDiscovery = projected.repos.find((r) => r.repoSlug === input.mountSlug);
+
+    this.logger?.info(
+      {
+        taskId: input.taskId,
+        repoSlug: input.repoSlug,
+        mountSlug: input.mountSlug,
+        mountMode: gitMountOutcome.resolvedMode,
+        totalMs: Date.now() - mountStartedAt,
+        fetchMs,
+        checkoutMs,
+        envCopyMs,
+        projectMs,
+        ...(gitMountOutcome.fetchWarning ? { fetchWarning: gitMountOutcome.fetchWarning } : {}),
+      },
+      "Mounted repository",
+    );
 
     return {
       worktreePath,
@@ -809,33 +859,70 @@ export class WorktreeManager {
   }
 
   async unmountRepo(input: NodeUnmountRepoRequest): Promise<void> {
+    const startedAt = Date.now();
     return this.repoLock.withLock(input.repoId, async () => {
       const mountSlug = path.basename(input.worktreePath);
       const workspaceDir = this.getWorkspaceDir(input.taskId);
       if (input.mountMode === "direct") {
         await this.safeUnlinkDirectMount(input.worktreePath);
         await removeTrackedDirectMount(workspaceDir, mountSlug);
+        this.logger?.info(
+          {
+            taskId: input.taskId,
+            repoId: input.repoId,
+            mountSlug,
+            mountMode: "direct",
+            totalMs: Date.now() - startedAt,
+          },
+          "Unmounted repository",
+        );
         return;
       }
       const existing = await lstatOrNull(input.worktreePath);
       if (existing?.isSymbolicLink()) {
         await this.safeUnlinkDirectMount(input.worktreePath);
         await removeTrackedDirectMount(workspaceDir, mountSlug);
+        this.logger?.info(
+          {
+            taskId: input.taskId,
+            repoId: input.repoId,
+            mountSlug,
+            mountMode: "direct",
+            totalMs: Date.now() - startedAt,
+          },
+          "Unmounted repository",
+        );
         return;
       }
       // Atomically move worktree into `<dataDir>/.trash/` (~1ms) so `git worktree prune`
       // immediately releases `.git/worktrees/*` and branch locks without waiting on slow `rm -rf`.
-      await this.trashReaper.moveToTrash(input.worktreePath, `unmount-${mountSlug}`);
+      const trashRes = await this.trashReaper.moveToTrash(
+        input.worktreePath,
+        `unmount-${mountSlug}`,
+      );
       if (await pathExists(input.sourceGitDir)) {
         await tryExecGit(["worktree", "prune"], input.sourceGitDir);
         if (input.deleteBranch && input.branchName) {
           await tryExecGit(["branch", "-D", input.branchName], input.sourceGitDir);
         }
       }
+      this.logger?.info(
+        {
+          taskId: input.taskId,
+          repoId: input.repoId,
+          mountSlug,
+          mountMode: "worktree",
+          deleteBranch: Boolean(input.deleteBranch),
+          trashStrategy: trashRes.strategy,
+          totalMs: Date.now() - startedAt,
+        },
+        "Unmounted repository",
+      );
     });
   }
 
   async cleanupTask(input: NodeCleanupTaskRequest): Promise<NodeCleanupTaskResult> {
+    const cleanupStartedAt = Date.now();
     const killedPgids: number[] = [];
     for (const pgid of input.pgids) {
       const killed = await terminateProcessGroup(pgid);
@@ -955,6 +1042,23 @@ export class WorktreeManager {
         this.trashReaper.moveToTrash(tmpDir, `tmp-${shortTaskId(input.taskId)}`),
       ]);
     }
+
+    this.logger?.info(
+      {
+        taskId: input.taskId,
+        mode: input.mode,
+        force: Boolean(input.force),
+        removeTaskDir: Boolean(input.removeTaskDir),
+        mountCount: input.mounts.length,
+        statusCheckSkipped: skipRedundantDirtyCheck,
+        removedWorktrees: removedWorktrees.length,
+        deletedBranches: deletedBranches.length,
+        preservedBranches: preservedBranches.length,
+        pendingTrashCount: this.trashReaper.getPendingCount(),
+        totalMs: Date.now() - cleanupStartedAt,
+      },
+      "Cleaned up task workspace",
+    );
 
     return {
       killedPgids,

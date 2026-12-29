@@ -2189,6 +2189,7 @@ export class TaskService extends ControlPlaneService {
   // --- Close & Burn-After-Use GC ---
 
   async closeTask(taskId: string, input: CloseTaskInput): Promise<TaskDetail> {
+    const closeStartedAt = Date.now();
     return this.ctx.withTaskLock(taskId, async () => {
       const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
       if (!task) {
@@ -2200,6 +2201,8 @@ export class TaskService extends ControlPlaneService {
 
       // Guard against silently discarding uncommitted worktree edits when completing a task.
       // Direct local mounts point to the user's own checkout and are never scanned or deleted on close.
+      const dirtyCheckStartedAt = Date.now();
+      let dirtyCheckMs = 0;
       let verifiedCleanAt: number | undefined;
       if (input.mode === "completed" && !input.force) {
         const mountedWorktrees = this.ctx.db
@@ -2279,6 +2282,7 @@ export class TaskService extends ControlPlaneService {
         if (mountedWorktrees.length > 0) {
           verifiedCleanAt = Date.now();
         }
+        dirtyCheckMs = Date.now() - dirtyCheckStartedAt;
       }
 
       // Cancel any in-flight runs in parallel first
@@ -2461,8 +2465,22 @@ export class TaskService extends ControlPlaneService {
 
       // Flush each node's task-scoped outbox lane in parallel so unrelated tasks on the same node
       // never head-of-line block archiving, and callers see consistent unmounted/port-released state.
+      const flushStartedAt = Date.now();
       await Promise.all(
         cleanupNodeIds.map((nodeId) => this.services.outbox.flushNodeOutbox(nodeId, { taskId })),
+      );
+      const flushMs = Date.now() - flushStartedAt;
+      this.ctx.logger.info(
+        {
+          taskId,
+          mode: input.mode,
+          force: Boolean(input.force),
+          cleanupNodeCount: cleanupNodeIds.length,
+          dirtyCheckMs,
+          flushMs,
+          totalMs: Date.now() - closeStartedAt,
+        },
+        "Closed task",
       );
       return this.getTask(taskId);
     });
@@ -2473,6 +2491,7 @@ export class TaskService extends ControlPlaneService {
     restoredMounts: ReopenTaskRestoredMount[];
     skippedMounts: ReopenTaskSkippedMount[];
   }> {
+    const reopenStartedAt = Date.now();
     return this.ctx.withTaskLock(taskId, async () => {
       const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
       if (!task) {
@@ -2710,6 +2729,16 @@ export class TaskService extends ControlPlaneService {
           skippedMounts.push(outcome.mount);
         }
       }
+
+      this.ctx.logger.info(
+        {
+          taskId,
+          restoredCount: restoredMounts.length,
+          skippedCount: skippedMounts.length,
+          totalMs: Date.now() - reopenStartedAt,
+        },
+        "Reopened task",
+      );
 
       return {
         task: this.getTask(taskId),

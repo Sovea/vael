@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { createSyncTranslator } from "@vael/i18n/sync";
+import { DEFAULT_LOG_REDACT_PATHS } from "@vael/node";
 import type {
   ColdToolPayloadsMap,
   HubDrainStatus,
@@ -108,6 +109,10 @@ export class ControlPlaneContext {
       pino({
         name: BRAND.daemonBin,
         level: readBrandEnv("LOG_LEVEL") ?? "silent",
+        redact: {
+          paths: [...DEFAULT_LOG_REDACT_PATHS],
+          censor: "[REDACTED]",
+        },
       });
     this.uow = new UnitOfWork(this.sqlite, {
       logger: this.logger,

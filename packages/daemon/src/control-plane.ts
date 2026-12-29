@@ -240,6 +240,7 @@ export class VaelControlPlane {
           nodeId: resolvedLocalNodeId,
           dataDir: this.dataDir,
           enableMockAgent: options.enableMockAgent,
+          logger: this.ctx.logger.child({ component: "local-node" }),
         });
       }
       this.ctx.enableMockAgent =

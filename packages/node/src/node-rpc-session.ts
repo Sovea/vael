@@ -48,6 +48,7 @@ import {
   type RespondPermissionInput,
   VaelError,
 } from "@vael/shared";
+import type { Logger } from "pino";
 import WebSocket from "ws";
 import { LocalInProcessNode, type LocalNodeOptions } from "./local-node.js";
 import {
@@ -112,6 +113,7 @@ export class NodeRpcSession {
   private readonly keepProcessAlive: boolean;
   private readonly mcpBinPath: string;
   private readonly dataDir: string;
+  private readonly logger?: Logger;
   private readonly onDrainComplete?: (info: NodeDrainCompleteInfo) => void;
   private readonly customSelfUpdateHandler?: (input: {
     targetVersion: string;
@@ -156,6 +158,7 @@ export class NodeRpcSession {
       ...this.localNode.descriptor,
       transport: "ws",
     };
+    this.logger = options.logger?.child({ component: "rpc-session" });
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.hubLivenessTimeoutMs = options.hubLivenessTimeoutMs ?? this.heartbeatIntervalMs * 3;
     this.hubRequestTimeoutMs = options.hubRequestTimeoutMs ?? DEFAULT_HUB_REQUEST_TIMEOUT_MS;
@@ -823,8 +826,15 @@ export class NodeRpcSession {
     if (!reqResult.success) return;
     const req = reqResult.data;
 
+    const rpcStartedAt = Date.now();
     try {
       const result = await this.dispatchHubCommand(req.method, req.params);
+      const durationMs = Date.now() - rpcStartedAt;
+      if (durationMs >= 1_000) {
+        this.logger?.warn({ method: req.method, durationMs }, "Slow incoming node RPC");
+      } else {
+        this.logger?.debug({ method: req.method, durationMs }, "Handled incoming node RPC");
+      }
       const resp: JsonRpcSuccessResponse = {
         jsonrpc: "2.0",
         id: req.id,
@@ -832,12 +842,18 @@ export class NodeRpcSession {
       };
       this.ws?.send(JSON.stringify(resp));
     } catch (err) {
+      const durationMs = Date.now() - rpcStartedAt;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.logger?.warn(
+        { method: req.method, durationMs, err: errMsg },
+        "Incoming node RPC failed",
+      );
       const resp: JsonRpcErrorResponse = {
         jsonrpc: "2.0",
         id: req.id,
         error: isVaelError(err)
           ? { code: err.rpcCode, message: err.message, data: err.toJSON() }
-          : { code: -32603, message: err instanceof Error ? err.message : String(err) },
+          : { code: -32603, message: errMsg },
       };
       this.ws?.send(JSON.stringify(resp));
     }

@@ -10,8 +10,9 @@ import {
   sanitizeCustomHttpHeaders,
   VaelError,
 } from "@vael/shared";
-import pino from "pino";
+import type { Logger } from "pino";
 import { type LocalControlServerHandle, startLocalControlServer } from "./control-ipc.js";
+import { setGitCommandLogger } from "./git.js";
 import { resolveOrCreateMachineIdentitySync } from "./machine-identity.js";
 import {
   type NodeRuntimeMode,
@@ -21,7 +22,12 @@ import {
   writeNodePidFile,
 } from "./node-runtime.js";
 import { VaelNodeServer } from "./node-server.js";
-import { extractDataDirFromArgv, loadDataDirEnvFileSync } from "./platform/env-file.js";
+import {
+  createVaelLogger,
+  extractDataDirFromArgv,
+  installProcessErrorLogging,
+  loadDataDirEnvFileSync,
+} from "./platform/index.js";
 import { VaelNodeWsClient } from "./remote-client.js";
 
 interface NodeCliOptions {
@@ -158,7 +164,7 @@ function sleep(ms: number): Promise<void> {
 async function runServeMode(
   cli: NodeCliOptions,
   persisted: Awaited<ReturnType<typeof readNodeConfig>>,
-  logger: pino.Logger,
+  logger: Logger,
 ): Promise<void> {
   const resolvedName = cli.name ?? persisted?.name ?? os.hostname();
   const resolvedNodeId =
@@ -186,6 +192,7 @@ async function runServeMode(
     controlToken: persisted?.controlToken,
     enableMockAgent: cli.enableMockAgent,
     keepProcessAlive: true,
+    logger,
     onPaired: async (pairing) => {
       await writeNodeConfig(cli.dataDir, {
         mode: "serve",
@@ -337,16 +344,13 @@ async function main(): Promise<void> {
 
   const cli = parseArgs(rawArgv);
   const persisted = await readNodeConfig(cli.dataDir);
-  const loggerOptions = {
+  const logger = createVaelLogger({
     name: BRAND.nodeBin,
     level: readBrandEnv("LOG_LEVEL") ?? "info",
-  };
-  const logger = cli.logFile
-    ? pino(
-        loggerOptions,
-        pino.destination({ dest: path.resolve(cli.logFile), append: true, mkdir: true }),
-      )
-    : pino(loggerOptions);
+    logFile: cli.logFile,
+  });
+  installProcessErrorLogging(logger, BRAND.nodeBin);
+  setGitCommandLogger(logger.child({ component: "git" }));
 
   const effectiveMode: NodeRuntimeMode = cli.mode ?? persisted?.mode ?? "join";
   if (effectiveMode === "serve") {
@@ -396,6 +400,7 @@ async function main(): Promise<void> {
     enableMockAgent: cli.enableMockAgent,
     autoReconnect: true,
     keepProcessAlive: true,
+    logger,
     onDrainComplete: ({ restartOnExit }) => {
       // Exit code 75 (EX_TEMPFAIL) signals OS supervisors configured with Restart=on-failure
       // (systemd) or KeepAlive.SuccessfulExit=false (launchd) to immediately start the updated node.
