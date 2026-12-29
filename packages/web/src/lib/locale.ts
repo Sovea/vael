@@ -1,6 +1,5 @@
 import {
   createTranslator,
-  enMessages,
   getLocaleDirection,
   isLocalePreference,
   LOCALE_BOOT_CACHE_KEY,
@@ -11,6 +10,7 @@ import {
   type RuntimeLocale,
   resolveLocale,
 } from "@vael/i18n";
+import { webEnMessages } from "@vael/i18n/web";
 import { BRAND } from "@vael/shared";
 import { getHostBridge } from "../host/index.js";
 
@@ -82,7 +82,7 @@ export function resolveBrowserLocale(
 
 export function applyResolvedLocale(
   locale: RuntimeLocale,
-  messages: MessageCatalog = enMessages,
+  messages: MessageCatalog = webEnMessages,
   storage?: Pick<Storage, "setItem"> | null,
 ): void {
   const dir = getLocaleDirection(locale);
@@ -101,7 +101,7 @@ export function applyResolvedLocale(
       const tr = createTranslator({
         locale,
         messages,
-        fallbackMessages: enMessages,
+        fallbackMessages: webEnMessages,
         brand: BRAND,
       });
       store.setItem(

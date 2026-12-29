@@ -1,13 +1,15 @@
 import {
-  enMessages,
-  getCachedLocaleCatalog,
   getLocaleDirection,
   isLocalePreference,
-  loadLocaleCatalog,
   type MessageCatalog,
   PSEUDO_LOCALE,
   resolveLocale,
 } from "@vael/i18n";
+import {
+  desktopRendererEnMessages,
+  getCachedDesktopRendererLocaleCatalog,
+  loadDesktopRendererLocaleCatalog,
+} from "@vael/i18n/desktop-renderer";
 import { I18nProvider } from "@vael/i18n/react";
 import { type ReactNode, StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -28,20 +30,20 @@ function DesktopI18nRoot({ children }: { readonly children: ReactNode }) {
   const pref = isLocalePreference(prefs.locale) ? prefs.locale : "system";
   const resolved = resolveLocale(pref, getNavigatorLocales());
   const [messages, setMessages] = useState<MessageCatalog>(
-    () => getCachedLocaleCatalog(resolved) ?? enMessages,
+    () => getCachedDesktopRendererLocaleCatalog(resolved) ?? desktopRendererEnMessages,
   );
 
   useEffect(() => {
     const root = document.documentElement;
     root.lang = resolved === PSEUDO_LOCALE ? "en" : resolved;
     root.dir = getLocaleDirection(resolved);
-    const cached = getCachedLocaleCatalog(resolved);
+    const cached = getCachedDesktopRendererLocaleCatalog(resolved);
     if (cached) {
       setMessages(cached);
       return;
     }
     let active = true;
-    void loadLocaleCatalog(resolved).then((loaded) => {
+    void loadDesktopRendererLocaleCatalog(resolved).then((loaded) => {
       if (active) setMessages(loaded);
     });
     return () => {
@@ -50,7 +52,11 @@ function DesktopI18nRoot({ children }: { readonly children: ReactNode }) {
   }, [resolved]);
 
   return (
-    <I18nProvider locale={resolved} messages={messages}>
+    <I18nProvider
+      locale={resolved}
+      messages={messages}
+      fallbackMessages={desktopRendererEnMessages}
+    >
       {children}
     </I18nProvider>
   );

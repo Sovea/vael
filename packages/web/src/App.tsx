@@ -1,4 +1,8 @@
-import { getLocalizedAttentionLabels, isLocalePreference } from "@vael/i18n";
+import {
+  formatLocalizedAttentionWhyNow,
+  getLocalizedAttentionLabels,
+  isLocalePreference,
+} from "@vael/i18n";
 import { useT } from "@vael/i18n/react";
 import {
   BRAND,
@@ -255,7 +259,7 @@ function SidebarTaskRow({
   onCommitRename?: (title: string) => void;
   onCancelRename?: () => void;
 }) {
-  const { t, locale } = useT();
+  const { t, tDynamic, locale } = useT();
   const hoverPrefetchTimerRef = useRef<number | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const renameSettledRef = useRef(false);
@@ -267,6 +271,7 @@ function SidebarTaskRow({
     showWorkingLabel,
     showFailedLabel,
     t,
+    tDynamic,
   });
   const isArchived = task.status === "completed" || task.status === "killed";
   const showStatusGlyph = !isArchived && display.tone !== "closed";
@@ -553,7 +558,7 @@ function SidebarTaskRow({
 }
 
 export function App() {
-  const { t, rich } = useT();
+  const { t, tDynamic, rich } = useT();
   const connection = useVaelStore((s) => s.connection);
   const hubAuthStatus = useVaelStore((s) => s.hubAuthStatus);
   const bootstrapped = useVaelStore((s) => s.bootstrapped);
@@ -1609,6 +1614,10 @@ export function App() {
       ? getLocalizedAttentionLabels(primary, t, nextAttentionSummary?.primaryReason?.count ?? 1)
       : null;
   }, [nextAttentionSummary, t]);
+  const nextAttentionWhyNow = useMemo(
+    () => formatLocalizedAttentionWhyNow(nextAttentionSummary?.primaryReason, tDynamic),
+    [nextAttentionSummary, tDynamic],
+  );
   const isTriageActive = triageOpen && !isSettingsView && !draftMode;
   const showAttentionBar =
     !isTriageActive &&
@@ -1724,7 +1733,9 @@ export function App() {
   const activeMenuTask = taskContextMenu
     ? (tasks.find((t) => t.id === taskContextMenu.taskId) ?? null)
     : null;
-  const activeMenuDisplay = activeMenuTask ? deriveSidebarTaskDisplay(activeMenuTask, { t }) : null;
+  const activeMenuDisplay = activeMenuTask
+    ? deriveSidebarTaskDisplay(activeMenuTask, { t, tDynamic })
+    : null;
   const activeMenuIsArchived =
     activeMenuTask !== null &&
     (activeMenuTask.status === "completed" || activeMenuTask.status === "killed");
@@ -2752,10 +2763,8 @@ export function App() {
               <span className={layout.bannerCopy}>
                 <strong>{nextAttentionLabels.shortLabel}</strong>
                 <span>{nextAttentionTask.title}</span>
-                {nextAttentionSummary?.primaryReason?.whyNow && (
-                  <span style={{ color: "var(--text-secondary)" }}>
-                    — {nextAttentionSummary.primaryReason.whyNow}
-                  </span>
+                {nextAttentionWhyNow && (
+                  <span style={{ color: "var(--text-secondary)" }}>— {nextAttentionWhyNow}</span>
                 )}
               </span>
             </span>

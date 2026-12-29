@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -15,6 +16,14 @@
     "./sync": {
       "types": "./dist/sync.d.ts",
       "default": "./dist/sync.js"
+    },
+    "./web": {
+      "types": "./dist/web.d.ts",
+      "default": "./dist/web.js"
+    },
+    "./desktop-renderer": {
+      "types": "./dist/desktop-renderer.d.ts",
+      "default": "./dist/desktop-renderer.js"
     },
     "./locales/en": {
       "types": "./dist/locales/en/index.d.ts",

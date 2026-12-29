@@ -80,9 +80,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("serve")
-    .description(
-      `Run this machine as a pairable ${BRAND.name} execution node (add it directly from Hub UI via URL + pairing code)`,
-    )
+    .description(t("cli.cmd.node.serve.description"))
     .option("--host <host>", "Bind interface", "0.0.0.0")
     .option("--port <port>", "Listening port", String(DEFAULT_NODE_LISTEN_PORT))
     .option(
@@ -357,9 +355,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("connect <urlOrPairingUri>")
-    .description(
-      `Connect this ${BRAND.name} hub to a remote listening ${BRAND.nodeBin} using its URL and pairing code`,
-    )
+    .description(t("cli.cmd.node.connect.description"))
     .option(
       "--code <pairingCode>",
       `One-time pairing code printed by '${BRAND.cli} node serve' / 'pair'`,
@@ -418,9 +414,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("join <hubUrl>")
-    .description(
-      `Pair this machine outbound to a ${BRAND.name} hub (for machines behind NAT) and run persistently`,
-    )
+    .description(t("cli.cmd.node.join.description"))
     .option("--id <nodeId>", "Stable node ID (default derived from hostname)")
     .option("--name <name>", "Human-readable node alias", os.hostname())
     .option("--tags <csv>", "Comma-separated capability tags", `${process.platform},remote`)
@@ -1036,9 +1030,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("leave")
-    .description(
-      `Stop local ${BRAND.nodeBin}, remove any managed OS service, and delete saved pairing`,
-    )
+    .description(t("cli.cmd.node.leave.description"))
     .option(
       "--data-dir <dir>",
       "Local node data directory",

@@ -1,5 +1,6 @@
 import { resolveBrandConfig } from "@vael/shared";
 import { describe, expect, expectTypeOf, it } from "vitest";
+import { desktopRendererEnMessages, loadDesktopRendererLocaleCatalog } from "./desktop-renderer.js";
 import {
   createFormatters,
   createTranslator,
@@ -22,7 +23,8 @@ import {
 } from "./index.js";
 import { zhCnNamespaces } from "./locales/zh-CN/index.js";
 import { createSyncTranslator } from "./sync.js";
-import type { IcuParamNames, RequiredParamNames } from "./types.js";
+import type { IcuParamNames, IcuTagNames, RequiredParamNames } from "./types.js";
+import { loadWebLocaleCatalog, webEnMessages } from "./web.js";
 
 describe("@vael/i18n ICU MessageFormat engine", () => {
   it("interpolates variables and escapes apostrophes", () => {
@@ -152,7 +154,7 @@ describe("@vael/i18n locale resolution & formatters", () => {
     expect(syncTr.t("desktop.tray.openApp")).toBe("打开 Forge");
   });
 
-  it("infers ICU parameter names accurately at compile time", () => {
+  it("infers ICU parameter names and rich-text tags accurately at compile time", () => {
     expectTypeOf<IcuParamNames<"Hello {name}">>().toEqualTypeOf<"name">();
     expectTypeOf<
       IcuParamNames<"{count, plural, one {Yes} other {{author} said No}}">
@@ -161,6 +163,30 @@ describe("@vael/i18n locale resolution & formatters", () => {
     expectTypeOf<
       RequiredParamNames<"Enable TLS on {daemonBin} for {count} nodes">
     >().toEqualTypeOf<"count">();
+    expectTypeOf<
+      IcuTagNames<"Enable TLS on <mono>{daemonBin}</mono> under <strong>System</strong>.">
+    >().toEqualTypeOf<"mono" | "strong">();
+    expectTypeOf<IcuTagNames<"Escaped '<'path'>' and <code>ok</code>">>().toEqualTypeOf<"code">();
+    expectTypeOf<IcuTagNames<"Plain text with a < b">>().toEqualTypeOf<never>();
+  });
+
+  it("splits surface-scoped catalogs cleanly for web and desktop renderer", async () => {
+    expect("tasks.sidebar.newTask" in webEnMessages).toBe(true);
+    expect("cli.option.lang" in webEnMessages).toBe(false);
+    expect("desktop.tray.openApp" in webEnMessages).toBe(false);
+
+    const zhWeb = await loadWebLocaleCatalog("zh-CN");
+    expect("tasks.sidebar.newTask" in zhWeb).toBe(true);
+    expect("cli.option.lang" in zhWeb).toBe(false);
+    expect("desktop.tray.openApp" in zhWeb).toBe(false);
+
+    expect("desktop.tray.openApp" in desktopRendererEnMessages).toBe(true);
+    expect("common.actions.save" in desktopRendererEnMessages).toBe(true);
+    expect("tasks.sidebar.newTask" in desktopRendererEnMessages).toBe(false);
+
+    const zhDesktop = await loadDesktopRendererLocaleCatalog("zh-CN");
+    expect("desktop.tray.openApp" in zhDesktop).toBe(true);
+    expect("tasks.sidebar.newTask" in zhDesktop).toBe(false);
   });
 });
 

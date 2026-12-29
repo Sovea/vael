@@ -250,7 +250,9 @@ export class RepoService extends ControlPlaneService {
       if (input.repoId) {
         const target = this.ctx.db.select().from(repos).where(eq(repos.id, input.repoId)).get();
         if (!target) {
-          throw new VaelError("NOT_FOUND", `Repository '${input.repoId}' not found`);
+          throw new VaelError("NOT_FOUND", `Repository '${input.repoId}' not found`, undefined, {
+            key: "errors.repo.notFound",
+          });
         }
         if (normLocalPath) {
           const nodeLocs = this.ctx.db
@@ -495,7 +497,9 @@ export class RepoService extends ControlPlaneService {
       this.ctx.db.select().from(repos).where(eq(repos.id, repoIdOrSlug)).get() ??
       this.ctx.db.select().from(repos).where(eq(repos.slug, repoIdOrSlug)).get();
     if (!row) {
-      throw new VaelError("NOT_FOUND", `Repo '${repoIdOrSlug}' not found`);
+      throw new VaelError("NOT_FOUND", `Repo '${repoIdOrSlug}' not found`, undefined, {
+        key: "errors.repo.notFound",
+      });
     }
     const locs = this.ctx.db.select().from(nodeRepos).where(eq(nodeRepos.repoId, row.id)).all();
     return {
@@ -541,7 +545,9 @@ export class RepoService extends ControlPlaneService {
       this.ctx.db.select().from(repos).where(eq(repos.slug, trimmed)).get() ??
       this.ctx.db.select().from(repos).where(eq(repos.name, trimmed)).get();
     if (!row) {
-      throw new VaelError("NOT_FOUND", `Repository '${repoRef}' not found`);
+      throw new VaelError("NOT_FOUND", `Repository '${repoRef}' not found`, undefined, {
+        key: "errors.repo.notFound",
+      });
     }
     return row;
   }

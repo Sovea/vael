@@ -97,9 +97,14 @@ self.addEventListener("fetch", (event) => {
 });
 
 self.addEventListener("push", (event) => {
+  const swLang =
+    (self.navigator && (self.navigator.languages?.[0] || self.navigator.language)) || "en";
+  const defaultBody = /^zh\b/i.test(swLang)
+    ? "Vael 中有新的动态等待查看。"
+    : "You have an update waiting in Vael.";
   let payload = {
     title: "Vael",
-    body: "You have an update waiting in Vael.",
+    body: defaultBody,
     taskId: null,
     tag: "vael-general",
     badgeCount: undefined,

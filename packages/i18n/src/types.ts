@@ -115,6 +115,112 @@ type ParseOpenArg<
 
 export type IcuParamNames<Pattern extends string> = ExtractIcuVars<Pattern>;
 
+type AsciiLetter =
+  | "a"
+  | "b"
+  | "c"
+  | "d"
+  | "e"
+  | "f"
+  | "g"
+  | "h"
+  | "i"
+  | "j"
+  | "k"
+  | "l"
+  | "m"
+  | "n"
+  | "o"
+  | "p"
+  | "q"
+  | "r"
+  | "s"
+  | "t"
+  | "u"
+  | "v"
+  | "w"
+  | "x"
+  | "y"
+  | "z"
+  | "A"
+  | "B"
+  | "C"
+  | "D"
+  | "E"
+  | "F"
+  | "G"
+  | "H"
+  | "I"
+  | "J"
+  | "K"
+  | "L"
+  | "M"
+  | "N"
+  | "O"
+  | "P"
+  | "Q"
+  | "R"
+  | "S"
+  | "T"
+  | "U"
+  | "V"
+  | "W"
+  | "X"
+  | "Y"
+  | "Z";
+
+type ReadTagName<S extends string, Acc extends string = ""> = S extends `${infer C}${infer Rest}`
+  ? C extends ">"
+    ? [Acc, Rest]
+    : C extends "/"
+      ? Rest extends `>${infer AfterSelfClose}`
+        ? [Acc, AfterSelfClose]
+        : ["", Rest]
+      : C extends " " | "\n" | "\t" | "<" | "{" | "}"
+        ? ["", S]
+        : ReadTagName<Rest, `${Acc}${C}`>
+  : ["", ""];
+
+/**
+ * Tail-recursive compile-time extractor for rich-text XML tags (`<mono>`, `<strong>`, `<br/>`).
+ * Skips ICU apostrophe-escaped literals (`'<'path'>'`) and closing tags (`</mono>`).
+ */
+type ExtractIcuTags<
+  S extends string,
+  Acc extends string = never,
+> = S extends `${infer Before}'${infer AfterQuote}`
+  ? Before extends `${string}<${string}`
+    ? ExtractIcuTagsAngle<S, Acc>
+    : AfterQuote extends `'${infer AfterEscaped}`
+      ? ExtractIcuTags<AfterEscaped, Acc>
+      : AfterQuote extends `${infer Quoted}'${infer AfterEndQuote}`
+        ? Quoted extends `${string}<${string}` | `${string}{${string}` | `${string}}${string}`
+          ? ExtractIcuTags<AfterEndQuote, Acc>
+          : ExtractIcuTagsAngle<S, Acc>
+        : ExtractIcuTagsAngle<S, Acc>
+  : ExtractIcuTagsAngle<S, Acc>;
+
+type ExtractIcuTagsAngle<
+  S extends string,
+  Acc extends string = never,
+> = S extends `${string}<${infer AfterOpen}`
+  ? AfterOpen extends `${infer First}${string}`
+    ? First extends AsciiLetter
+      ? ReadTagName<AfterOpen> extends [infer TagName extends string, infer Rest extends string]
+        ? ExtractIcuTags<Rest, Acc | (TagName extends "" ? never : TagName)>
+        : ExtractIcuTags<AfterOpen, Acc>
+      : ExtractIcuTags<AfterOpen, Acc>
+    : Acc
+  : Acc;
+
+export type IcuTagNames<Pattern extends string> = ExtractIcuTags<Pattern>;
+
+export type RichTagsForPattern<Pattern extends string, TNode = unknown> = [
+  IcuTagNames<Pattern>,
+] extends [never]
+  ? Readonly<Record<string, (children: TNode) => TNode>>
+  : Readonly<Record<IcuTagNames<Pattern>, (children: TNode) => TNode>>;
+
 export type RequiredParamNames<Pattern extends string> = Exclude<
   IcuParamNames<Pattern>,
   DefaultBrandParamKey

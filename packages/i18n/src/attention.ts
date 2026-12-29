@@ -100,3 +100,25 @@ export function formatLocalizedAttentionPhase(
     .map((reason) => formatLocalizedAttentionReasonPhase(reason, t))
     .join(" · ");
 }
+
+export function formatLocalizedAttentionWhyNow(
+  reason: Pick<TaskAttentionReason, "whyNow" | "whyNowI18n"> | null | undefined,
+  tDynamic: Translator<VaelMessageCatalog>["tDynamic"],
+): string | null {
+  if (!reason) return null;
+  if (reason.whyNowI18n?.key) {
+    return tDynamic(reason.whyNowI18n.key, reason.whyNowI18n.params, reason.whyNow ?? "");
+  }
+  return reason.whyNow;
+}
+
+export function formatLocalizedAttentionDetail(
+  reason: Pick<TaskAttentionReason, "detail" | "detailI18n"> | null | undefined,
+  tDynamic: Translator<VaelMessageCatalog>["tDynamic"],
+): string | null {
+  if (!reason) return null;
+  if (reason.detailI18n?.key) {
+    return tDynamic(reason.detailI18n.key, reason.detailI18n.params, reason.detail ?? "");
+  }
+  return reason.detail;
+}

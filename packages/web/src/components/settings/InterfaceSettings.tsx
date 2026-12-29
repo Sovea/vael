@@ -105,7 +105,7 @@ export function InterfaceSettings() {
     setPushNotice(null);
     try {
       const status = pushStatus ?? (await vaelApi.getPushStatus());
-      const sub = await subscribeBrowserWebPush(status.vapidPublicKey);
+      const sub = await subscribeBrowserWebPush(status.vapidPublicKey, t);
       const saved = await vaelApi.subscribePush({ ...sub, locale });
       setPushStatus(saved.status);
       setPushEnv(getPwaEnvironment());

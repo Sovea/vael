@@ -4,6 +4,8 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import type { RuntimeLocale } from "@vael/i18n";
+import { createSyncTranslator } from "@vael/i18n/sync";
 import {
   BRAND,
   isNewerVersion,
@@ -28,6 +30,7 @@ export interface StartManagedServerOptions {
   readonly dataDir?: string;
   readonly keepAliveOnQuit?: boolean;
   readonly signal?: AbortSignal;
+  readonly locale?: RuntimeLocale;
 }
 
 export interface JoinRemoteHubNodeOptions {
@@ -43,6 +46,7 @@ export interface JoinRemoteHubNodeOptions {
   readonly dataDir?: string;
   readonly keepAliveOnQuit?: boolean;
   readonly signal?: AbortSignal;
+  readonly locale?: RuntimeLocale;
 }
 
 export interface ManagedServerInfo {
@@ -69,6 +73,7 @@ export interface LocalVersionAssessment {
 export function assessHubVersionCompatibility(
   probe: HubProbeResult,
   bundledVersion: string | null,
+  locale: RuntimeLocale = "en",
 ): LocalVersionAssessment {
   if (!probe.reachable) {
     return { updateAvailable: false, incompatible: false, incompatibilityReason: null };
@@ -84,7 +89,8 @@ export function assessHubVersionCompatibility(
     });
     if (!compat.compatible) {
       incompatible = true;
-      incompatibilityReason = compat.reason ?? "Incompatible Hub protocol version.";
+      const { t } = createSyncTranslator(locale, BRAND);
+      incompatibilityReason = compat.reason ?? t("desktop.sidecar.incompatibleProtocol");
     }
   }
 
@@ -214,6 +220,7 @@ export interface SidecarSupervisorDeps {
   readonly platform?: NodeJS.Platform;
   readonly defaultDaemonDataDir?: string;
   readonly defaultNodeDataDir?: string;
+  readonly getLocale?: () => RuntimeLocale;
 }
 
 /**
@@ -257,6 +264,14 @@ export class SidecarSupervisor {
     return this.deps.platform ?? process.platform;
   }
 
+  private resolveLocale(locale?: RuntimeLocale): RuntimeLocale {
+    return locale ?? this.deps.getLocale?.() ?? "en";
+  }
+
+  private getTranslator(locale?: RuntimeLocale) {
+    return createSyncTranslator(this.resolveLocale(locale), BRAND);
+  }
+
   private async buildChildEnv(): Promise<NodeJS.ProcessEnv> {
     if (this.deps.resolveEnvFn) {
       return this.deps.resolveEnvFn();
@@ -265,10 +280,13 @@ export class SidecarSupervisor {
   }
 
   async startManagedServer(options: StartManagedServerOptions): Promise<ManagedServerInfo> {
+    const effectiveLocale = this.resolveLocale(options.locale);
+    const { t } = this.getTranslator(effectiveLocale);
     const port = options.port ?? BRAND.defaultHubPort;
     const expectedUrl = `http://127.0.0.1:${port}`;
     const probeLocal =
-      this.deps.probeLocalFn ?? ((signal?: AbortSignal) => probeLocalHub({ signal }));
+      this.deps.probeLocalFn ??
+      ((signal?: AbortSignal) => probeLocalHub({ signal, locale: effectiveLocale }));
 
     // Attach-first: if a local Hub is already live, do not spawn a conflicting second instance.
     const existing = await probeLocal(options.signal);
@@ -276,16 +294,12 @@ export class SidecarSupervisor {
       if (this.serverInfo && this.serverChild && this.serverChild.exitCode === null) {
         return this.serverInfo;
       }
-      throw new Error(
-        `A local ${BRAND.daemonBin} instance is already running at ${existing.url}. Attach to it instead of starting a second server.`,
-      );
+      throw new Error(t("desktop.sidecar.localAlreadyRunning", { url: existing.url }));
     }
 
     const { nodeBinaryPath, daemonEntryPath } = this.deps.sidecar;
     if (!nodeBinaryPath || !daemonEntryPath) {
-      throw new Error(
-        `Bundled ${BRAND.daemonBin} runtime is unavailable. Build the workspace or stage the sidecar runtime first.`,
-      );
+      throw new Error(t("desktop.sidecar.daemonRuntimeUnavailable"));
     }
 
     const dataDir =
@@ -334,22 +348,20 @@ export class SidecarSupervisor {
     const probeHub =
       this.deps.probeHubFn ??
       ((url: string, signal?: AbortSignal) =>
-        probeHubHealth(url, { signal, fetchFn: this.getFetch() }));
+        probeHubHealth(url, { signal, fetchFn: this.getFetch(), locale: effectiveLocale }));
 
     const deadline = Date.now() + 12_000;
     let readyProbe: HubProbeResult | null = null;
     while (Date.now() < deadline) {
       if (options.signal?.aborted) {
         await terminateProcessTree(child, this.getPlatform());
-        throw new Error("Starting local server was cancelled.");
+        throw new Error(t("desktop.sidecar.startCancelled"));
       }
       if (spawnError) {
         throw spawnError;
       }
       if (child.exitCode !== null) {
-        throw new Error(
-          `Managed ${BRAND.daemonBin} exited early with code ${child.exitCode}. Inspect ${logFile}.`,
-        );
+        throw new Error(t("desktop.sidecar.daemonExitedEarly", { code: child.exitCode, logFile }));
       }
       const probe = await probeHub(expectedUrl, options.signal);
       if (probe.reachable) {
@@ -361,9 +373,7 @@ export class SidecarSupervisor {
 
     if (!readyProbe) {
       await terminateProcessTree(child, this.getPlatform());
-      throw new Error(
-        `Managed ${BRAND.daemonBin} did not become healthy within 12s. Inspect ${logFile}.`,
-      );
+      throw new Error(t("desktop.sidecar.daemonStartTimeout", { logFile }));
     }
 
     const info: ManagedServerInfo = {
@@ -398,9 +408,11 @@ export class SidecarSupervisor {
    * (typically a remote Hub or a local `hub-only` server) and launches the `vael-node` Sidecar.
    */
   async startManagedNodeForHub(options: JoinRemoteHubNodeOptions): Promise<ManagedNodeInfo> {
+    const effectiveLocale = this.resolveLocale(options.locale);
+    const { t } = this.getTranslator(effectiveLocale);
     const normalizedHubUrl = normalizeHubUrl(options.hubUrl);
     if (!normalizedHubUrl) {
-      throw new Error("Invalid target Hub URL.");
+      throw new Error(t("desktop.sidecar.invalidTargetHubUrl"));
     }
 
     const fetchFn = options.fetchFn ?? this.getFetch();
@@ -415,15 +427,16 @@ export class SidecarSupervisor {
               signal,
               fetchFn,
               headers: hasProxyHeaders ? proxyHeaders : undefined,
+              locale: effectiveLocale,
             });
     const hubProbe = await probeHub(normalizedHubUrl, options.signal);
     if (!hubProbe.reachable) {
       if (hubProbe.authRequired) {
-        throw new Error(
-          "This Hub sits behind an authenticating proxy. Configure Proxy Headers (e.g. Cloudflare Access Service Token) or set a direct LAN/Tailscale Node URL in the Hub's shield settings.",
-        );
+        throw new Error(t("desktop.sidecar.nodeAuthProxyRequired"));
       }
-      throw new Error(hubProbe.error ?? `Target Hub ${normalizedHubUrl} is not reachable.`);
+      throw new Error(
+        hubProbe.error ?? t("desktop.sidecar.targetHubUnreachable", { url: normalizedHubUrl }),
+      );
     }
 
     const effectiveHubUrl = hubProbe.resolvedUrl || normalizedHubUrl;
@@ -432,16 +445,12 @@ export class SidecarSupervisor {
     // mode, refuse to spawn a duplicate local execution node.
     const isLoopback = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(effectiveHubUrl);
     if (isLoopback && hubProbe.mode === "embedded") {
-      throw new Error(
-        "The local Hub already includes an embedded execution node on this machine. No standalone node is needed.",
-      );
+      throw new Error(t("desktop.sidecar.localHubAlreadyEmbedded"));
     }
 
     const { nodeBinaryPath, nodeEntryPath } = this.deps.sidecar;
     if (!nodeBinaryPath || !nodeEntryPath) {
-      throw new Error(
-        `Bundled ${BRAND.nodeBin} runtime is unavailable. Build the workspace or stage the sidecar runtime first.`,
-      );
+      throw new Error(t("desktop.sidecar.nodeRuntimeUnavailable"));
     }
 
     const dataDir =
@@ -480,11 +489,9 @@ export class SidecarSupervisor {
           pairingCode = minted.pairingCode.code;
         }
       } else if (mintRes.status === 401 || mintRes.status === 403) {
-        throw new Error(
-          "This remote Hub requires authentication. Provide a Hub bearer token or a one-time pairing code from Settings → Machines.",
-        );
+        throw new Error(t("desktop.sidecar.remoteHubAuthRequired"));
       } else {
-        throw new Error(`Hub refused to issue a pairing code (HTTP ${mintRes.status}).`);
+        throw new Error(t("desktop.sidecar.pairingCodeRefused", { status: mintRes.status }));
       }
     }
 
@@ -509,7 +516,8 @@ export class SidecarSupervisor {
           error?: { message?: string };
         } | null;
         throw new Error(
-          errBody?.error?.message ?? `Pairing code exchange failed (HTTP ${exRes.status}).`,
+          errBody?.error?.message ??
+            t("desktop.sidecar.pairingExchangeFailed", { status: exRes.status }),
         );
       }
       const exchanged = (await exRes.json()) as { nodeId?: string; nodeToken?: string };
@@ -590,7 +598,10 @@ export class SidecarSupervisor {
    * Triggers a non-interactive CLI upgrade (`vael update --yes`) for an externally deployed
    * local Vael service when Level 1 probing detects an older version.
    */
-  async upgradeExternalLocalService(): Promise<{ ok: boolean; message: string }> {
+  async upgradeExternalLocalService(
+    locale?: RuntimeLocale,
+  ): Promise<{ ok: boolean; message: string }> {
+    const { t } = this.getTranslator(locale);
     const env = await this.buildChildEnv();
     const cliCommand = this.getPlatform() === "win32" ? `${BRAND.cli}.cmd` : BRAND.cli;
     try {
@@ -602,13 +613,13 @@ export class SidecarSupervisor {
       const summary = stdout.trim().split("\n").slice(-2).join(" ").trim();
       return {
         ok: true,
-        message: summary || `Updated ${BRAND.name} service successfully.`,
+        message: summary || t("desktop.sidecar.upgradeSucceeded"),
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return {
         ok: false,
-        message: `Automatic CLI upgrade failed (${message}). Run '${BRAND.cli} update' in your terminal.`,
+        message: t("desktop.sidecar.upgradeFailed", { error: message }),
       };
     }
   }

@@ -1,3 +1,4 @@
+import type { Translator, VaelMessageCatalog } from "@vael/i18n";
 import type {
   MountMode,
   NodeRecord,
@@ -271,29 +272,52 @@ export function resolveRepoMountPolicy({
 export function describeDirectDisabledReason(
   policy: RepoMountPolicy,
   targetNodeName?: string | null,
+  t?: Translator<VaelMessageCatalog>["t"],
 ): string | null {
-  const machine = targetNodeName?.trim() || "this machine";
+  const machine = targetNodeName?.trim() || (t ? t("composer.repo.thisMachine") : "this machine");
   switch (policy.directDisabledReason) {
     case "remote_url_input":
-      return "Remote Git URLs mount as an isolated worktree.";
+      return t
+        ? t("composer.repo.directDisabled.remoteUrlInput")
+        : "Remote Git URLs mount as an isolated worktree.";
     case "other_machine_only": {
-      const owner = policy.primaryOwnerNode?.name ?? "another machine";
-      return `Only on ${owner} locally with no remote URL to clone onto ${machine}.`;
+      const owner =
+        policy.primaryOwnerNode?.name ??
+        (t ? t("composer.repo.anotherMachine") : "another machine");
+      return t
+        ? t("composer.repo.directDisabled.otherMachineOnly", { owner, machine })
+        : `Only on ${owner} locally with no remote URL to clone onto ${machine}.`;
     }
     case "no_local_checkout":
       if (policy.placement === "bare_pool_cached") {
-        return `Using a synced remote mirror on ${machine}. Link a local folder to edit files directly.`;
+        return t
+          ? t("composer.repo.directDisabled.barePoolCached", { machine })
+          : `Using a synced remote mirror on ${machine}. Link a local folder to edit files directly.`;
       }
-      return `Not checked out on ${machine}. Runs in an isolated worktree cloned from remote.`;
+      return t
+        ? t("composer.repo.directDisabled.noLocalCheckout", { machine })
+        : `Not checked out on ${machine}. Runs in an isolated worktree cloned from remote.`;
     case "node_unsupported":
-      return `Update ${machine} to enable direct local folder mounts.`;
+      return t
+        ? t("composer.repo.directDisabled.nodeUnsupported", { machine })
+        : `Update ${machine} to enable direct local folder mounts.`;
     case "occupied_by_task":
       if (policy.occupyingDirect) {
         return policy.occupyingDirect.isRunning
-          ? `Local folder is in use by "${policy.occupyingDirect.task.title}" (running). Wait for the run to finish, or use a worktree.`
-          : `Local folder is in use by "${policy.occupyingDirect.task.title}" (idle). Release it to edit locally.`;
+          ? t
+            ? t("composer.repo.directDisabled.occupiedRunning", {
+                title: policy.occupyingDirect.task.title,
+              })
+            : `Local folder is in use by "${policy.occupyingDirect.task.title}" (running). Wait for the run to finish, or use a worktree.`
+          : t
+            ? t("composer.repo.directDisabled.occupiedIdle", {
+                title: policy.occupyingDirect.task.title,
+              })
+            : `Local folder is in use by "${policy.occupyingDirect.task.title}" (idle). Release it to edit locally.`;
       }
-      return "Local folder is currently in use by another active task.";
+      return t
+        ? t("composer.repo.directDisabled.occupiedGeneric")
+        : "Local folder is currently in use by another active task.";
     default:
       return null;
   }

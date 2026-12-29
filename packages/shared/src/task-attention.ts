@@ -31,6 +31,11 @@ export interface TaskAttentionAnchor {
   runId?: string | null;
 }
 
+export interface TaskAttentionI18nMeta {
+  readonly key: string;
+  readonly params?: Readonly<Record<string, string | number>>;
+}
+
 export interface TaskAttentionReason {
   kind: TaskAttentionKind;
   tier: TaskAttentionTier;
@@ -39,8 +44,12 @@ export interface TaskAttentionReason {
   explicit: boolean;
   /** Concise single-line "Why now" explanation for sidebar rows, focus bar, and triage view. */
   whyNow: string | null;
+  /** Optional structured i18n payload for rendering `whyNow` in the active UI locale. */
+  whyNowI18n?: TaskAttentionI18nMeta | null;
   /** Secondary context detail line for the triage overview. */
   detail: string | null;
+  /** Optional structured i18n payload for rendering `detail` in the active UI locale. */
+  detailI18n?: TaskAttentionI18nMeta | null;
   /** Target element inside TaskDetailView for smooth jump-and-highlight focus. */
   anchor: TaskAttentionAnchor | null;
 }
@@ -313,28 +322,39 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
   if (permissionCount > 0) {
     const first = pendingPerms[0];
     const cmdHint = first ? extractPermissionCommandHint(first) : null;
-    const toolLabel = clipLine(first?.toolTitle, 64) ?? "Tool approval";
+    const rawToolTitle = clipLine(first?.toolTitle, 64);
+    const toolLabel = rawToolTitle ?? "Tool approval";
     reasons.push({
       kind: "permission",
       tier: "blocked",
       count: permissionCount,
       explicit: true,
       whyNow: cmdHint ? `${toolLabel}: ${cmdHint}` : toolLabel,
+      whyNowI18n: rawToolTitle
+        ? null
+        : cmdHint
+          ? null
+          : { key: "tasks.attention.permission.toolFallback" },
       detail: cmdHint
         ? `${toolLabel} is waiting on live approval`
         : "Live agent run waiting on approval",
+      detailI18n: cmdHint
+        ? { key: "tasks.attention.permission.detailWithTool", params: { tool: toolLabel } }
+        : { key: "tasks.attention.permission.detailDefault" },
       anchor: first ? { kind: "permission", id: first.requestId, runId: first.runId } : null,
     });
   }
 
   if (decisionCount > 0) {
     const first = pendingDecisions[0];
+    const decisionTitle = clipLine(first?.title, 110);
     reasons.push({
       kind: "decision",
       tier: "blocked",
       count: decisionCount,
       explicit: pendingDecisionRows > 0,
-      whyNow: clipLine(first?.title, 110) ?? "Waiting for your decision",
+      whyNow: decisionTitle ?? "Waiting for your decision",
+      whyNowI18n: decisionTitle ? null : { key: "tasks.attention.decision.whyNowFallback" },
       detail: firstMeaningfulLine(first?.contextMd, 140),
       anchor: first ? { kind: "decision", id: first.id, runId: first.runId } : null,
     });
@@ -354,7 +374,9 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
         count: streak,
         explicit: true,
         whyNow: `${streak} consecutive failed runs`,
+        whyNowI18n: { key: "tasks.attention.stagnation.whyNow", params: { count: streak } },
         detail: errSummary ?? "Repeated failures without recovery",
+        detailI18n: errSummary ? null : { key: "tasks.attention.stagnation.detailFallback" },
         anchor: failedRun ? { kind: "run", id: failedRun.id, runId: failedRun.id } : null,
       });
     } else {
@@ -364,7 +386,14 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
         count: 1,
         explicit: Boolean(failedRun),
         whyNow: errSummary ?? "Latest run failed",
+        whyNowI18n: errSummary ? null : { key: "tasks.attention.failed.whyNowFallback" },
         detail: failedRun?.interruptedReason ? `Interrupted: ${failedRun.interruptedReason}` : null,
+        detailI18n: failedRun?.interruptedReason
+          ? {
+              key: "tasks.attention.failed.interruptedDetail",
+              params: { reason: failedRun.interruptedReason },
+            }
+          : null,
         anchor: failedRun ? { kind: "run", id: failedRun.id, runId: failedRun.id } : null,
       });
     }
@@ -382,6 +411,9 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
       count: blockingReviews.length,
       explicit: true,
       whyNow: first ? `${first.mountSlug} · blocking findings` : "Blocking review findings",
+      whyNowI18n: first
+        ? { key: "tasks.attention.reviewBlocking.whyNow", params: { mountSlug: first.mountSlug } }
+        : { key: "tasks.attention.reviewBlocking.whyNowFallback" },
       detail: firstMeaningfulLine(first?.findings, 140),
       anchor: first ? { kind: "review", id: first.id, runId: first.runId } : null,
     });
@@ -400,6 +432,7 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
         answeredCount > 0
           ? `${answeredCount} adviser${answeredCount === 1 ? "" : "s"} replied`
           : "Counsel answers ready",
+      whyNowI18n: { key: "tasks.attention.counselReady.whyNow", params: { count: answeredCount } },
       detail: clipLine(first?.question, 140),
       anchor: first ? { kind: "counsel", id: first.id, runId: first.targetRunId } : null,
     });
@@ -413,6 +446,9 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
       count: issueReviews.length,
       explicit: true,
       whyNow: first ? `${first.mountSlug} · review notes` : "Review notes ready",
+      whyNowI18n: first
+        ? { key: "tasks.attention.reviewIssues.whyNow", params: { mountSlug: first.mountSlug } }
+        : { key: "tasks.attention.reviewIssues.whyNowFallback" },
       detail: firstMeaningfulLine(first?.findings, 140),
       anchor: first ? { kind: "review", id: first.id, runId: first.runId } : null,
     });

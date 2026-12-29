@@ -1,4 +1,8 @@
-import { getLocalizedAttentionLabels } from "@vael/i18n";
+import {
+  formatLocalizedAttentionDetail,
+  formatLocalizedAttentionWhyNow,
+  getLocalizedAttentionLabels,
+} from "@vael/i18n";
 import { useT } from "@vael/i18n/react";
 import {
   deriveTaskAttention,
@@ -66,7 +70,7 @@ export function AttentionTriageView({
   onOpenTask: (taskId: string, anchor: TaskAttentionAnchor | null) => void;
   onRefreshTasks: () => Promise<void>;
 }) {
-  const { t } = useT();
+  const { t, tDynamic } = useT();
   const [focusedIdx, setFocusedIdx] = useState(0);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const rowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -177,7 +181,9 @@ export function AttentionTriageView({
             if (!reason) return null;
             const meta = TASK_ATTENTION_META[reason.kind];
             const labels = getLocalizedAttentionLabels(reason.kind, t, reason.count);
-            const display = deriveSidebarTaskDisplay(task, { t });
+            const whyNow = formatLocalizedAttentionWhyNow(reason, tDynamic);
+            const detail = formatLocalizedAttentionDetail(reason, tDynamic);
+            const display = deriveSidebarTaskDisplay(task, { t, tDynamic });
             const primaryPerm =
               reason.kind === "permission" ? task.pendingPermissions?.[0] : undefined;
             const quickAllowOptionId = primaryPerm ? pickQuickAllowOptionId(primaryPerm) : null;
@@ -227,13 +233,13 @@ export function AttentionTriageView({
                       <span className={styles.staleChip}>{t("tasks.triage.staleCheck")}</span>
                     )}
                   </div>
-                  {reason.whyNow && <div className={styles.why}>{reason.whyNow}</div>}
+                  {whyNow && <div className={styles.why}>{whyNow}</div>}
                   {cmdPreview ? (
                     <div className={styles.cmdPreview} title={cmdPreview}>
                       {cmdPreview}
                     </div>
                   ) : (
-                    reason.detail && <div className={styles.detail}>{reason.detail}</div>
+                    detail && <div className={styles.detail}>{detail}</div>
                   )}
                   {hasMetaLine && (
                     <div className={styles.metaLine}>

@@ -109,7 +109,55 @@ export function setSavedAuthToken(token: string): void {
   }
 }
 
+type ApiErrorTranslator = (key: string, params?: IcuValues, fallback?: string) => string;
+
+let activeApiErrorTranslator: ApiErrorTranslator | null = null;
+
+/**
+ * Registers the active UI locale's `tDynamic` translator so `ApiError` instances
+ * constructed by `apiFetch` automatically expose localized `err.message` across all
+ * call sites while preserving the original server text on `err.rawMessage`.
+ */
+export function setApiErrorTranslator(translator: ApiErrorTranslator | null): void {
+  activeApiErrorTranslator = translator;
+}
+
+const GENERIC_LOCALIZED_ERROR_CODES = new Set([
+  "UNAUTHORIZED",
+  "FORBIDDEN",
+  "NODE_OFFLINE",
+  "SLOT_EXHAUSTED",
+  "STALE_DISPATCH",
+  "PROTOCOL_INCOMPATIBLE",
+  "CAPABILITY_UNSUPPORTED",
+]);
+
+function resolveLocalizedApiErrorMessage(
+  rawMessage: string,
+  code: string | undefined,
+  i18n: VaelErrorI18nMeta | undefined,
+  tDynamic: ApiErrorTranslator | null,
+): string {
+  if (!tDynamic) return rawMessage;
+  if (i18n?.key) {
+    return tDynamic(i18n.key, i18n.params, rawMessage);
+  }
+  if (code === "PROXY_AUTH_REQUIRED") {
+    return tDynamic("errors.auth.proxyExpired", undefined, rawMessage);
+  }
+  if (
+    code &&
+    (GENERIC_LOCALIZED_ERROR_CODES.has(code) || !rawMessage || /^HTTP \d+$/.test(rawMessage))
+  ) {
+    const byCode = tDynamic(`errors.code.${code}`, undefined, "");
+    if (byCode) return byCode;
+  }
+  return rawMessage;
+}
+
 export class ApiError extends Error {
+  readonly rawMessage: string;
+
   constructor(
     message: string,
     readonly details?: Record<string, unknown>,
@@ -117,7 +165,8 @@ export class ApiError extends Error {
     readonly code?: string,
     readonly i18n?: VaelErrorI18nMeta,
   ) {
-    super(message);
+    super(resolveLocalizedApiErrorMessage(message, code, i18n, activeApiErrorTranslator));
+    this.rawMessage = message;
   }
 }
 
@@ -132,17 +181,7 @@ export function formatApiError(
   tDynamic: (key: string, params?: IcuValues, fallback?: string) => string,
 ): string {
   if (err instanceof ApiError) {
-    if (err.i18n?.key) {
-      return tDynamic(err.i18n.key, err.i18n.params, err.message);
-    }
-    if (err.code === "PROXY_AUTH_REQUIRED") {
-      return tDynamic("errors.auth.proxyExpired", undefined, err.message);
-    }
-    if (err.code) {
-      const byCode = tDynamic(`errors.code.${err.code}`, undefined, "");
-      if (byCode) return byCode;
-    }
-    return err.message;
+    return resolveLocalizedApiErrorMessage(err.rawMessage, err.code, err.i18n, tDynamic);
   }
   if (err instanceof Error) return err.message;
   return String(err);

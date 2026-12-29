@@ -1,4 +1,5 @@
 import { Toast as BaseToast } from "@base-ui/react/toast";
+import { useT } from "@vael/i18n/react";
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, Loader2, X } from "lucide-react";
 import type { ReactNode } from "react";
 import styles from "./toast.module.css";
@@ -103,6 +104,7 @@ function ToastToneIcon({ tone }: { tone: string | undefined }) {
 }
 
 function VaelToastStack() {
+  const { t } = useT();
   const { toasts } = BaseToast.useToastManager();
 
   return (
@@ -121,7 +123,7 @@ function VaelToastStack() {
                 {item.title && <BaseToast.Title className={styles.title} />}
                 {item.description && <BaseToast.Description className={styles.description} />}
               </div>
-              <BaseToast.Close className={styles.close} aria-label="Dismiss notification">
+              <BaseToast.Close className={styles.close} aria-label={t("common.toast.dismissAria")}>
                 <X size={13} />
               </BaseToast.Close>
             </BaseToast.Content>

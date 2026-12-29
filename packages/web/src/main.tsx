@@ -1,4 +1,5 @@
 import { I18nProvider } from "@vael/i18n/react";
+import { webEnMessages } from "@vael/i18n/web";
 import { type ReactNode, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App.js";
@@ -14,7 +15,7 @@ function VaelI18nRoot({ children }: { readonly children: ReactNode }) {
   const locale = useVaelStore((s) => s.locale);
   const localeMessages = useVaelStore((s) => s.localeMessages);
   return (
-    <I18nProvider locale={locale} messages={localeMessages}>
+    <I18nProvider locale={locale} messages={localeMessages} fallbackMessages={webEnMessages}>
       {children}
     </I18nProvider>
   );

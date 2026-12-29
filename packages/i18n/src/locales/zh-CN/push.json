@@ -1,20 +1,8 @@
 {
   "decisionNeeded.bodyFallback": "有一个 Agent 正在等待你的决策。",
   "decisionNeeded.title": "{brand} — 需要决策",
-  "defaultBody": "你在 {brand} 中有新的动态。",
-  "device.android": "Android",
-  "device.browser": "浏览器设备",
-  "device.ipad": "iPad",
-  "device.iphone": "iPhone",
-  "device.linuxBrowser": "Linux 浏览器",
-  "device.macosBrowser": "macOS 浏览器",
-  "device.windowsBrowser": "Windows 浏览器",
-  "permissionNeeded.bodyFallback": "有一个 Agent 需要你审批工具调用。",
-  "permissionNeeded.title": "{brand} — 需要审批",
   "runFailed.bodyFallback": "一次 Agent 运行发生错误。",
   "runFailed.title": "{brand} — 运行失败",
-  "taskCompleted.bodyFallback": "任务已完成。",
-  "taskCompleted.title": "{brand} — 任务完成",
   "test.body": "后台推送已连通，点击返回 {brand}。",
   "test.title": "{brand} — 推送通知已启用"
 }

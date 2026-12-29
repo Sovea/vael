@@ -1054,6 +1054,8 @@ export class NodeRegistry extends ControlPlaneService {
         throw new VaelError(
           "UNAUTHORIZED",
           `Pairing code is invalid or expired. Generate a new code from ${BRAND.name} Hub Machines settings.`,
+          undefined,
+          { key: "errors.pairing.expired" },
         );
       }
 

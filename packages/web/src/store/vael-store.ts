@@ -1,13 +1,11 @@
 import {
   createTranslator,
-  enMessages,
-  getCachedLocaleCatalog,
   isLocalePreference,
   type LocalePreference,
-  loadLocaleCatalog,
   type MessageCatalog,
   type RuntimeLocale,
 } from "@vael/i18n";
+import { getCachedWebLocaleCatalog, loadWebLocaleCatalog, webEnMessages } from "@vael/i18n/web";
 import {
   type AgentCatalogEntry,
   type AgentProbeResult,
@@ -43,6 +41,7 @@ import {
   getSavedAuthToken,
   isProxyAuthError,
   isUnauthorizedError,
+  setApiErrorTranslator,
   setSavedAuthToken,
   subscribeProxyAuthRequired,
   vaelApi,
@@ -492,7 +491,19 @@ const initialPalettePreference = loadPalettePreference();
 const initialLocalePreference = loadLocalePreference();
 const initialResolvedLocale = resolveBrowserLocale(initialLocalePreference);
 const initialLocaleMessages: MessageCatalog =
-  getCachedLocaleCatalog(initialResolvedLocale) ?? enMessages;
+  getCachedWebLocaleCatalog(initialResolvedLocale) ?? webEnMessages;
+
+function syncActiveStoreTranslator(locale: RuntimeLocale, messages: MessageCatalog): void {
+  const tr = createTranslator({
+    locale,
+    messages,
+    fallbackMessages: webEnMessages,
+    brand: BRAND,
+  });
+  setApiErrorTranslator(tr.tDynamic);
+}
+
+syncActiveStoreTranslator(initialResolvedLocale, initialLocaleMessages);
 applyResolvedTheme(initialResolvedTheme);
 applyPaletteToDocument(initialPalettePreference, initialResolvedTheme);
 applyResolvedLocale(initialResolvedLocale, initialLocaleMessages);
@@ -812,7 +823,7 @@ function maybeNotifyUser(ev: VaelEvent): void {
   const tr = createTranslator({
     locale,
     messages: localeMessages,
-    fallbackMessages: enMessages,
+    fallbackMessages: webEnMessages,
     brand: BRAND,
   });
 
@@ -993,15 +1004,17 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     if (!isLocalePreference(preference)) return;
     saveLocalePreference(preference);
     const resolved = resolveBrowserLocale(preference);
-    const cached = getCachedLocaleCatalog(resolved);
+    const cached = getCachedWebLocaleCatalog(resolved);
     if (cached) {
       applyResolvedLocale(resolved, cached);
+      syncActiveStoreTranslator(resolved, cached);
       set({ localePreference: preference, locale: resolved, localeMessages: cached });
     } else {
       set({ localePreference: preference, locale: resolved });
-      void loadLocaleCatalog(resolved).then((messages) => {
+      void loadWebLocaleCatalog(resolved).then((messages) => {
         if (get().locale !== resolved) return;
         applyResolvedLocale(resolved, messages);
+        syncActiveStoreTranslator(resolved, messages);
         set({ localeMessages: messages });
       });
     }
@@ -1020,16 +1033,18 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     if (!isLocalePreference(preference)) return;
     saveLocalePreference(preference);
     const resolved = resolveBrowserLocale(preference);
-    const cached = getCachedLocaleCatalog(resolved);
+    const cached = getCachedWebLocaleCatalog(resolved);
     if (cached) {
       applyResolvedLocale(resolved, cached);
+      syncActiveStoreTranslator(resolved, cached);
       set({ localePreference: preference, locale: resolved, localeMessages: cached });
       return;
     }
     set({ localePreference: preference, locale: resolved });
-    void loadLocaleCatalog(resolved).then((messages) => {
+    void loadWebLocaleCatalog(resolved).then((messages) => {
       if (get().locale !== resolved) return;
       applyResolvedLocale(resolved, messages);
+      syncActiveStoreTranslator(resolved, messages);
       set({ localeMessages: messages });
     });
   },
@@ -1039,25 +1054,28 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     if (preference !== "system") return;
     const resolved = resolveBrowserLocale(preference);
     if (resolved === get().locale) return;
-    const cached = getCachedLocaleCatalog(resolved);
+    const cached = getCachedWebLocaleCatalog(resolved);
     if (cached) {
       applyResolvedLocale(resolved, cached);
+      syncActiveStoreTranslator(resolved, cached);
       set({ locale: resolved, localeMessages: cached });
       return;
     }
     set({ locale: resolved });
-    void loadLocaleCatalog(resolved).then((messages) => {
+    void loadWebLocaleCatalog(resolved).then((messages) => {
       if (get().locale !== resolved) return;
       applyResolvedLocale(resolved, messages);
+      syncActiveStoreTranslator(resolved, messages);
       set({ localeMessages: messages });
     });
   },
 
   async ensureLocaleCatalogLoaded() {
     const resolved = get().locale;
-    const messages = await loadLocaleCatalog(resolved);
+    const messages = await loadWebLocaleCatalog(resolved);
     if (get().locale !== resolved) return;
     applyResolvedLocale(resolved, messages);
+    syncActiveStoreTranslator(resolved, messages);
     set({ localeMessages: messages });
   },
 
@@ -2494,6 +2512,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       resolveDefaultOnlineNodeId(get().nodes) ??
       undefined;
     const key = agentProgressKey(targetNode, agentId);
+    const setupTr = createTranslator({
+      locale: get().locale,
+      messages: get().localeMessages,
+      fallbackMessages: webEnMessages,
+      brand: BRAND,
+    });
     set((s) => ({
       agentProgress: {
         ...s.agentProgress,
@@ -2501,8 +2525,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           agentId,
           nodeId: targetNode,
           stage: "queued",
-          message: `Starting setup for ${agentId}`,
-          detail: "Preparing download and ACP probe...",
+          message: setupTr.t("fleet.providers.progress.startingSetup", { agentId }),
+          detail: setupTr.t("fleet.providers.progress.preparingDownload"),
           cancellable: true,
         },
       },
@@ -2539,6 +2563,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       resolveDefaultOnlineNodeId(get().nodes) ??
       undefined;
     const key = agentProgressKey(targetNode, agentId);
+    const installTr = createTranslator({
+      locale: get().locale,
+      messages: get().localeMessages,
+      fallbackMessages: webEnMessages,
+      brand: BRAND,
+    });
     set((s) => ({
       agentProgress: {
         ...s.agentProgress,
@@ -2546,8 +2576,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           agentId,
           nodeId: targetNode,
           stage: "queued",
-          message: `Starting update for ${agentId}`,
-          detail: "Connecting to download server...",
+          message: installTr.t("fleet.providers.progress.startingUpdate", { agentId }),
+          detail: installTr.t("fleet.providers.progress.connectingDownload"),
           cancellable: true,
         },
       },

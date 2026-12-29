@@ -478,7 +478,9 @@ export class ControlPlaneContext {
       .where(eq(tasks.id, taskId))
       .get();
     if (!current) {
-      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`, undefined, {
+        key: "errors.task.notFound",
+      });
     }
     assertTaskTransition(taskId, current.status, to);
     this.db

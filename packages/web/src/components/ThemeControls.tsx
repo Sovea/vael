@@ -279,7 +279,7 @@ export function PalettePicker({
   }
 
   function handleApplyImport() {
-    const result = parseCustomPaletteRecipe(importValue);
+    const result = parseCustomPaletteRecipe(importValue, t);
     if (!result.ok) {
       setImportError(result.error);
       return;
@@ -360,7 +360,7 @@ export function PalettePicker({
                   value={hexDraft ?? customActive.theme}
                   maxLength={7}
                   spellCheck={false}
-                  aria-label="Primary accent hex"
+                  aria-label={t("settings.appearance.palette.primaryHexAria")}
                   onChange={(e) => {
                     const next = e.target.value;
                     setHexDraft(next);
@@ -385,7 +385,7 @@ export function PalettePicker({
                 min={0}
                 max={359}
                 value={Math.round(preference.custom.hue)}
-                aria-label="Primary accent hue"
+                aria-label={t("settings.appearance.palette.primaryHueAria")}
                 onChange={(e) => {
                   setHexDraft(null);
                   updateCustom({ hue: Number(e.target.value) }, false);
@@ -394,7 +394,10 @@ export function PalettePicker({
             </div>
 
             <div className={styles.anchorRow}>
-              <fieldset className={styles.anchorDots} aria-label="Quick hue anchors">
+              <fieldset
+                className={styles.anchorDots}
+                aria-label={t("settings.appearance.palette.quickAnchorsAria")}
+              >
                 {QUICK_HUE_ANCHORS.map((anchor) => (
                   <button
                     key={anchor.name}
@@ -483,7 +486,7 @@ export function PalettePicker({
                     if (e.key === "Enter") handleApplyImport();
                   }}
                   placeholder='{"v":1,"accent":"#8287F7","harmony":"analogous","chroma":"balanced","tint":"subtle"}'
-                  aria-label="Theme JSON recipe"
+                  aria-label={t("settings.appearance.palette.recipeAria")}
                 />
                 <button type="button" className={styles.benchActionBtn} onClick={handleApplyImport}>
                   {t("common.actions.apply")}

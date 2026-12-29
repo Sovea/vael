@@ -190,7 +190,12 @@ app.whenReady().then(async () => {
   const persisted = configStore.load();
   nativeTheme.themeSource = persisted.prefs.theme;
   const keychainStore = new HubKeychainStore(userDataDir, safeStorage);
-  const certTrustStore = new CertTrustStore(userDataDir);
+  let storesRef: ReturnType<typeof createDesktopStores> | null = null;
+  const getDesktopLocale = () => {
+    const raw = storesRef?.prefsStore.getState().locale ?? persisted.prefs.locale;
+    return resolveLocale(isLocalePreference(raw) ? raw : "system", [app.getLocale()]);
+  };
+  const certTrustStore = new CertTrustStore(userDataDir, { getLocale: getDesktopLocale });
 
   const initialHubs = persisted.hubs.map((hub) => {
     const proxyHeaderNames = keychainStore.getHubProxyHeaderNames(hub.id);
@@ -221,13 +226,14 @@ app.whenReady().then(async () => {
     const headers = effectiveHubId
       ? (keychainStore.getHubProxyHeaders(effectiveHubId) ?? undefined)
       : undefined;
-    return probeHubHealth(url, { signal, fetchFn, headers });
+    return probeHubHealth(url, { signal, fetchFn, headers, locale: getDesktopLocale() });
   };
 
   const probeLocalViaSession = (signal?: AbortSignal) =>
     probeLocalHub({
       signal,
       fetchFn: sessionManager.createFetchForHub(LOCAL_HUB_ID),
+      locale: getDesktopLocale(),
     });
 
   const sidecarPaths = locateSidecarRuntime({
@@ -238,9 +244,8 @@ app.whenReady().then(async () => {
     sidecar: sidecarPaths,
     probeLocalFn: probeLocalViaSession,
     probeHubFn: (url, signal) => probeHubViaSession(url, signal),
+    getLocale: getDesktopLocale,
   });
-
-  let storesRef: ReturnType<typeof createDesktopStores> | null = null;
 
   const getTrustedHubOrigins = (): ReadonlySet<string> => {
     const origins = new Set<string>();
@@ -456,6 +461,7 @@ app.whenReady().then(async () => {
   registerDesktopIpcHandlers({
     ipc,
     stores,
+    getSystemLocale: () => app.getLocale(),
     probeHub: (url, signal, hubId) => probeHubViaSession(url, signal, hubId),
     probeLocal: (signal) => probeLocalViaSession(signal),
     authenticateHub: (hub, webContentsId) => authenticateHubInteractive(hub, webContentsId),

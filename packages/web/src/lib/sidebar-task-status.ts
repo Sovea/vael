@@ -1,5 +1,6 @@
 import {
   formatLocalizedAttentionPhase,
+  formatLocalizedAttentionWhyNow,
   type Translator,
   type VaelMessageCatalog,
 } from "@vael/i18n";
@@ -84,9 +85,16 @@ export function deriveSidebarTaskDisplay(
     showWorkingLabel?: boolean;
     showFailedLabel?: boolean;
     t?: Translator<VaelMessageCatalog>["t"];
+    tDynamic?: Translator<VaelMessageCatalog>["tDynamic"];
   } = {},
 ): SidebarTaskDisplay {
-  const { unreadCompleted = false, showWorkingLabel = true, showFailedLabel = true, t } = options;
+  const {
+    unreadCompleted = false,
+    showWorkingLabel = true,
+    showFailedLabel = true,
+    t,
+    tDynamic,
+  } = options;
   const activeRuns = getActiveRuns(task);
   const activeRunIds = activeRuns.map((r) => r.id);
   const activeSubagentCount = activeRuns.filter((r) => r.parentRunId !== null).length;
@@ -107,7 +115,9 @@ export function deriveSidebarTaskDisplay(
       tone: meta.tone,
       phaseLabel: t ? formatLocalizedAttentionPhase(attention, t) : formatAttentionPhase(attention),
       phaseTone: meta.tone,
-      whyNow: attention.primaryReason?.whyNow ?? null,
+      whyNow: tDynamic
+        ? formatLocalizedAttentionWhyNow(attention.primaryReason, tDynamic)
+        : (attention.primaryReason?.whyNow ?? null),
       attentionTier: attention.tier,
       activeSubagentCount,
       queuedCount,

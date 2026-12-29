@@ -835,6 +835,8 @@ export class RunService extends ControlPlaneService {
       throw new VaelError(
         "VALIDATION_ERROR",
         `Too many attachments (${requestedAttachmentIds.length}); maximum is ${maxAttachmentsPerTurn} per turn`,
+        undefined,
+        { key: "errors.attachment.countExceeded", params: { max: maxAttachmentsPerTurn } },
       );
     }
 

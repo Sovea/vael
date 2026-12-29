@@ -7,6 +7,40 @@ const listFormatCache = new Map<string, Intl.ListFormat>();
 
 export type DateTimeStyle = "short" | "medium" | "time" | "timeSeconds" | "date";
 
+type CompactUnit = "second" | "minute" | "hour" | "day" | "week" | "month" | "year";
+
+interface CompactTimeOverride {
+  readonly now?: string;
+  readonly month?: (value: number) => string;
+  readonly elapsedMinSec?: (minutes: number, paddedSeconds: string) => string;
+  readonly elapsedHrMin?: (hours: number, paddedMinutes: string) => string;
+}
+
+/**
+ * Optional editorial refinements on top of standard CLDR `Intl.NumberFormat({ style: "unit", unitDisplay: "narrow" })`
+ * and `Intl.RelativeTimeFormat({ style: "narrow", numeric: "auto" })`.
+ *
+ * Any locale not listed here automatically uses native CLDR `Intl.*` narrow units with zero extra code.
+ */
+const COMPACT_TIME_OVERRIDES: Readonly<Record<string, CompactTimeOverride>> = {
+  en: {
+    // Disambiguate English narrow month ("3m") from minute ("3m").
+    month: (v) => `${v}mo`,
+    elapsedMinSec: (m, s) => `${m}m ${s}s`,
+    elapsedHrMin: (h, m) => `${h}h ${m}m`,
+  },
+  "zh-CN": {
+    // Prefer natural editorial Chinese "刚刚" & concise stopwatch units over CLDR "现在"/"分钟".
+    now: "刚刚",
+    elapsedMinSec: (m, s) => `${m}分${s}秒`,
+    elapsedHrMin: (h, m) => `${h}时${m}分`,
+  },
+};
+
+function getCompactOverride(locale: string): CompactTimeOverride | undefined {
+  return COMPACT_TIME_OVERRIDES[locale] ?? COMPACT_TIME_OVERRIDES[locale.split("-")[0] ?? ""];
+}
+
 function getDateTimeFormat(locale: RuntimeLocale, style: DateTimeStyle): Intl.DateTimeFormat {
   const intlLocale = getIntlLocale(locale);
   const key = `${intlLocale}|${style}`;
@@ -68,6 +102,14 @@ function getListFormat(
     listFormatCache.set(key, cached);
   }
   return cached;
+}
+
+function formatNarrowUnit(locale: RuntimeLocale, unit: CompactUnit, value: number): string {
+  return getNumberFormat(locale, {
+    style: "unit",
+    unit,
+    unitDisplay: "narrow",
+  }).format(value);
 }
 
 export function formatNumber(
@@ -139,24 +181,30 @@ export function formatCompactRelativeTime(
   if (!Number.isFinite(timestampMs) || timestampMs <= 0) {
     return "";
   }
-  const isZh = locale === "zh-CN";
+  const intlLocale = getIntlLocale(locale);
+  const override = getCompactOverride(intlLocale);
   const diffSec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
-  if (diffSec < 45) return isZh ? "刚刚" : "now";
+  if (diffSec < 45) {
+    return override?.now ?? getRelativeTimeFormat(locale, "narrow").format(0, "second");
+  }
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) {
-    const val = Math.max(1, diffMin);
-    return isZh ? `${val}分钟` : `${val}m`;
+    return formatNarrowUnit(locale, "minute", Math.max(1, diffMin));
   }
   const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return isZh ? `${diffHr}小时` : `${diffHr}h`;
+  if (diffHr < 24) return formatNarrowUnit(locale, "hour", diffHr);
   const diffDay = Math.floor(diffHr / 24);
-  if (diffDay < 14) return isZh ? `${diffDay}天` : `${diffDay}d`;
+  if (diffDay < 14) return formatNarrowUnit(locale, "day", diffDay);
   const diffWeek = Math.floor(diffDay / 7);
-  if (diffWeek < 8) return isZh ? `${diffWeek}周` : `${diffWeek}w`;
+  if (diffWeek < 8) return formatNarrowUnit(locale, "week", diffWeek);
   const diffMonth = Math.floor(diffDay / 30);
-  if (diffMonth < 12) return isZh ? `${diffMonth}个月` : `${diffMonth}mo`;
+  if (diffMonth < 12) {
+    return override?.month
+      ? override.month(diffMonth)
+      : formatNarrowUnit(locale, "month", diffMonth);
+  }
   const diffYear = Math.floor(diffDay / 365);
-  return isZh ? `${diffYear}年` : `${diffYear}y`;
+  return formatNarrowUnit(locale, "year", diffYear);
 }
 
 /**
@@ -171,19 +219,22 @@ export function formatCompactElapsedDuration(
   if (!Number.isFinite(startedAtMs) || startedAtMs <= 0) {
     return "";
   }
-  const isZh = locale === "zh-CN";
+  const intlLocale = getIntlLocale(locale);
+  const override = getCompactOverride(intlLocale);
   const totalSec = Math.max(0, Math.floor((nowMs - startedAtMs) / 1000));
-  if (totalSec < 60) return isZh ? `${totalSec}秒` : `${totalSec}s`;
+  if (totalSec < 60) return formatNarrowUnit(locale, "second", totalSec);
   const totalMin = Math.floor(totalSec / 60);
   const remSec = totalSec % 60;
   if (totalMin < 60) {
     const padded = String(remSec).padStart(2, "0");
-    return isZh ? `${totalMin}分${padded}秒` : `${totalMin}m ${padded}s`;
+    if (override?.elapsedMinSec) return override.elapsedMinSec(totalMin, padded);
+    return `${formatNarrowUnit(locale, "minute", totalMin)} ${formatNarrowUnit(locale, "second", remSec)}`;
   }
   const hrs = Math.floor(totalMin / 60);
   const remMin = totalMin % 60;
   const padded = String(remMin).padStart(2, "0");
-  return isZh ? `${hrs}时${padded}分` : `${hrs}h ${padded}m`;
+  if (override?.elapsedHrMin) return override.elapsedHrMin(hrs, padded);
+  return `${formatNarrowUnit(locale, "hour", hrs)} ${formatNarrowUnit(locale, "minute", remMin)}`;
 }
 
 export function formatList(

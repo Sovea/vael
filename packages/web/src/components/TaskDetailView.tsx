@@ -627,6 +627,7 @@ export function TaskDetailView({
   const dialogDirectDisabledExplanation = describeDirectDisabledReason(
     dialogMountPolicy,
     primaryNode?.name,
+    t,
   );
   const isDialogRepoOtherLocalOnly = Boolean(
     nodes.length >= 2 && primaryNode && dialogMountPolicy.placement === "other_machine_only",
@@ -2726,6 +2727,7 @@ export function TaskDetailView({
       hasPendingPermission,
       hasPendingDecision,
       hasDeltaContext: startedEvent?.payload.hasDeltaContext === true,
+      t,
     });
   }, [
     activeRun,
@@ -2734,6 +2736,7 @@ export function TaskDetailView({
     pendingPermissionsByRunId,
     decisionsByRun,
     mountEventsByRunId,
+    t,
   ]);
 
   const renderedRunIds = new Set(task.runs.map((r) => r.id));
@@ -2804,7 +2807,7 @@ export function TaskDetailView({
 
         {primaryNode ? (
           <div className={styles.hostStatusMeta}>
-            <span>{getMachineTopologyLabel(primaryNode)}</span>
+            <span>{getMachineTopologyLabel(primaryNode, t)}</span>
             <span className="mono">
               {primaryNode.os} {primaryNode.arch}
             </span>

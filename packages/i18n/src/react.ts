@@ -2,10 +2,10 @@ import { BRAND, type BrandConfig } from "@vael/shared";
 import { createContext, createElement, Fragment, type ReactNode, useContext, useMemo } from "react";
 import type { LocaleFormatters } from "./format.js";
 import type { IcuValues } from "./icu.js";
-import { enMessages, type VaelMessageCatalog, type VaelMessageKey } from "./locales/en/index.js";
+import type { VaelMessageCatalog, VaelMessageKey } from "./locales/en/index.js";
 import { DEFAULT_LOCALE, type LocaleDirection, type RuntimeLocale } from "./locales.js";
 import { createTranslator, type MessageCatalog, type Translator } from "./translator.js";
-import type { MessageParamsForPattern } from "./types.js";
+import type { MessageParamsForPattern, RichTagsForPattern } from "./types.js";
 
 export type RichTagMap = Readonly<Record<string, (children: ReactNode) => ReactNode>>;
 
@@ -18,15 +18,17 @@ export interface I18nContextValue {
   readonly rich: <K extends VaelMessageKey>(
     key: K,
     params: MessageParamsForPattern<VaelMessageCatalog[K]> | undefined,
-    tags: RichTagMap,
+    tags: RichTagsForPattern<VaelMessageCatalog[K], ReactNode>,
   ) => ReactNode;
   readonly translator: Translator<VaelMessageCatalog>;
 }
 
+const EMPTY_CATALOG: MessageCatalog = {};
+
 const defaultTranslator = createTranslator({
   locale: DEFAULT_LOCALE,
-  messages: enMessages,
-  fallbackMessages: enMessages,
+  messages: EMPTY_CATALOG,
+  fallbackMessages: EMPTY_CATALOG as unknown as VaelMessageCatalog,
   brand: BRAND,
 });
 
@@ -34,10 +36,11 @@ function buildRichHelper(translator: Translator<VaelMessageCatalog>) {
   return <K extends VaelMessageKey>(
     key: K,
     params: MessageParamsForPattern<VaelMessageCatalog[K]> | undefined,
-    tags: RichTagMap,
+    tags: RichTagsForPattern<VaelMessageCatalog[K], ReactNode>,
   ): ReactNode => {
+    const tagMap = tags as RichTagMap;
     const parts = translator.richParts<K, ReactNode>(key, params, (tagName, children, idx) => {
-      const render = tags[tagName];
+      const render = tagMap[tagName];
       const childNode: ReactNode =
         children.length === 0
           ? null
@@ -68,6 +71,11 @@ const I18nContext = createContext<I18nContextValue>(defaultContextValue);
 export interface I18nProviderProps {
   readonly locale: RuntimeLocale;
   readonly messages?: MessageCatalog;
+  /**
+   * Canonical fallback messages for missing keys (typically the surface-scoped English catalog,
+   * e.g. `webEnMessages` or `desktopRendererEnMessages`, so unused namespaces tree-shake cleanly).
+   */
+  readonly fallbackMessages?: MessageCatalog;
   readonly brand?: BrandConfig;
   readonly children: ReactNode;
 }
@@ -75,14 +83,16 @@ export interface I18nProviderProps {
 export function I18nProvider({
   locale,
   messages,
+  fallbackMessages,
   brand = BRAND,
   children,
 }: I18nProviderProps): ReactNode {
   const value = useMemo<I18nContextValue>(() => {
+    const fallback = (fallbackMessages ?? messages ?? EMPTY_CATALOG) as VaelMessageCatalog;
     const translator = createTranslator({
       locale,
-      messages: messages ?? enMessages,
-      fallbackMessages: enMessages,
+      messages: messages ?? fallback,
+      fallbackMessages: fallback,
       brand,
     });
     return {
@@ -94,7 +104,7 @@ export function I18nProvider({
       rich: buildRichHelper(translator),
       translator,
     };
-  }, [locale, messages, brand]);
+  }, [locale, messages, fallbackMessages, brand]);
 
   return createElement(I18nContext.Provider, { value }, children);
 }

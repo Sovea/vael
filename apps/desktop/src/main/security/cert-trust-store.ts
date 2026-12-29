@@ -1,7 +1,14 @@
 import crypto from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import type { RuntimeLocale } from "@vael/i18n";
+import { createSyncTranslator } from "@vael/i18n/sync";
+import { BRAND } from "@vael/shared";
 import { extractOrigin } from "../../common/utils/window.js";
+
+export interface CertTrustStoreOptions {
+  readonly getLocale?: () => RuntimeLocale;
+}
 
 export interface TrustedCertificateRecord {
   readonly origin: string;
@@ -45,11 +52,17 @@ export function normalizeCertFingerprint(raw: string): string {
  */
 export class CertTrustStore {
   private readonly filePath: string;
+  private readonly getLocale?: () => RuntimeLocale;
   private records = new Map<string, TrustedCertificateRecord>();
 
-  constructor(userDataDir: string) {
+  constructor(userDataDir: string, options: CertTrustStoreOptions = {}) {
     this.filePath = path.join(path.resolve(userDataDir), "trusted-certs.json");
+    this.getLocale = options.getLocale;
     this.loadFromDisk();
+  }
+
+  private getTranslator(locale?: RuntimeLocale) {
+    return createSyncTranslator(locale ?? this.getLocale?.() ?? "en", BRAND);
   }
 
   private loadFromDisk(): void {
@@ -103,11 +116,15 @@ export class CertTrustStore {
     return Array.from(this.records.values()).sort((a, b) => a.origin.localeCompare(b.origin));
   }
 
-  trustCertificate(input: Omit<TrustedCertificateRecord, "trustedAt">): TrustedCertificateRecord {
+  trustCertificate(
+    input: Omit<TrustedCertificateRecord, "trustedAt">,
+    locale?: RuntimeLocale,
+  ): TrustedCertificateRecord {
     const origin = extractOrigin(input.origin);
     const fingerprint = normalizeCertFingerprint(input.fingerprint);
     if (!origin?.startsWith("https://") || !fingerprint) {
-      throw new Error("Certificate trust requires a valid https:// origin and fingerprint.");
+      const { t } = this.getTranslator(locale);
+      throw new Error(t("desktop.cert.invalidTrustInput"));
     }
     const record: TrustedCertificateRecord = {
       origin,
@@ -133,17 +150,19 @@ export class CertTrustStore {
     rawUrl: string,
     cert: CertificateCandidate,
     trustedHubOrigins: ReadonlySet<string>,
+    locale?: RuntimeLocale,
   ): CertificateEvaluation {
+    const { t } = this.getTranslator(locale);
     const origin = extractOrigin(rawUrl);
     if (!origin?.startsWith("https://")) {
-      return { decision: "deny", reason: "Not an HTTPS origin." };
+      return { decision: "deny", reason: t("desktop.cert.notHttpsOrigin") };
     }
     if (!trustedHubOrigins.has(origin)) {
-      return { decision: "deny", reason: "Origin is not a registered Hub." };
+      return { decision: "deny", reason: t("desktop.cert.unregisteredHubOrigin") };
     }
     const fingerprint = normalizeCertFingerprint(cert.fingerprint);
     if (!fingerprint) {
-      return { decision: "deny", reason: "Certificate fingerprint is empty." };
+      return { decision: "deny", reason: t("desktop.cert.emptyFingerprint") };
     }
 
     const pinned = this.records.get(origin);
@@ -157,7 +176,7 @@ export class CertTrustStore {
         origin,
         fingerprint,
         subjectName: cert.subjectName || origin,
-        issuerName: cert.issuerName || "Unknown issuer",
+        issuerName: cert.issuerName || t("desktop.cert.unknownIssuer"),
         validExpiry: cert.validExpiry ?? 0,
         mismatch: Boolean(pinned && pinned.fingerprint !== fingerprint),
         previousFingerprint: pinned?.fingerprint ?? null,

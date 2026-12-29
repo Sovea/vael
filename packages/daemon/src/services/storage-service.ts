@@ -223,7 +223,12 @@ export class StorageService extends ControlPlaneService {
   async pruneNodeMergedBranches(nodeId: string): Promise<NodePruneMergedBranchesResult> {
     const executor = this.ctx.executors.get(nodeId);
     if (!executor?.pruneMergedBranches) {
-      throw new VaelError("NODE_OFFLINE", `Execution node '${nodeId}' is offline or unsupported`);
+      throw new VaelError(
+        "NODE_OFFLINE",
+        `Execution node '${nodeId}' is offline or unsupported`,
+        undefined,
+        { key: "errors.node.offline", params: { nodeName: nodeId } },
+      );
     }
     this.services.nodes.assertNodeCapability(
       nodeId,

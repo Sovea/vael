@@ -1,7 +1,21 @@
 export const desktopEn = {
+  "cert.emptyFingerprint": "Certificate fingerprint is empty.",
+  "cert.invalidTrustInput": "Certificate trust requires a valid https:// origin and fingerprint.",
+  "cert.notHttpsOrigin": "Not an HTTPS origin.",
+  "cert.unknownIssuer": "Unknown issuer",
+  "cert.unregisteredHubOrigin": "Origin is not a registered Hub.",
   "dialog.exportBundle.filterName": "{brand} Hub Backup",
   "dialog.exportBundle.title": "Export {brand} Hub Backup",
   "dialog.pickDirectory.title": "Select Folder",
+  "ipc.hubNotFound": 'Hub "{hubId}" was not found.',
+  "ipc.interactiveAuthUnavailable": "Interactive Hub authentication is unavailable.",
+  "ipc.invalidHubUrl": "Enter a valid http:// or https:// Hub URL.",
+  "ipc.invalidNodeUrl": "Invalid direct Node endpoint URL.",
+  "ipc.keychainNotConfigured": "OS keychain storage is not configured.",
+  "ipc.localHubAlreadyEmbedded":
+    "The local Hub already embeds an execution node on this machine; no duplicate standalone node is needed.",
+  "ipc.targetRemoteHubNotFound": "Selected target remote Hub was not found.",
+  "ipc.unableToReachHub": "Unable to reach {url}",
   "launcher.brand.subtitle": "Desktop Workspace",
   "launcher.cert.fingerprintChanged": "Certificate fingerprint changed",
   "launcher.cert.origin": "Origin: <mono>{origin}</mono>",
@@ -107,10 +121,58 @@ export const desktopEn = {
   "menu.file.switchHub": "Switch Hub / Launcher…",
   "menu.view": "View",
   "menu.window": "Window",
+  "probe.accessChallenge403":
+    "Access challenge required (HTTP 403). Sign in through the isolated window or configure Proxy Headers.",
+  "probe.accessDenied403":
+    "Access denied by upstream proxy or gateway (HTTP 403). Sign in or configure Proxy Headers.",
+  "probe.authRequired401":
+    "Authentication required by upstream proxy (HTTP 401). Sign in or configure Proxy Headers.",
+  "probe.authRequiredHttp":
+    "Authentication required (HTTP {status}). Sign in or configure Proxy Headers.",
+  "probe.gatewaySignInPage":
+    "Authentication required — upstream proxy returned a sign-in page instead of {brand} /health.",
+  "probe.htmlResponse":
+    "Endpoint returned HTML instead of {brand} /health. It may be behind a login gateway or not a {brand} Hub.",
+  "probe.httpBasicRequired":
+    "HTTP Basic authentication required (HTTP 401). Configure credentials in Proxy Auth or sign in.",
+  "probe.httpStatusError": "Hub responded with HTTP {status}",
+  "probe.invalidHealthResponse": "Endpoint did not return a valid {brand} /health response.",
+  "probe.invalidUrl":
+    "Invalid Hub URL. Use http:// or https:// followed by a hostname and optional port.",
+  "probe.ssoRedirect":
+    "Authentication required — redirected to {host}. Sign in or configure Proxy Headers.",
+  "probe.timeout": "Timed out after {timeoutMs}ms",
+  "probe.tlsUntrusted":
+    "Untrusted HTTPS certificate. Open the Hub once to inspect and trust its SHA-256 fingerprint.",
   "role.allInOne": "Hub + Local Node",
   "role.panelNode": "Panel + Local Node",
   "role.panelOnly": "Panel Only",
   "role.panelServer": "Hub Only",
+  "sidecar.daemonExitedEarly":
+    "Managed {daemonBin} exited early with code {code}. Inspect {logFile}.",
+  "sidecar.daemonRuntimeUnavailable":
+    "Bundled {daemonBin} runtime is unavailable. Build the workspace or stage the sidecar runtime first.",
+  "sidecar.daemonStartTimeout":
+    "Managed {daemonBin} did not become healthy within 12s. Inspect {logFile}.",
+  "sidecar.incompatibleProtocol": "Incompatible Hub protocol version.",
+  "sidecar.invalidTargetHubUrl": "Invalid target Hub URL.",
+  "sidecar.localAlreadyRunning":
+    "A local {daemonBin} instance is already running at {url}. Attach to it instead of starting a second server.",
+  "sidecar.localHubAlreadyEmbedded":
+    "The local Hub already includes an embedded execution node on this machine. No standalone node is needed.",
+  "sidecar.nodeAuthProxyRequired":
+    "This Hub sits behind an authenticating proxy. Configure Proxy Headers (e.g. Cloudflare Access Service Token) or set a direct LAN/Tailscale Node URL in the Hub's shield settings.",
+  "sidecar.nodeRuntimeUnavailable":
+    "Bundled {nodeBin} runtime is unavailable. Build the workspace or stage the sidecar runtime first.",
+  "sidecar.pairingCodeRefused": "Hub refused to issue a pairing code (HTTP {status}).",
+  "sidecar.pairingExchangeFailed": "Pairing code exchange failed (HTTP {status}).",
+  "sidecar.remoteHubAuthRequired":
+    "This remote Hub requires authentication. Provide a Hub bearer token or a one-time pairing code from Settings → Machines.",
+  "sidecar.startCancelled": "Starting local server was cancelled.",
+  "sidecar.targetHubUnreachable": "Target Hub {url} is not reachable.",
+  "sidecar.upgradeFailed":
+    "Automatic CLI upgrade failed ({error}). Run `{cli} update` in your terminal.",
+  "sidecar.upgradeSucceeded": "Updated {brand} service successfully.",
   "transport.actions.clearSession": "Clear session",
   "transport.actions.saveAndTest": "Save & Test",
   "transport.actions.signInWindow": "Sign-in window",

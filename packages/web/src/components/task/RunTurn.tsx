@@ -819,6 +819,7 @@ export const RunTurn = memo(function RunTurn({
         hasPendingPermission,
         hasPendingDecision,
         hasDeltaContext,
+        t,
       }),
     [
       run,
@@ -828,6 +829,7 @@ export const RunTurn = memo(function RunTurn({
       hasPendingPermission,
       hasPendingDecision,
       hasDeltaContext,
+      t,
     ],
   );
   const showLiveClock =

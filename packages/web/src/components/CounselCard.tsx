@@ -714,7 +714,7 @@ function AdviserProgress({ runId }: { runId: string }) {
     for (let i = blocks.length - 1; i >= 0; i -= 1) {
       const block = blocks[i];
       if (block?.kind === "tool" && block.tool.status === "running") {
-        return formatToolFrontierLine(block.tool);
+        return formatToolFrontierLine(block.tool, t);
       }
     }
     return null;

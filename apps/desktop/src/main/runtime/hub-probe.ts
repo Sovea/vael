@@ -1,3 +1,5 @@
+import type { RuntimeLocale } from "@vael/i18n";
+import { createSyncTranslator } from "@vael/i18n/sync";
 import { BRAND, sanitizeCustomHttpHeaders } from "@vael/shared";
 import type { HubAuthHint, HubProbeResult, HubProbeStatus } from "../../common/types.js";
 import { normalizeHubUrl } from "../../common/utils/window.js";
@@ -8,6 +10,8 @@ export interface ProbeHubOptions {
   readonly fetchFn?: typeof fetch;
   /** Optional custom HTTP headers (e.g. Service Token or Basic Auth) for this probe. */
   readonly headers?: Record<string, string>;
+  /** Locale for user-facing probe error messages (defaults to `"en"`). */
+  readonly locale?: RuntimeLocale;
 }
 
 export function defaultLocalHubUrl(): string {
@@ -103,12 +107,13 @@ export async function probeHubHealth(
   rawUrl: string,
   options: ProbeHubOptions = {},
 ): Promise<HubProbeResult> {
+  const { t } = createSyncTranslator(options.locale ?? "en", BRAND);
   const normalized = normalizeHubUrl(rawUrl);
   if (!normalized) {
     return buildProbeFailure({
       status: "unreachable",
       url: rawUrl,
-      error: "Invalid Hub URL. Use http:// or https:// followed by a hostname and optional port.",
+      error: t("desktop.probe.invalidUrl"),
     });
   }
 
@@ -167,9 +172,7 @@ export async function probeHubHealth(
         redirectTarget: redirectedCrossOrigin ? finalUrlRaw : null,
         httpStatus: 401,
         latencyMs,
-        error: isBasic
-          ? "HTTP Basic authentication required (HTTP 401). Configure credentials in Proxy Auth or sign in."
-          : "Authentication required by upstream proxy (HTTP 401). Sign in or configure Proxy Headers.",
+        error: isBasic ? t("desktop.probe.httpBasicRequired") : t("desktop.probe.authRequired401"),
       });
     }
 
@@ -185,8 +188,8 @@ export async function probeHubHealth(
         httpStatus: 403,
         latencyMs,
         error: cfMitigated
-          ? "Access challenge required (HTTP 403). Sign in through the isolated window or configure Proxy Headers."
-          : "Access denied by upstream proxy or gateway (HTTP 403). Sign in or configure Proxy Headers.",
+          ? t("desktop.probe.accessChallenge403")
+          : t("desktop.probe.accessDenied403"),
       });
     }
 
@@ -200,7 +203,7 @@ export async function probeHubHealth(
         redirectTarget: finalUrlRaw,
         httpStatus: res.status,
         latencyMs,
-        error: `Authentication required — redirected to ${finalParsed.host}. Sign in or configure Proxy Headers.`,
+        error: t("desktop.probe.ssoRedirect", { host: finalParsed.host }),
       });
     }
 
@@ -215,7 +218,7 @@ export async function probeHubHealth(
           redirectTarget: finalUrlRaw,
           httpStatus: res.status,
           latencyMs,
-          error: `Authentication required (HTTP ${res.status}). Sign in or configure Proxy Headers.`,
+          error: t("desktop.probe.authRequiredHttp", { status: res.status }),
         });
       }
       return buildProbeFailure({
@@ -224,7 +227,7 @@ export async function probeHubHealth(
         resolvedUrl,
         httpStatus: res.status,
         latencyMs,
-        error: `Hub responded with HTTP ${res.status}`,
+        error: t("desktop.probe.httpStatusError", { status: res.status }),
       });
     }
 
@@ -279,7 +282,7 @@ export async function probeHubHealth(
           redirectTarget: redirectedAwayFromHealth ? finalUrlRaw : null,
           httpStatus: res.status,
           latencyMs,
-          error: `Authentication required — upstream proxy returned a sign-in page instead of ${BRAND.name} /health.`,
+          error: t("desktop.probe.gatewaySignInPage", { brand: BRAND.name }),
         });
       }
 
@@ -291,7 +294,7 @@ export async function probeHubHealth(
         resolvedUrl,
         httpStatus: res.status,
         latencyMs,
-        error: `Endpoint returned HTML instead of ${BRAND.name} /health. It may be behind a login gateway or not a ${BRAND.name} Hub.`,
+        error: t("desktop.probe.htmlResponse", { brand: BRAND.name }),
       });
     }
 
@@ -301,21 +304,20 @@ export async function probeHubHealth(
       resolvedUrl,
       httpStatus: res.status,
       latencyMs,
-      error: `Endpoint did not return a valid ${BRAND.name} /health response.`,
+      error: t("desktop.probe.invalidHealthResponse", { brand: BRAND.name }),
     });
   } catch (err) {
     if (isTlsCertificateError(err)) {
       return buildProbeFailure({
         status: "tls_untrusted",
         url: normalized,
-        error:
-          "Untrusted HTTPS certificate. Open the Hub once to inspect and trust its SHA-256 fingerprint.",
+        error: t("desktop.probe.tlsUntrusted"),
       });
     }
 
     const message =
       controller.signal.aborted && !options.signal?.aborted
-        ? `Timed out after ${timeoutMs}ms`
+        ? t("desktop.probe.timeout", { timeoutMs })
         : err instanceof Error
           ? err.message
           : String(err);

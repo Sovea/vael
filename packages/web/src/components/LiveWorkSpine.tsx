@@ -212,7 +212,7 @@ function SettledToolRow({
     };
   }, [expanded, isTruncated, runId, tool.id]);
 
-  const desc = useMemo(() => describeToolActivity(effectiveTool), [effectiveTool]);
+  const desc = useMemo(() => describeToolActivity(effectiveTool, t), [effectiveTool, t]);
   const inputText = useMemo(
     () => formatToolPayload(effectiveTool.input, hydratedTool ? 16_000 : 4000),
     [effectiveTool.input, hydratedTool],
@@ -546,6 +546,7 @@ export function LiveWorkSpine({
         hasPendingDecision,
         hasDeltaContext,
         idlePlaceholder,
+        t,
       }),
     [
       run,
@@ -556,12 +557,13 @@ export function LiveWorkSpine({
       hasPendingDecision,
       hasDeltaContext,
       idlePlaceholder,
+      t,
     ],
   );
 
   const timeline = useMemo(
-    () => segmentTurnBlocks(blocks, live.activeTools.length),
-    [blocks, live.activeTools.length],
+    () => segmentTurnBlocks(blocks, live.activeTools.length, t),
+    [blocks, live.activeTools.length, t],
   );
   const { segments, allProcessEntries, finalText } = timeline;
 
@@ -863,7 +865,7 @@ export function LiveWorkSpine({
                 {live.phase === "tools" && live.activeTools.length > 0 && (
                   <div className={styles.parallelTools}>
                     {live.activeTools.map((tool) => {
-                      const desc = describeToolActivity(tool);
+                      const desc = describeToolActivity(tool, t);
                       const toolFilePath = desc.filePath;
                       return (
                         <div key={tool.id} className={styles.parallelToolBlock}>

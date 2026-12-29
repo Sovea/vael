@@ -17,10 +17,8 @@ export const errorsEn = {
   "code.STALE_DISPATCH": "This run was superseded by a newer dispatch.",
   "code.UNAUTHORIZED": "Authentication required.",
   "code.VALIDATION_ERROR": "Invalid request parameters.",
-  "network.unreachable": "Could not reach the Hub server.",
   "node.offline": "Node {nodeName} is offline.",
   "pairing.expired": "This pairing code has expired or was already used.",
   "repo.notFound": "Repository was not found.",
   "task.notFound": "Task was not found.",
-  unknown: "Something went wrong. Please try again.",
 } as const satisfies Record<string, string>;

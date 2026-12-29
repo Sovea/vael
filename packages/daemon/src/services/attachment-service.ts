@@ -138,6 +138,8 @@ export class AttachmentService extends ControlPlaneService {
       throw new VaelError(
         "VALIDATION_ERROR",
         `Attachment exceeds maximum size of ${limitMb} MB (${(input.buffer.byteLength / (1024 * 1024)).toFixed(1)} MB provided)`,
+        undefined,
+        { key: "errors.attachment.sizeExceeded", params: { maxMb: limitMb } },
       );
     }
 

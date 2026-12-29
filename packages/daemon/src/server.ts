@@ -277,7 +277,17 @@ export class VaelServer {
         this.authToken &&
         !constantTimeEquals(parseBearerToken(c.req.header("authorization")), this.authToken)
       ) {
-        return c.json({ error: { code: "UNAUTHORIZED", message: "Invalid auth token" } }, 401);
+        const hasBearer = Boolean(parseBearerToken(c.req.header("authorization")));
+        return c.json(
+          {
+            error: {
+              code: "UNAUTHORIZED",
+              message: "Invalid auth token",
+              i18n: { key: hasBearer ? "errors.auth.invalidToken" : "errors.auth.required" },
+            },
+          },
+          401,
+        );
       }
       const migrated = this.hubHandoff.getMigratedState();
       if (

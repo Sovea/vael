@@ -1,9 +1,12 @@
+import type { Translator, VaelMessageCatalog } from "@vael/i18n";
 import {
   type RunRecord,
   type RunToolCallRecord,
   type RunTranscriptBlock,
   stripMarkdownToPlainText,
 } from "@vael/shared";
+
+type TranslateFn = Translator<VaelMessageCatalog>["t"];
 
 export type ToolCategory =
   | "read"
@@ -161,6 +164,86 @@ const CATEGORY_VERBS: Record<
   think: { active: "Thinking", done: "Reasoned", failed: "Reasoning failed", mutating: false },
   other: { active: "Running", done: "Ran", failed: "Failed", mutating: false },
 };
+
+function resolveCategoryVerbs(
+  category: ToolCategory,
+  t?: TranslateFn,
+): { active: string; done: string; failed: string; mutating: boolean } {
+  const fallback = CATEGORY_VERBS[category];
+  if (!t) return fallback;
+  switch (category) {
+    case "read":
+      return {
+        active: t("tasks.liveActivity.verb.read.active"),
+        done: t("tasks.liveActivity.verb.read.done"),
+        failed: t("tasks.liveActivity.verb.read.failed"),
+        mutating: fallback.mutating,
+      };
+    case "edit":
+      return {
+        active: t("tasks.liveActivity.verb.edit.active"),
+        done: t("tasks.liveActivity.verb.edit.done"),
+        failed: t("tasks.liveActivity.verb.edit.failed"),
+        mutating: fallback.mutating,
+      };
+    case "delete":
+      return {
+        active: t("tasks.liveActivity.verb.delete.active"),
+        done: t("tasks.liveActivity.verb.delete.done"),
+        failed: t("tasks.liveActivity.verb.delete.failed"),
+        mutating: fallback.mutating,
+      };
+    case "move":
+      return {
+        active: t("tasks.liveActivity.verb.move.active"),
+        done: t("tasks.liveActivity.verb.move.done"),
+        failed: t("tasks.liveActivity.verb.move.failed"),
+        mutating: fallback.mutating,
+      };
+    case "search":
+      return {
+        active: t("tasks.liveActivity.verb.search.active"),
+        done: t("tasks.liveActivity.verb.search.done"),
+        failed: t("tasks.liveActivity.verb.search.failed"),
+        mutating: fallback.mutating,
+      };
+    case "execute":
+      return {
+        active: t("tasks.liveActivity.verb.execute.active"),
+        done: t("tasks.liveActivity.verb.execute.done"),
+        failed: t("tasks.liveActivity.verb.execute.failed"),
+        mutating: fallback.mutating,
+      };
+    case "delegate":
+      return {
+        active: t("tasks.liveActivity.verb.delegate.active"),
+        done: t("tasks.liveActivity.verb.delegate.done"),
+        failed: t("tasks.liveActivity.verb.delegate.failed"),
+        mutating: fallback.mutating,
+      };
+    case "fetch":
+      return {
+        active: t("tasks.liveActivity.verb.fetch.active"),
+        done: t("tasks.liveActivity.verb.fetch.done"),
+        failed: t("tasks.liveActivity.verb.fetch.failed"),
+        mutating: fallback.mutating,
+      };
+    case "think":
+      return {
+        active: t("tasks.liveActivity.verb.think.active"),
+        done: t("tasks.liveActivity.verb.think.done"),
+        failed: t("tasks.liveActivity.verb.think.failed"),
+        mutating: fallback.mutating,
+      };
+    case "other":
+      return {
+        active: t("tasks.liveActivity.verb.other.active"),
+        done: t("tasks.liveActivity.verb.other.done"),
+        failed: t("tasks.liveActivity.verb.other.failed"),
+        mutating: fallback.mutating,
+      };
+  }
+}
 
 const ACP_KIND_TO_CATEGORY: Record<string, ToolCategory> = {
   read: "read",
@@ -386,7 +469,10 @@ function extractOutputPreview(output: unknown): string | null {
  * Translates any ACP / MCP tool call record into a human-readable verb, category, target, and
  * clickable file path without depending on a single provider's tool naming conventions.
  */
-export function describeToolActivity(tool: RunToolCallRecord): ToolActivityDescriptor {
+export function describeToolActivity(
+  tool: RunToolCallRecord,
+  t?: TranslateFn,
+): ToolActivityDescriptor {
   const inputRec = isRecord(tool.input) ? tool.input : null;
   const rawKind = tool.kind?.toLowerCase().trim() ?? "";
   const acpCategory = rawKind ? (ACP_KIND_TO_CATEGORY[rawKind] ?? null) : null;
@@ -403,7 +489,7 @@ export function describeToolActivity(tool: RunToolCallRecord): ToolActivityDescr
     classifyByInputShape(tool.input) ??
     "other";
 
-  const verbs = CATEGORY_VERBS[category];
+  const verbs = resolveCategoryVerbs(category, t);
   const filePath = extractToolFilePath(tool.input);
 
   let target: string | null = null;
@@ -488,8 +574,8 @@ export function extractThoughtWhisper(text: string): { focus: string | null; tai
 }
 
 /** Formats a single-line human summary for a single active tool (used in pills & subagents). */
-export function formatToolFrontierLine(tool: RunToolCallRecord): string {
-  const desc = describeToolActivity(tool);
+export function formatToolFrontierLine(tool: RunToolCallRecord, t?: TranslateFn): string {
+  const desc = describeToolActivity(tool, t);
   return desc.target ? `${desc.activeVerb} ${desc.target}` : desc.activeVerb;
 }
 
@@ -510,6 +596,7 @@ export function deriveRunLiveState(params: {
   hasPendingDecision?: boolean;
   hasDeltaContext?: boolean;
   idlePlaceholder?: string;
+  t?: TranslateFn;
 }): RunLiveSummary {
   const {
     run,
@@ -520,6 +607,7 @@ export function deriveRunLiveState(params: {
     hasPendingDecision = false,
     hasDeltaContext = false,
     idlePlaceholder,
+    t,
   } = params;
 
   const isStreaming =
@@ -564,15 +652,24 @@ export function deriveRunLiveState(params: {
   if (hasPendingPermission) blockedReason = "permission";
   else if (hasPendingDecision || run.status === "waiting_decision") blockedReason = "decision";
 
-  let wakingLabel = idlePlaceholder?.replace(/\.+$/, "") || "Waking session";
+  let wakingLabel =
+    idlePlaceholder?.replace(/[.…]+$/, "") ||
+    (t ? t("tasks.liveActivity.waking.default") : "Waking session");
   if (run.id?.startsWith("opt_")) {
-    wakingLabel = "Sending";
+    wakingLabel = t ? t("tasks.liveActivity.waking.sending") : "Sending";
   } else if (run.status === "queued") {
-    wakingLabel = mountEventCount > 0 ? "Preparing workspace" : "Starting workspace";
+    wakingLabel =
+      mountEventCount > 0
+        ? t
+          ? t("tasks.liveActivity.waking.preparingWorkspace")
+          : "Preparing workspace"
+        : t
+          ? t("tasks.liveActivity.waking.startingWorkspace")
+          : "Starting workspace";
   } else if (run.status === "waiting_node") {
-    wakingLabel = "Waiting for machine";
+    wakingLabel = t ? t("tasks.liveActivity.waking.waitingMachine") : "Waiting for machine";
   } else if (hasDeltaContext && blocks.length === 0) {
-    wakingLabel = "Syncing context";
+    wakingLabel = t ? t("tasks.liveActivity.waking.syncingContext") : "Syncing context";
   }
 
   let phase: RunLivePhase = "settled";
@@ -605,24 +702,45 @@ export function deriveRunLiveState(params: {
   let frontierLabel = wakingLabel;
   if (phase === "blocked") {
     frontierLabel =
-      blockedReason === "permission" ? "Approval needed" : "Waiting for your decision";
+      blockedReason === "permission"
+        ? t
+          ? t("tasks.liveActivity.frontier.approvalNeeded")
+          : "Approval needed"
+        : t
+          ? t("tasks.liveActivity.frontier.waitingDecision")
+          : "Waiting for your decision";
   } else if (phase === "tools" && activeTools.length > 0) {
     const first = activeTools[0];
     if (first && activeTools.length === 1) {
-      frontierLabel = formatToolFrontierLine(first);
+      frontierLabel = formatToolFrontierLine(first, t);
     } else if (first) {
-      const desc = describeToolActivity(first);
-      frontierLabel = `${desc.activeVerb} (${activeTools.length} active)`;
+      const desc = describeToolActivity(first, t);
+      frontierLabel = t
+        ? t("tasks.liveActivity.frontier.toolsActive", {
+            verb: desc.activeVerb,
+            count: activeTools.length,
+          })
+        : `${desc.activeVerb} (${activeTools.length} active)`;
     }
   } else if (phase === "subagents") {
     frontierLabel =
       waitingChildrenCount > 0
-        ? `Waiting on ${waitingChildrenCount} subagent${waitingChildrenCount > 1 ? "s" : ""}`
-        : "Coordinating subagents";
+        ? t
+          ? t("tasks.liveActivity.frontier.waitingSubagents", { count: waitingChildrenCount })
+          : `Waiting on ${waitingChildrenCount} subagent${waitingChildrenCount > 1 ? "s" : ""}`
+        : t
+          ? t("tasks.liveActivity.frontier.coordinatingSubagents")
+          : "Coordinating subagents";
   } else if (phase === "thinking") {
-    frontierLabel = whisper?.focus ? `Thinking — ${whisper.focus}` : "Thinking";
+    frontierLabel = whisper?.focus
+      ? t
+        ? t("tasks.liveActivity.frontier.thinkingFocus", { focus: whisper.focus })
+        : `Thinking — ${whisper.focus}`
+      : t
+        ? t("tasks.liveActivity.frontier.thinking")
+        : "Thinking";
   } else if (phase === "streaming") {
-    frontierLabel = "Writing response";
+    frontierLabel = t ? t("tasks.liveActivity.frontier.writingResponse") : "Writing response";
   }
 
   // Editorial completion receipt (e.g., "Worked 23s — 7 steps, 2 files edited").
@@ -634,48 +752,86 @@ export function deriveRunLiveState(params: {
 
   const detailParts: string[] = [];
   if (stepCount > 0) {
-    detailParts.push(`${stepCount} step${stepCount === 1 ? "" : "s"}`);
+    detailParts.push(
+      t
+        ? t("tasks.liveActivity.detail.steps", { count: stepCount })
+        : `${stepCount} step${stepCount === 1 ? "" : "s"}`,
+    );
   }
   if (editedFileCount > 0) {
-    detailParts.push(`${editedFileCount} file${editedFileCount === 1 ? "" : "s"} edited`);
+    detailParts.push(
+      t
+        ? t("tasks.liveActivity.detail.filesEdited", { count: editedFileCount })
+        : `${editedFileCount} file${editedFileCount === 1 ? "" : "s"} edited`,
+    );
   }
   if (stepCount === 0 && thoughtCount > 0) {
-    detailParts.push(`${thoughtCount} reasoning note${thoughtCount === 1 ? "" : "s"}`);
+    detailParts.push(
+      t
+        ? t("tasks.liveActivity.detail.reasoningNotes", { count: thoughtCount })
+        : `${thoughtCount} reasoning note${thoughtCount === 1 ? "" : "s"}`,
+    );
   }
 
   const isRedirected = run.status === "cancelled" && run.interruptedReason === "steered";
   const isStopped = isUserStoppedRun(run);
+  const detailText = detailParts.join(", ");
 
   let receiptLabel: string;
   if (isRedirected) {
     if (durationText && detailParts.length > 0) {
-      receiptLabel = `Redirected after ${durationText} — ${detailParts.join(", ")}`;
+      receiptLabel = t
+        ? t("tasks.liveActivity.receipt.redirectedAfterDetail", {
+            duration: durationText,
+            detail: detailText,
+          })
+        : `Redirected after ${durationText} — ${detailText}`;
     } else if (detailParts.length > 0) {
-      receiptLabel = `Redirected — ${detailParts.join(", ")}`;
+      receiptLabel = t
+        ? t("tasks.liveActivity.receipt.redirectedDetail", { detail: detailText })
+        : `Redirected — ${detailText}`;
     } else if (durationText) {
-      receiptLabel = `Redirected after ${durationText}`;
+      receiptLabel = t
+        ? t("tasks.liveActivity.receipt.redirectedAfter", { duration: durationText })
+        : `Redirected after ${durationText}`;
     } else {
-      receiptLabel = "Redirected";
+      receiptLabel = t ? t("tasks.liveActivity.receipt.redirected") : "Redirected";
     }
   } else if (isStopped) {
     if (durationText && detailParts.length > 0) {
-      receiptLabel = `Stopped after ${durationText} — ${detailParts.join(", ")}`;
+      receiptLabel = t
+        ? t("tasks.liveActivity.receipt.stoppedAfterDetail", {
+            duration: durationText,
+            detail: detailText,
+          })
+        : `Stopped after ${durationText} — ${detailText}`;
     } else if (detailParts.length > 0) {
-      receiptLabel = `Stopped — ${detailParts.join(", ")}`;
+      receiptLabel = t
+        ? t("tasks.liveActivity.receipt.stoppedDetail", { detail: detailText })
+        : `Stopped — ${detailText}`;
     } else {
-      receiptLabel = "Stopped";
+      receiptLabel = t ? t("tasks.liveActivity.receipt.stopped") : "Stopped";
     }
   } else if (durationText && detailParts.length > 0) {
     receiptLabel =
       stepCount === 0 && thoughtCount > 0
-        ? `Thought for ${durationText}`
-        : `Worked ${durationText} — ${detailParts.join(", ")}`;
+        ? t
+          ? t("tasks.liveActivity.receipt.thoughtFor", { duration: durationText })
+          : `Thought for ${durationText}`
+        : t
+          ? t("tasks.liveActivity.receipt.workedDetail", {
+              duration: durationText,
+              detail: detailText,
+            })
+          : `Worked ${durationText} — ${detailText}`;
   } else if (detailParts.length > 0) {
-    receiptLabel = detailParts.join(", ");
+    receiptLabel = detailText;
   } else if (durationText) {
-    receiptLabel = `Worked ${durationText}`;
+    receiptLabel = t
+      ? t("tasks.liveActivity.receipt.worked", { duration: durationText })
+      : `Worked ${durationText}`;
   } else {
-    receiptLabel = "Activity";
+    receiptLabel = t ? t("tasks.liveActivity.receipt.activity") : "Activity";
   }
 
   return {
@@ -699,18 +855,39 @@ function buildWorkGroupSummary(
   stepCount: number,
   editedFileCount: number,
   thoughtCount: number,
+  t?: TranslateFn,
 ): string {
   const parts: string[] = [];
   if (stepCount > 0) {
-    parts.push(`${stepCount} step${stepCount === 1 ? "" : "s"}`);
+    parts.push(
+      t
+        ? t("tasks.liveActivity.detail.steps", { count: stepCount })
+        : `${stepCount} step${stepCount === 1 ? "" : "s"}`,
+    );
   }
   if (editedFileCount > 0) {
-    parts.push(`${editedFileCount} file${editedFileCount === 1 ? "" : "s"} edited`);
+    parts.push(
+      t
+        ? t("tasks.liveActivity.detail.filesEdited", { count: editedFileCount })
+        : `${editedFileCount} file${editedFileCount === 1 ? "" : "s"} edited`,
+    );
   }
   if (stepCount === 0 && thoughtCount > 0) {
-    parts.push(thoughtCount === 1 ? "Reasoning note" : `${thoughtCount} reasoning notes`);
+    parts.push(
+      thoughtCount === 1
+        ? t
+          ? t("tasks.liveActivity.detail.reasoningNoteSingle")
+          : "Reasoning note"
+        : t
+          ? t("tasks.liveActivity.detail.reasoningNotes", { count: thoughtCount })
+          : `${thoughtCount} reasoning notes`,
+    );
   }
-  return parts.length > 0 ? parts.join(" · ") : "Activity";
+  return parts.length > 0
+    ? parts.join(" · ")
+    : t
+      ? t("tasks.liveActivity.receipt.activity")
+      : "Activity";
 }
 
 /**
@@ -721,6 +898,7 @@ function buildWorkGroupSummary(
 export function segmentTurnBlocks(
   blocks: readonly RunTranscriptBlock[],
   activeToolCount: number,
+  t?: TranslateFn,
 ): SegmentedTurnTimeline {
   const lastBlock = blocks[blocks.length - 1] ?? null;
   const hasTrailingFinalText =
@@ -749,7 +927,12 @@ export function segmentTurnBlocks(
       stepCount: pendingStepCount,
       editedFileCount,
       thoughtCount: pendingThoughtCount,
-      summaryLabel: buildWorkGroupSummary(pendingStepCount, editedFileCount, pendingThoughtCount),
+      summaryLabel: buildWorkGroupSummary(
+        pendingStepCount,
+        editedFileCount,
+        pendingThoughtCount,
+        t,
+      ),
     });
     workGroupIdx += 1;
     pendingEntries = [];

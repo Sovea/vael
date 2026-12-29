@@ -18,8 +18,16 @@ export const settingsEn = {
   "appearance.palette.harmony.coolSplit": "Split",
   "appearance.palette.harmony.monochrome": "Mono",
   "appearance.palette.harmony.warmGold": "Warm",
+  "appearance.palette.importError.empty": "Paste a JSON recipe or hex color.",
+  "appearance.palette.importError.invalidHex": "Invalid accent hex color (expected #RRGGBB).",
+  "appearance.palette.importError.missingAccent": 'Missing "accent" hex (e.g. "#8287F7").',
+  "appearance.palette.importError.notObject": "Expected a JSON object with an accent hex color.",
+  "appearance.palette.primaryHexAria": "Primary accent hex",
   "appearance.palette.primaryHue": "Primary hue",
+  "appearance.palette.primaryHueAria": "Primary accent hue",
+  "appearance.palette.quickAnchorsAria": "Quick hue anchors",
   "appearance.palette.quickAria": "Quick color palette",
+  "appearance.palette.recipeAria": "Theme JSON recipe",
   "appearance.palette.sectionTitle": "Color palette",
   "appearance.palette.surfaceTint": "Surface tint",
   "appearance.palette.tint.neutral": "Neutral",
@@ -253,6 +261,13 @@ export const settingsEn = {
   "interface.push.enableButton": "Enable push",
   "interface.push.enabledNotice": "Push notifications enabled on this device.",
   "interface.push.enablingButton": "Enabling…",
+  "interface.push.errIncompleteSubscription":
+    "Browser returned an incomplete PushSubscription payload.",
+  "interface.push.errPermissionDenied":
+    "Notification permission was denied. Enable notifications for {brand} in your device or browser settings.",
+  "interface.push.errPushManagerUnavailable":
+    "Service Worker PushManager is unavailable. Ensure {brand} is opened over HTTPS (and installed to Home Screen on iOS).",
+  "interface.push.errUnsupported": "This browser does not support Web Push notifications.",
   "interface.push.httpsWarning":
     "Web Push requires HTTPS. Enable native TLS on {daemonBin} under System & Security or open {brand} through an HTTPS reverse proxy.",
   "interface.push.iosWarning":
