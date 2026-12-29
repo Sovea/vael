@@ -32,7 +32,7 @@ export { parseFileReference };
 export interface MarkdownViewProps {
   content: string;
   mode?: "static" | "streaming";
-  /** Show the inline soft-glow dot caret at the active streaming edge. */
+  /** Show the inline vertical bar caret at the active streaming edge. */
   showCaret?: boolean;
   className?: string;
   /** Task ID used to authenticate and resolve inline workspace images */
@@ -569,7 +569,7 @@ export function MarkdownView({
         mode={effectiveMode}
         isAnimating={effectiveStreaming}
         animated={streamingAnimation}
-        caret={isStreamingMode && showCaret ? "circle" : undefined}
+        caret={isStreamingMode && showCaret ? "block" : undefined}
         parseIncompleteMarkdown={effectiveStreaming}
         cjk={true}
         plugins={plugins}

@@ -19,7 +19,7 @@ describe("Markdown streaming incomplete-syntax handling", () => {
     const source = readFileSync(markdownViewPath, "utf8");
     expect(source).toMatch(/isAnimating=\{effectiveStreaming\}/);
     expect(source).toMatch(/animated=\{streamingAnimation\}/);
-    expect(source).toMatch(/caret=\{isStreamingMode && showCaret \? "circle" : undefined\}/);
+    expect(source).toMatch(/caret=\{isStreamingMode && showCaret \? "block" : undefined\}/);
     expect(source).toMatch(/parseIncompleteMarkdown=\{effectiveStreaming\}/);
   });
 
