@@ -67,6 +67,7 @@ const FINISHED_RUN_TTL_MS = 60 * 60 * 1000;
 
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 export const DEFAULT_HUB_REQUEST_TIMEOUT_MS = 30_000;
+export const DEFAULT_SELF_UPDATE_WATCHDOG_MS = 180_000;
 
 interface ManagedRunEntry {
   runId: string;
@@ -89,9 +90,11 @@ export interface NodeRpcSessionOptions extends LocalNodeOptions {
   heartbeatIntervalMs?: number;
   hubLivenessTimeoutMs?: number;
   hubRequestTimeoutMs?: number;
+  selfUpdateWatchdogMs?: number;
   keepProcessAlive?: boolean;
   mcpBinPath?: string;
   onDrainComplete?: (info: NodeDrainCompleteInfo) => void;
+  spawnUpdaterFn?: typeof spawnDetachedPackageUpdater;
 }
 
 /**
@@ -105,6 +108,7 @@ export class NodeRpcSession {
   private readonly heartbeatIntervalMs: number;
   private readonly hubLivenessTimeoutMs: number;
   private readonly hubRequestTimeoutMs: number;
+  private readonly selfUpdateWatchdogMs: number;
   private readonly keepProcessAlive: boolean;
   private readonly mcpBinPath: string;
   private readonly dataDir: string;
@@ -115,6 +119,8 @@ export class NodeRpcSession {
     waitForIdle: boolean;
     proxy?: NodeProxyConfig;
   }) => Promise<NodeSelfUpdateResult>;
+  private readonly spawnUpdaterFn: typeof spawnDetachedPackageUpdater;
+  private selfUpdateWatchdog: ReturnType<typeof setTimeout> | null = null;
   private hubCapabilities = new Set<string>();
   private pendingSelfUpdate: {
     targetVersion: string;
@@ -153,11 +159,13 @@ export class NodeRpcSession {
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.hubLivenessTimeoutMs = options.hubLivenessTimeoutMs ?? this.heartbeatIntervalMs * 3;
     this.hubRequestTimeoutMs = options.hubRequestTimeoutMs ?? DEFAULT_HUB_REQUEST_TIMEOUT_MS;
+    this.selfUpdateWatchdogMs = options.selfUpdateWatchdogMs ?? DEFAULT_SELF_UPDATE_WATCHDOG_MS;
     this.keepProcessAlive = options.keepProcessAlive ?? false;
     this.mcpBinPath = options.mcpBinPath ?? defaultNodeMcpBinPath();
     this.dataDir = options.dataDir;
     this.onDrainComplete = options.onDrainComplete;
     this.customSelfUpdateHandler = options.onSelfUpdate;
+    this.spawnUpdaterFn = options.spawnUpdaterFn ?? spawnDetachedPackageUpdater;
     this.mcpBridge = new NodeMcpTunnelBridge((req) => this.proxyMcpRequestToHub(req));
     this.localNode.setFallbackHandoffResolver(async (runId, dispatchId) => {
       try {
@@ -237,6 +245,46 @@ export class NodeRpcSession {
       activeRuns,
       exiting,
     };
+  }
+
+  cancelDrain(): NodeDrainResult {
+    this.clearSelfUpdateWatchdog();
+    this.pendingSelfUpdate = null;
+    this.draining = false;
+    this.exitWhenIdle = false;
+    this.restartOnExit = false;
+    this.drainExitScheduled = false;
+    const activeRuns = this.getActiveRunCount();
+    this.sendNotification("node.statusUpdate", {
+      nodeId: this.descriptor.id,
+      status: "online",
+      activeRuns,
+    });
+    return {
+      draining: false,
+      activeRuns,
+      exiting: false,
+    };
+  }
+
+  private clearSelfUpdateWatchdog(): void {
+    if (this.selfUpdateWatchdog) {
+      clearTimeout(this.selfUpdateWatchdog);
+      this.selfUpdateWatchdog = null;
+    }
+  }
+
+  private armSelfUpdateWatchdog(targetVersion: string): void {
+    this.clearSelfUpdateWatchdog();
+    this.selfUpdateWatchdog = setTimeout(() => {
+      this.selfUpdateWatchdog = null;
+      if (!this.draining || this.pendingSelfUpdate) return;
+      console.error(
+        `[${BRAND.nodeBin}] Self-update to ${targetVersion} did not restart this node within ${Math.round(this.selfUpdateWatchdogMs / 1000)}s; clearing draining state. Inspect updater.log in ${this.dataDir}.`,
+      );
+      this.cancelDrain();
+    }, this.selfUpdateWatchdogMs);
+    this.selfUpdateWatchdog.unref();
   }
 
   /**
@@ -347,6 +395,7 @@ export class NodeRpcSession {
   }
 
   async dispose(): Promise<void> {
+    this.clearSelfUpdateWatchdog();
     await this.closeSocket();
     this.unsubscribeTerminalEvents();
     this.localNode.terminalManager.closeAll();
@@ -467,15 +516,21 @@ export class NodeRpcSession {
 
     // Mark draining immediately so the Hub stops dispatching new runs during package installation.
     this.requestDrain(false);
-    spawnDetachedPackageUpdater({
-      kind: "node",
-      packageName: meta.packageName,
-      targetVersion: input.targetVersion,
-      registryUrl,
-      updateStrategy: strategy,
-      dataDir: this.dataDir,
-      proxy: input.proxy,
-    });
+    try {
+      this.spawnUpdaterFn({
+        kind: "node",
+        packageName: meta.packageName,
+        targetVersion: input.targetVersion,
+        registryUrl,
+        updateStrategy: strategy,
+        dataDir: this.dataDir,
+        proxy: input.proxy,
+      });
+    } catch (err) {
+      this.cancelDrain();
+      throw err;
+    }
+    this.armSelfUpdateWatchdog(input.targetVersion);
     return {
       ok: true,
       status: "scheduled",
@@ -499,15 +554,24 @@ export class NodeRpcSession {
     if (pendingUpdate) {
       // Keep the drained node process alive while the detached updater installs the new package
       // and invokes `<cli> node restart` (so a transient install failure never strands the node).
-      spawnDetachedPackageUpdater({
-        kind: "node",
-        packageName: pendingUpdate.packageName,
-        targetVersion: pendingUpdate.targetVersion,
-        registryUrl: pendingUpdate.registryUrl,
-        updateStrategy: pendingUpdate.updateStrategy,
-        dataDir: this.dataDir,
-        proxy: pendingUpdate.proxy,
-      });
+      try {
+        this.spawnUpdaterFn({
+          kind: "node",
+          packageName: pendingUpdate.packageName,
+          targetVersion: pendingUpdate.targetVersion,
+          registryUrl: pendingUpdate.registryUrl,
+          updateStrategy: pendingUpdate.updateStrategy,
+          dataDir: this.dataDir,
+          proxy: pendingUpdate.proxy,
+        });
+        this.armSelfUpdateWatchdog(pendingUpdate.targetVersion);
+      } catch (err) {
+        console.error(
+          `[${BRAND.nodeBin}] Failed to launch deferred updater for ${pendingUpdate.targetVersion}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        this.cancelDrain();
+        return false;
+      }
       return true;
     }
     const restartOnExit = this.restartOnExit;

@@ -945,6 +945,8 @@ export class VaelServer {
           const params = msg.params as { status?: string } | undefined;
           if (params?.status === "draining") {
             this.controlPlane.setNodeDraining(remoteExecutor.descriptor.id);
+          } else if (params?.status === "online") {
+            this.controlPlane.setNodeOnline(remoteExecutor.descriptor.id);
           }
         } else if (msg.method === "node.runEvent" && remoteExecutor) {
           const params = msg.params as

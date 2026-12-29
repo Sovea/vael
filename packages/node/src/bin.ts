@@ -286,9 +286,12 @@ async function runServeMode(
           nodeId: resolvedNodeId,
           appVersion: server.descriptor.appVersion ?? null,
           activeRuns: server.getActiveRunCount(),
+          draining: server.isDraining(),
           mode: "serve",
         }),
-        drain: () => server.requestDrain(true),
+        drain: (opts) =>
+          server.requestDrain(opts?.exitWhenIdle ?? true, opts?.restartOnExit ?? false),
+        undrain: () => server.cancelDrain(),
         shutdown: () => void shutdown("IPC_SHUTDOWN"),
       },
     });
@@ -422,9 +425,12 @@ async function main(): Promise<void> {
           nodeId: resolvedNodeId,
           appVersion: client.descriptor.appVersion ?? null,
           activeRuns: client.getActiveRunCount(),
+          draining: client.isDraining(),
           mode: "join",
         }),
-        drain: () => client.requestDrain(true),
+        drain: (opts) =>
+          client.requestDrain(opts?.exitWhenIdle ?? true, opts?.restartOnExit ?? false),
+        undrain: () => client.cancelDrain(),
         shutdown: () => void shutdown("IPC_SHUTDOWN"),
       },
     });

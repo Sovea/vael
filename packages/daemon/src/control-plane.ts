@@ -568,6 +568,10 @@ export class VaelControlPlane {
     return this.services.nodes.setNodeDraining(nodeId);
   }
 
+  setNodeOnline(nodeId: string): NodeRecord {
+    return this.services.nodes.setNodeOnline(nodeId);
+  }
+
   drainNode(nodeId: string, input?: NodeDrainRequest): Promise<NodeDrainResult> {
     return this.services.nodes.drainNode(nodeId, input);
   }

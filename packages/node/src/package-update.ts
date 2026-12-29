@@ -16,6 +16,7 @@ import {
   type UpdateStrategy,
   VaelError,
 } from "@vael/shared";
+import { controlIpcEndpoint } from "./control-ipc.js";
 import {
   type ExecManagedFn,
   execManaged,
@@ -406,56 +407,116 @@ export async function installGlobalPackageVersion(options: {
   );
 }
 
+export interface ParsedRestartCliResult {
+  restarted: true;
+  pid: number | null;
+  appVersion: string | null;
+  ready: boolean;
+  backend: string | null;
+}
+
 /**
- * Spawns a detached background helper that installs the requested version and restarts the
- * managed Vael service (refreshing systemd/launchd/Windows task paths via the newly installed CLI).
+ * Parses and validates the JSON payload printed by `<cli> --json <daemon|node> restart`.
+ * Rejects silent exit-0 no-ops (empty stdout) and malformed responses so broken CLI builds
+ * never look like a successful restart.
  */
-export function spawnDetachedPackageUpdater(options: {
+export function parseRestartCliJsonOutput(stdout: string, label: string): ParsedRestartCliResult {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    throw new Error(
+      `${label} exited with code 0 but produced no output (the newly installed CLI may have failed to execute).`,
+    );
+  }
+
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    const lastBrace = trimmed.lastIndexOf("\n{");
+    if (lastBrace >= 0) {
+      try {
+        parsed = JSON.parse(trimmed.slice(lastBrace + 1));
+      } catch {
+        parsed = null;
+      }
+    }
+  }
+
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error(
+      `${label} did not return valid JSON restart confirmation (stdout: ${trimmed.slice(-300)}).`,
+    );
+  }
+
+  const rec = parsed as Record<string, unknown>;
+  if (rec.restarted !== true) {
+    throw new Error(
+      `${label} did not confirm restart (expected restarted=true, got ${JSON.stringify(rec.restarted)}).`,
+    );
+  }
+
+  return {
+    restarted: true,
+    pid: typeof rec.pid === "number" && Number.isFinite(rec.pid) ? rec.pid : null,
+    appVersion:
+      typeof rec.appVersion === "string" && rec.appVersion.trim() ? rec.appVersion.trim() : null,
+    ready: rec.ready === true,
+    backend: typeof rec.backend === "string" ? rec.backend : null,
+  };
+}
+
+export interface DetachedPackageUpdaterOptions {
   kind: "daemon" | "node";
   packageName: string;
   targetVersion: string;
   registryUrl: string;
   updateStrategy: "npm" | "pnpm";
   dataDir: string;
+  coLocatedNodeDataDir?: string | null;
   delayMs?: number;
   proxy?: NodeProxyConfig;
-}): void {
-  if (!isValidUpdateVersionTarget(options.targetVersion)) {
-    throw new VaelError(
-      "VALIDATION_ERROR",
-      `Invalid update target version '${options.targetVersion}'`,
-    );
-  }
-  const childEnv = buildUpdateProcessEnv(process.env, options.proxy);
+}
+
+/**
+ * Builds the self-contained Node helper script executed by `spawnDetachedPackageUpdater`.
+ * Exported for deterministic unit testing.
+ */
+export function buildDetachedUpdaterHelperScript(
+  options: DetachedPackageUpdaterOptions & {
+    childEnv: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+  },
+): string {
+  const platform = options.platform ?? process.platform;
   const spec = `${options.packageName}@${options.targetVersion.trim()}`;
   const rawInstallArgs =
     options.updateStrategy === "pnpm"
       ? ["add", "-g", spec, "--registry", options.registryUrl]
       : ["install", "-g", spec, "--registry", options.registryUrl];
   const pmInvocation = resolveSpawnInvocation(options.updateStrategy, rawInstallArgs, {
-    env: childEnv,
+    platform,
+    env: options.childEnv,
   });
   const resolvedDataDir = path.resolve(options.dataDir);
   const restartInvocation = resolveSpawnInvocation(
     BRAND.cli,
-    [options.kind, "restart", "--data-dir", resolvedDataDir],
-    { extraWinShims: [BRAND.cli], env: childEnv },
+    ["--json", options.kind, "restart", "--data-dir", resolvedDataDir],
+    { platform, extraWinShims: [BRAND.cli], env: options.childEnv },
   );
   const stopInvocation = resolveSpawnInvocation(
     BRAND.cli,
     [options.kind, "stop", "--data-dir", resolvedDataDir],
-    { extraWinShims: [BRAND.cli], env: childEnv },
+    { platform, extraWinShims: [BRAND.cli], env: options.childEnv },
   );
   const startInvocation = resolveSpawnInvocation(
     BRAND.cli,
     [options.kind, "start", "--data-dir", resolvedDataDir],
-    { extraWinShims: [BRAND.cli], env: childEnv },
+    { platform, extraWinShims: [BRAND.cli], env: options.childEnv },
   );
 
   const fmtInvocation = (inv: { command: string; args: string[]; shell: boolean }) => ({
-    command:
-      inv.shell && process.platform === "win32" ? quoteWindowsShellArg(inv.command) : inv.command,
-    args: inv.shell && process.platform === "win32" ? inv.args.map(quoteWindowsShellArg) : inv.args,
+    command: inv.shell && platform === "win32" ? quoteWindowsShellArg(inv.command) : inv.command,
+    args: inv.shell && platform === "win32" ? inv.args.map(quoteWindowsShellArg) : inv.args,
     shell: inv.shell,
   });
 
@@ -463,12 +524,47 @@ export function spawnDetachedPackageUpdater(options: {
   const restartRun = fmtInvocation(restartInvocation);
   const stopRun = fmtInvocation(stopInvocation);
   const startRun = fmtInvocation(startInvocation);
-  const stopBeforeInstall = process.platform === "win32" && options.updateStrategy === "npm";
+  const primaryIpcEndpoint = controlIpcEndpoint(options.kind, resolvedDataDir, { platform });
+
+  const resolvedCoLocatedNodeDir =
+    options.kind === "daemon" && options.coLocatedNodeDataDir
+      ? path.resolve(options.coLocatedNodeDataDir)
+      : null;
+  const coLocatedNode = resolvedCoLocatedNodeDir
+    ? {
+        dataDir: resolvedCoLocatedNodeDir,
+        ipcEndpoint: controlIpcEndpoint("node", resolvedCoLocatedNodeDir, { platform }),
+        restartRun: fmtInvocation(
+          resolveSpawnInvocation(
+            BRAND.cli,
+            ["--json", "node", "restart", "--wait-idle", "--data-dir", resolvedCoLocatedNodeDir],
+            { platform, extraWinShims: [BRAND.cli], env: options.childEnv },
+          ),
+        ),
+        stopRun: fmtInvocation(
+          resolveSpawnInvocation(
+            BRAND.cli,
+            ["node", "stop", "--data-dir", resolvedCoLocatedNodeDir],
+            { platform, extraWinShims: [BRAND.cli], env: options.childEnv },
+          ),
+        ),
+        startRun: fmtInvocation(
+          resolveSpawnInvocation(
+            BRAND.cli,
+            ["node", "start", "--data-dir", resolvedCoLocatedNodeDir],
+            { platform, extraWinShims: [BRAND.cli], env: options.childEnv },
+          ),
+        ),
+      }
+    : null;
+
+  const stopBeforeInstall = platform === "win32" && options.updateStrategy === "npm";
   const updaterLogPath = path.join(resolvedDataDir, "updater.log");
   const delayMs = options.delayMs ?? 400;
 
-  const helperScript = `
+  return `
     const fs = require("node:fs");
+    const net = require("node:net");
     const path = require("node:path");
     const { execFileSync } = require("node:child_process");
     const logPath = ${JSON.stringify(updaterLogPath)};
@@ -477,6 +573,55 @@ export function spawnDetachedPackageUpdater(options: {
         fs.mkdirSync(path.dirname(logPath), { recursive: true });
         fs.appendFileSync(logPath, "[" + new Date().toISOString() + "] " + msg + "\\n");
       } catch {}
+    };
+    const sendIpc = (endpoint, payload) => new Promise((resolve) => {
+      let settled = false;
+      let buf = "";
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { sock.destroy(); } catch {}
+        resolve(val);
+      };
+      const sock = net.createConnection(endpoint);
+      const timer = setTimeout(() => finish(null), 2000);
+      sock.once("connect", () => {
+        sock.write(JSON.stringify(payload) + "\\n", "utf8");
+      });
+      sock.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        const nl = buf.indexOf("\\n");
+        if (nl >= 0) {
+          try { finish(JSON.parse(buf.slice(0, nl).trim())); } catch { finish(null); }
+        }
+      });
+      sock.once("end", () => {
+        if (!settled && buf.trim()) {
+          try { finish(JSON.parse(buf.trim())); return; } catch {}
+        }
+        finish(null);
+      });
+      sock.once("error", () => finish(null));
+    });
+    const parseRestartJson = (label, rawOut) => {
+      const trimmed = String(rawOut || "").trim();
+      if (!trimmed) {
+        throw new Error(label + " exited with code 0 but produced no output (silent CLI no-op).");
+      }
+      let parsed = null;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        const idx = trimmed.lastIndexOf("\\n{");
+        if (idx >= 0) {
+          try { parsed = JSON.parse(trimmed.slice(idx + 1)); } catch {}
+        }
+      }
+      if (!parsed || typeof parsed !== "object" || parsed.restarted !== true) {
+        throw new Error(label + " did not confirm restart via JSON output: " + trimmed.slice(-300));
+      }
+      return parsed;
     };
     const run = (label, inv) => {
       log("Running " + label + ": " + inv.command + " " + inv.args.join(" "));
@@ -487,10 +632,18 @@ export function spawnDetachedPackageUpdater(options: {
         stdio: ["ignore", "pipe", "pipe"],
       });
       if (out && out.trim()) log(label + " stdout: " + out.trim().slice(-2000));
+      return out;
     };
-    setTimeout(() => {
+    setTimeout(async () => {
+      const coLocated = ${JSON.stringify(coLocatedNode)};
       let stoppedBeforeInstall = false;
+      let stoppedCoLocatedBeforeInstall = false;
+      let coLocatedRunning = false;
       try {
+        if (coLocated) {
+          const st = await sendIpc(coLocated.ipcEndpoint, { action: "status" });
+          coLocatedRunning = Boolean(st && st.ok);
+        }
         if (${JSON.stringify(stopBeforeInstall)}) {
           try {
             run("pre-install-stop", ${JSON.stringify(stopRun)});
@@ -498,9 +651,35 @@ export function spawnDetachedPackageUpdater(options: {
           } catch (stopErr) {
             log("pre-install-stop warning: " + (stopErr && stopErr.message ? stopErr.message : String(stopErr)));
           }
+          if (coLocated && coLocatedRunning) {
+            try {
+              run("pre-install-stop-node", coLocated.stopRun);
+              stoppedCoLocatedBeforeInstall = true;
+            } catch (stopErr) {
+              log("pre-install-stop-node warning: " + (stopErr && stopErr.message ? stopErr.message : String(stopErr)));
+            }
+          }
         }
         run("install", ${JSON.stringify(pmRun)});
-        run("restart", ${JSON.stringify(restartRun)});
+        const restartOut = run("restart", ${JSON.stringify(restartRun)});
+        const restartInfo = parseRestartJson("restart", restartOut);
+        log("Primary restart verified: pid=" + (restartInfo.pid ?? "?") + ", version=" + (restartInfo.appVersion ?? "?"));
+
+        if (coLocated && coLocatedRunning) {
+          try {
+            const nodeOut = run("restart-co-located-node", coLocated.restartRun);
+            const nodeInfo = parseRestartJson("restart-co-located-node", nodeOut);
+            log("Co-located node restart verified: pid=" + (nodeInfo.pid ?? "?") + ", version=" + (nodeInfo.appVersion ?? "?"));
+          } catch (nodeErr) {
+            const nStderr = nodeErr && nodeErr.stderr ? String(nodeErr.stderr).trim() : "";
+            log("Co-located node restart failed: " + (nodeErr && nodeErr.message ? nodeErr.message : String(nodeErr)) + (nStderr ? " | stderr: " + nStderr.slice(-2000) : ""));
+            if (stoppedCoLocatedBeforeInstall) {
+              try { run("recovery-start-node", coLocated.startRun); } catch {}
+            } else {
+              await sendIpc(coLocated.ipcEndpoint, { action: "undrain" });
+            }
+          }
+        }
         log("Update completed successfully.");
       } catch (err) {
         const stderr = err && err.stderr ? String(err.stderr).trim() : "";
@@ -511,11 +690,38 @@ export function spawnDetachedPackageUpdater(options: {
           } catch (recErr) {
             log("Recovery start failed: " + (recErr && recErr.message ? recErr.message : String(recErr)));
           }
+        } else {
+          const undrainRes = await sendIpc(${JSON.stringify(primaryIpcEndpoint)}, { action: "undrain" });
+          if (undrainRes && undrainRes.ok) {
+            log("Cleared draining state on existing process after update failure.");
+          }
+        }
+        if (coLocated && stoppedCoLocatedBeforeInstall) {
+          try { run("recovery-start-node", coLocated.startRun); } catch {}
         }
         process.exitCode = 1;
       }
     }, ${delayMs});
   `;
+}
+
+/**
+ * Spawns a detached background helper that installs the requested version, verifies the
+ * restarted service via structured `--json` output, optionally restarts a co-located node
+ * with `--wait-idle`, and clears draining on failure so no service is ever left wedged.
+ */
+export function spawnDetachedPackageUpdater(options: DetachedPackageUpdaterOptions): void {
+  if (!isValidUpdateVersionTarget(options.targetVersion)) {
+    throw new VaelError(
+      "VALIDATION_ERROR",
+      `Invalid update target version '${options.targetVersion}'`,
+    );
+  }
+  const childEnv = buildUpdateProcessEnv(process.env, options.proxy);
+  const helperScript = buildDetachedUpdaterHelperScript({
+    ...options,
+    childEnv,
+  });
 
   const child = spawn(process.execPath, ["-e", helperScript], {
     detached: true,

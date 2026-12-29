@@ -104,6 +104,10 @@ export class VaelNodeWsClient {
     return this.session.requestDrain(exitWhenIdle, restartOnExit);
   }
 
+  cancelDrain(): NodeDrainResult {
+    return this.session.cancelDrain();
+  }
+
   async connect(): Promise<void> {
     this.stopped = false;
     this.reconnectAttempts = 0;

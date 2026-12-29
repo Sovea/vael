@@ -406,18 +406,28 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
     expect(events[events.length - 1]).toBe("launchctl:kickstart");
   });
 
-  it("runPostUpgradeRestarts delegates restarts to newly installed CLI binary, captures stdout, and surfaces stderr on failure", async () => {
+  it("runPostUpgradeRestarts delegates restarts via --json to newly installed CLI binary, verifies confirmation, and rejects silent exit-0 no-ops", async () => {
     const calls: Array<{ file: string; args: string[]; shell?: boolean }> = [];
     const execMock: InstalledCliExecFn = vi.fn(async (file, args, opts) => {
       calls.push({ file, args, shell: opts.shell });
-      return { stdout: "Restarted service (captured)\n", stderr: "" };
+      const kind = args.includes("daemon") ? "daemon" : "node";
+      return {
+        stdout: `${JSON.stringify({
+          restarted: true,
+          pid: kind === "daemon" ? 1001 : 2002,
+          appVersion: "0.2.0",
+          ready: true,
+          backend: "launchd",
+        })}\n`,
+        stderr: "",
+      };
     });
 
     const daemonDir = path.join(tmpRoot, "daemon-data");
     const nodeDir = path.join(tmpRoot, "node-data");
     let healthChecks = 0;
 
-    const restarted = await runPostUpgradeRestarts({
+    const outcome = await runPostUpgradeRestarts({
       cliBinName: "vael",
       daemonLabel: "vaeld",
       nodeLabel: "vael-node",
@@ -425,6 +435,8 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
       daemonDataDir: daemonDir,
       nodeRunning: true,
       nodeDataDir: nodeDir,
+      nodeWaitIdle: true,
+      waitTimeoutSec: 300,
       waitDaemonReady: async () => {
         healthChecks += 1;
         return healthChecks >= 2;
@@ -434,20 +446,58 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
       sleep: async () => {},
     });
 
-    expect(restarted).toEqual(["vaeld", "vael-node"]);
+    expect(outcome.restarted).toEqual(["vaeld", "vael-node"]);
+    expect(outcome.details).toEqual([
+      {
+        kind: "daemon",
+        label: "vaeld",
+        pid: 1001,
+        appVersion: "0.2.0",
+        ready: true,
+        backend: "launchd",
+      },
+      {
+        kind: "node",
+        label: "vael-node",
+        pid: 2002,
+        appVersion: "0.2.0",
+        ready: true,
+        backend: "launchd",
+      },
+    ]);
     expect(healthChecks).toBe(2);
     expect(calls).toEqual([
       {
         file: "vael",
-        args: ["daemon", "restart", "--data-dir", path.resolve(daemonDir)],
+        args: ["--json", "daemon", "restart", "--data-dir", path.resolve(daemonDir)],
         shell: undefined,
       },
       {
         file: "vael",
-        args: ["node", "restart", "--data-dir", path.resolve(nodeDir)],
+        args: [
+          "--json",
+          "node",
+          "restart",
+          "--data-dir",
+          path.resolve(nodeDir),
+          "--wait-idle",
+          "--timeout",
+          "300",
+        ],
         shell: undefined,
       },
     ]);
+
+    // Rejects silent exit-0 no-op (empty stdout, e.g. broken CLI entrypoint guard)
+    await expect(
+      restartServiceViaInstalledCli({
+        cliBinName: "vael",
+        kind: "node",
+        dataDir: nodeDir,
+        platform: "win32",
+        execFileFn: async () => ({ stdout: "", stderr: "" }),
+      }),
+    ).rejects.toThrow(/produced no output/);
 
     // Windows uses .cmd + shell: true and surfaces stderr clearly on failure
     await expect(
@@ -458,7 +508,13 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
         platform: "win32",
         execFileFn: async (file, args, opts) => {
           expect(file).toBe("vael.cmd");
-          expect(args).toEqual(["daemon", "restart", "--data-dir", path.resolve(daemonDir)]);
+          expect(args).toEqual([
+            "--json",
+            "daemon",
+            "restart",
+            "--data-dir",
+            path.resolve(daemonDir),
+          ]);
           expect(opts.shell).toBe(true);
           throw Object.assign(new Error("Command failed"), {
             stderr: "Bootstrap failed: permission denied\n",

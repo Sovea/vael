@@ -414,6 +414,7 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
         ? daemonProbeUrl(cfg.host, cfg.port, Boolean(cfg.tlsCertPath && cfg.tlsKeyPath))
         : defaultHubUrl();
 
+      const jsonMode = Boolean(program.opts<{ json?: boolean }>().json);
       if (opts.waitIdle && prevStatus.running) {
         const persistedToken = await readPersistedDaemonAuthToken(opts.dataDir).catch(() => null);
         const token = readBrandEnv("AUTH_TOKEN")?.trim() || persistedToken?.token || "";
@@ -440,9 +441,11 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
           const activeRuns = health?.activeRuns ?? 0;
           if (activeRuns === 0) break;
           if (activeRuns !== lastReportedRuns) {
-            console.log(
-              `Draining ${BRAND.daemonBin}: waiting for ${activeRuns} active run(s) to finish before restart...`,
-            );
+            if (!jsonMode) {
+              console.log(
+                `Draining ${BRAND.daemonBin}: waiting for ${activeRuns} active run(s) to finish before restart...`,
+              );
+            }
             lastReportedRuns = activeRuns;
           }
           if (Date.now() >= deadline) {
@@ -480,9 +483,9 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
           expectedVersion,
         });
       }
-      printOutput({ restarted: true, ...res }, () => {
+      printOutput({ restarted: true, appVersion: expectedVersion, ...res }, () => {
         console.log(
-          `Restarted ${BRAND.daemonBin} (${res.backend}, pid=${res.pid ?? "?"})${res.ready ? " — healthy" : " — starting..."}`,
+          `Restarted ${BRAND.daemonBin} (${res.backend}, pid=${res.pid ?? "?"}, v${expectedVersion})${res.ready ? " — healthy" : " — starting..."}`,
         );
       });
     });

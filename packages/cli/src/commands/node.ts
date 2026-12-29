@@ -29,6 +29,7 @@ import {
   assertPostRestartHealth,
   classifyLiveListenerBackend,
   cleanupManagedService,
+  drainLocalServiceUntilIdle,
   evaluateNodeServerReadiness,
   fetchNodeServerHealth,
   getManagedStatus,
@@ -952,7 +953,17 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
       "Local node data directory",
       readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
-    .action(async (opts: { dataDir: string }) => {
+    .option(
+      "--wait-idle",
+      "Enter draining mode and wait for active runs to finish before restarting",
+      false,
+    )
+    .option(
+      "--timeout <seconds>",
+      "Maximum seconds to wait for idle when --wait-idle is set",
+      "1800",
+    )
+    .action(async (opts: { dataDir: string; waitIdle: boolean; timeout: string }) => {
       const cfg = await readNodeConfig(opts.dataDir);
       if (!cfg) {
         throw new Error(
@@ -961,9 +972,34 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
       }
       const spec = buildNodeServiceSpec(opts.dataDir);
       const prevStatus = await getManagedStatus(spec);
+      const servePort = cfg.listenPort ?? DEFAULT_NODE_LISTEN_PORT;
+      const jsonMode = Boolean(program.opts<{ json?: boolean }>().json);
+
+      if (opts.waitIdle) {
+        await drainLocalServiceUntilIdle({
+          kind: "node",
+          label: BRAND.nodeBin,
+          dataDir: opts.dataDir,
+          timeoutSec: Number(opts.timeout) || 1800,
+          onProgress: (activeRuns) => {
+            if (!jsonMode) {
+              console.log(
+                `Draining ${BRAND.nodeBin}: waiting for ${activeRuns} active run(s) to finish before restart...`,
+              );
+            }
+          },
+          fallbackActiveRuns:
+            cfg.mode === "serve" && cfg.controlToken
+              ? async () => {
+                  const st = await fetchNodeServerControlStatus(servePort, cfg.controlToken ?? "");
+                  return st ? st.activeRuns : null;
+                }
+              : undefined,
+        });
+      }
+
       const expectedVersion = runtimeMeta.currentVersion;
       const previousPid = prevStatus.pid;
-      const servePort = cfg.listenPort ?? DEFAULT_NODE_LISTEN_PORT;
       const waitReady =
         cfg.mode === "serve"
           ? () =>

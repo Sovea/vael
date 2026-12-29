@@ -199,12 +199,37 @@ async function main() {
       kind: "daemon",
       dataDir: cli.dataDir,
       handlers: {
-        status: () => ({
-          kind: "daemon",
-          pid: process.pid,
-          appVersion: server.appVersion,
-          mode: noLocalNode ? "hub-only" : "embedded",
-        }),
+        status: () => {
+          const runtime = controlPlane.getRuntimeHealth();
+          return {
+            kind: "daemon",
+            pid: process.pid,
+            appVersion: server.appVersion,
+            activeRuns: runtime.activeRuns,
+            draining: runtime.draining,
+            mode: runtime.mode,
+          };
+        },
+        drain: (opts) => {
+          const drain = controlPlane.scheduleHubDrainRestart({
+            reason: "restart",
+            waitForIdle: true,
+            triggerExit: opts?.exitWhenIdle ?? false,
+          });
+          return {
+            draining: drain.draining,
+            activeRuns: drain.activeRuns,
+            exiting: drain.draining && drain.activeRuns === 0 && Boolean(opts?.exitWhenIdle),
+          };
+        },
+        undrain: () => {
+          const drain = controlPlane.cancelHubDrainRestart();
+          return {
+            draining: drain.draining,
+            activeRuns: drain.activeRuns,
+            exiting: false,
+          };
+        },
         shutdown: () => void shutdown("IPC_SHUTDOWN"),
       },
     });

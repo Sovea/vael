@@ -1265,6 +1265,31 @@ export class NodeRegistry extends ControlPlaneService {
     return this.getNode(nodeId);
   }
 
+  setNodeOnline(nodeId: string): NodeRecord {
+    const now = Date.now();
+    this.ctx.uow.run(() => {
+      const existing = this.ctx.db.select().from(nodes).where(eq(nodes.id, nodeId)).get();
+      if (!existing) {
+        throw new VaelError("NOT_FOUND", `Node '${nodeId}' not found`);
+      }
+      if (existing.status === "online") {
+        return;
+      }
+      this.ctx.db
+        .update(nodes)
+        .set({ status: "online", updatedAt: now })
+        .where(eq(nodes.id, nodeId))
+        .run();
+      this.ctx.insertEventInTx({
+        nodeId,
+        type: "node.online",
+        payload: { nodeId },
+        now,
+      });
+    });
+    return this.getNode(nodeId);
+  }
+
   async drainNode(nodeId: string, input?: NodeDrainRequest): Promise<NodeDrainResult> {
     const executor = this.ctx.executors.get(nodeId);
     if (!executor) {

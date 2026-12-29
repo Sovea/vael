@@ -172,6 +172,10 @@ export class VaelNodeServer {
     return this.session.requestDrain(exitWhenIdle, restartOnExit);
   }
 
+  cancelDrain(): NodeDrainResult {
+    return this.session.cancelDrain();
+  }
+
   private resolveAddressesSync(overrides?: {
     advertiseUrl?: string;
     preferredInterface?: string;
