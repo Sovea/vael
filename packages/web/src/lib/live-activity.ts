@@ -625,7 +625,7 @@ export function deriveRunLiveState(params: {
   for (const block of blocks) {
     if (block.kind === "tool") {
       toolCount += 1;
-      if (block.tool.status === "running") {
+      if (isStreaming && block.tool.status === "running") {
         activeTools.push(block.tool);
       }
       const desc = describeToolActivity(block.tool);

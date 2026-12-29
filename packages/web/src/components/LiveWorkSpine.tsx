@@ -83,10 +83,14 @@ export function LiveElapsedClock({
 /** Per-tool duration label: static when settled, ticking stopwatch when running. */
 function ToolStepDuration({
   tool,
+  settled = false,
+  runEndedAt,
 }: {
   tool: Pick<RunToolCallRecord, "status" | "startedAt" | "endedAt">;
+  settled?: boolean;
+  runEndedAt?: number | null;
 }) {
-  const isRunning = tool.status === "running";
+  const isRunning = !settled && tool.status === "running";
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -99,7 +103,7 @@ function ToolStepDuration({
   }, [isRunning, tool.startedAt]);
 
   if (tool.startedAt === undefined) return null;
-  const end = isRunning ? now : (tool.endedAt ?? tool.startedAt);
+  const end = isRunning ? now : (tool.endedAt ?? runEndedAt ?? tool.startedAt);
   const elapsedMs = Math.max(0, end - tool.startedAt);
   const label = formatStepDuration(elapsedMs);
   if (!label) return null;
@@ -165,11 +169,15 @@ export function LiveFrontierPill({
 
 function SettledToolRow({
   runId,
+  runSettled = false,
+  runEndedAt,
   tool,
   onOpenFile,
   onOpenToolOutput,
 }: {
   runId?: string;
+  runSettled?: boolean;
+  runEndedAt?: number | null;
   tool: RunToolCallRecord;
   onOpenFile?: (ref: ParsedFileReference) => void;
   onOpenToolOutput?: (payload: {
@@ -282,7 +290,7 @@ function SettledToolRow({
         </span>
 
         <span className={styles.ledgerRowMeta}>
-          <ToolStepDuration tool={tool} />
+          <ToolStepDuration tool={tool} settled={runSettled} runEndedAt={runEndedAt} />
           {hasDetails && onOpenToolOutput && (
             <button
               type="button"
@@ -761,6 +769,8 @@ export function LiveWorkSpine({
         <SettledToolRow
           key={entry.key}
           runId={run.id}
+          runSettled={!isTurnActive}
+          runEndedAt={run.endedAt}
           tool={entry.tool}
           onOpenFile={onOpenFile}
           onOpenToolOutput={onOpenToolOutput}

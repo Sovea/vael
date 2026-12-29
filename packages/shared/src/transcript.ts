@@ -282,6 +282,21 @@ export class TranscriptAccumulator {
     return acc;
   }
 
+  /**
+   * Finalizes any tool calls left in `running` state when a run reaches a terminal state
+   * (for example background/daemon commands or providers that omit a terminal tool_call_update).
+   */
+  settleRunningTools(terminalStatus: "completed" | "failed", endedAt: number): void {
+    for (const tool of this.toolMap.values()) {
+      if (tool.status === "running") {
+        tool.status = terminalStatus;
+        if (tool.endedAt === undefined) {
+          tool.endedAt = endedAt;
+        }
+      }
+    }
+  }
+
   getFallbackSummary(): string {
     return this.lastDeltaChunks.join("").trim().slice(0, 1000);
   }

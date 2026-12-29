@@ -494,4 +494,30 @@ describe("computeLedgerWindow & shouldAutoExpandSettledReceipt", () => {
     expect(midWorkStopped.isStopped).toBe(true);
     expect(midWorkStopped.receiptLabel).toBe("Stopped after 11s — 2 steps");
   });
+
+  it("exposes trailing final reply on completed runs even if a background tool stayed running", () => {
+    const blocksWithLingeringDaemonTool: RunTranscriptBlock[] = [
+      {
+        kind: "tool",
+        tool: {
+          id: "t_daemon",
+          name: "run_command",
+          status: "running",
+          startedAt: 1_000,
+          input: { command: "vael-node --daemon" },
+        },
+      },
+      { kind: "text", text: "Deployed and ready to test." },
+    ];
+    const live = deriveRunLiveState({
+      run: makeRun({ status: "completed", startedAt: 1_000, endedAt: 5_000 }),
+      blocks: blocksWithLingeringDaemonTool,
+    });
+    expect(live.phase).toBe("settled");
+    expect(live.activeTools).toHaveLength(0);
+
+    const timeline = segmentTurnBlocks(blocksWithLingeringDaemonTool, live.activeTools.length);
+    expect(timeline.finalText).toBe("Deployed and ready to test.");
+    expect(timeline.allProcessEntries.some((e) => e.kind === "prose")).toBe(false);
+  });
 });

@@ -2187,6 +2187,10 @@ export class RunService extends ControlPlaneService {
           );
           const hasPendingChildWait = parseJsonArray(fresh.waitingForRunIdsJson).length > 0;
 
+          ctx.transcript.settleRunningTools(
+            ev.stopReason === "cancelled" ? "failed" : "completed",
+            now,
+          );
           const finalTranscript = ctx.transcript.toTranscript(summary);
           const counselAnswer =
             fresh.triggerKind === "counsel"
