@@ -69,6 +69,7 @@ import { ApiError, vaelApi } from "../api/client.js";
 import {
   deleteComposerDraft,
   getComposerDraft,
+  patchComposerDraft,
   subscribeComposerDrafts,
 } from "../lib/composer-drafts.js";
 import { counselNeedsDecision, counselTargetRunId } from "../lib/counsel.js";
@@ -311,10 +312,11 @@ export function TaskDetailView({
       repos,
       tasks,
       profiles,
+      nodes,
       globalSkills,
       slashCommands,
     };
-  }, [task.mounts, repos, tasks, profiles, globalSkills, agents]);
+  }, [task.mounts, repos, tasks, profiles, nodes, globalSkills, agents]);
 
   const [copiedTaskLink, setCopiedTaskLink] = useState(false);
   const [hostPopoverOpen, setHostPopoverOpen] = useState(false);
@@ -2467,6 +2469,57 @@ export function TaskDetailView({
         {(hostActionError || primaryNode?.lastError) && (
           <div className={styles.hostStatusError}>{hostActionError ?? primaryNode?.lastError}</div>
         )}
+
+        {!isClosed &&
+          nodes.length >= 2 &&
+          (() => {
+            const otherOnlineNodes = nodes.filter(
+              (n) => n.status === "online" && n.id !== primaryNodeId,
+            );
+            const hasPendingHandover = Boolean(
+              composerDraft.selectedNodeId && composerDraft.selectedNodeId !== primaryNodeId,
+            );
+            if (otherOnlineNodes.length === 0 && !hasPendingHandover) return null;
+            return (
+              <div className={styles.hostParticipantList}>
+                <div className={styles.hostParticipantHeading}>
+                  {t("tasks.detail.host.handoverHeading")}
+                </div>
+                <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.4 }}>
+                  {t("tasks.detail.host.handoverHint")}
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, paddingTop: 2 }}>
+                  {hasPendingHandover && primaryNode && (
+                    <button
+                      type="button"
+                      className={ui.btn}
+                      style={{ padding: "3px 8px", fontSize: 11.5 }}
+                      onClick={() => {
+                        patchComposerDraft(task.id, { selectedNodeId: "" });
+                        setHostPopoverOpen(false);
+                      }}
+                    >
+                      {t("tasks.detail.host.handoverStay", { name: primaryNode.name })}
+                    </button>
+                  )}
+                  {otherOnlineNodes.map((node) => (
+                    <button
+                      key={node.id}
+                      type="button"
+                      className={ui.btn}
+                      style={{ padding: "3px 8px", fontSize: 11.5 }}
+                      onClick={() => {
+                        patchComposerDraft(task.id, { selectedNodeId: node.id });
+                        setHostPopoverOpen(false);
+                      }}
+                    >
+                      {t("tasks.detail.host.handoverAction", { name: node.name })}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
 
         <div className={styles.hostStatusActions}>
           {primaryNode &&

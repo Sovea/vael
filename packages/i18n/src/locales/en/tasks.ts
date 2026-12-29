@@ -229,6 +229,11 @@ export const tasksEn = {
     "{machine} does not support interactive terminals (missing terminal.pty.v1)",
   "detail.header.thisMachine": "This machine",
   "detail.host.draining": "Draining",
+  "detail.host.handoverAction": "Hand over to {name}",
+  "detail.host.handoverHeading": "Hand over main session",
+  "detail.host.handoverHint":
+    "Uses a full-context summary handoff (lossy). Prefer @device delegation for routine cross-device work.",
+  "detail.host.handoverStay": "Stay on {name}",
   "detail.host.offline": "Offline",
   "detail.host.online": "Online",
   "detail.host.openInMachines": "Open in Machines",

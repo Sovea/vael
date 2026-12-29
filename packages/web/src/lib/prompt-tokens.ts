@@ -4,11 +4,19 @@ import {
   BRAND,
   type DiscoveredSkill,
   type GlobalSkillRecord,
+  type NodeRecord,
   type RepoWithLocations,
   type TaskRepoRecord,
 } from "@vael/shared";
 
-export type PromptReferenceKind = "skill" | "repo" | "command" | "task" | "preset" | "attachment";
+export type PromptReferenceKind =
+  | "skill"
+  | "repo"
+  | "command"
+  | "task"
+  | "preset"
+  | "machine"
+  | "attachment";
 
 export type PromptSigil = "$" | "@" | "/";
 
@@ -143,6 +151,8 @@ export interface PromptReferenceSegment {
   taskId?: string;
   /** Referenced Orchestrator preset ID when clickable to inspect in Settings */
   presetId?: string;
+  /** Referenced execution machine ID for cross-device delegation */
+  nodeId?: string;
   /** Referenced attachment ID (server `att_...` or staged `loc_...`) */
   attachmentId?: string;
   /** Attachment media kind for choosing linear icon */
@@ -159,6 +169,7 @@ export interface PromptReferenceCatalog {
   globalSkills?: GlobalSkillRecord[];
   tasks?: Array<{ id: string; title: string; status: string }>;
   profiles?: AgentProfile[];
+  nodes?: NodeRecord[];
   slashCommands?: AgentSlashCommand[];
   builtinCommands?: Array<{ name: string; description: string }>;
   attachments?: PromptAttachmentCatalogEntry[];
@@ -231,6 +242,15 @@ export function tokenizePromptReferences(
     if (!p.enabled) continue;
     profileById.set(p.id.toLowerCase(), p);
     profileByName.set(p.name.trim().toLowerCase(), p);
+  }
+
+  const nodeById = new Map<string, NodeRecord>();
+  const nodeByName = new Map<string, NodeRecord>();
+  if ((catalog.nodes?.length ?? 0) >= 2) {
+    for (const n of catalog.nodes ?? []) {
+      nodeById.set(n.id.toLowerCase(), n);
+      nodeByName.set(n.name.trim().toLowerCase(), n);
+    }
   }
 
   const commandMap = new Map<string, string>();
@@ -408,6 +428,20 @@ export function tokenizePromptReferences(
                 : `Preset: ${matchedProfile.name} (${specParts.join(" · ")})`,
               presetId: matchedProfile.id,
             };
+          } else {
+            const matchedNode = nodeById.get(lower) ?? nodeByName.get(lower);
+            if (matchedNode) {
+              resolved = {
+                kind: "machine",
+                start: startIdx,
+                raw,
+                sigil: "@",
+                name: matchedNode.name,
+                label: matchedNode.name,
+                tooltip: `Delegate to machine ${matchedNode.name} (${matchedNode.os} ${matchedNode.arch})`,
+                nodeId: matchedNode.id,
+              };
+            }
           }
         }
       }

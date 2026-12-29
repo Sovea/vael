@@ -101,6 +101,29 @@ describe("prompt reference tokenization for cross-task mentions", () => {
     });
   });
 
+  it("tokenizes @machine mentions as delegation references only when multiple devices exist", () => {
+    const nodeA = { id: "node_local", name: "devbox-01", os: "linux", arch: "arm64" };
+    const nodeB = { id: "node_remote", name: "gpu-4090", os: "linux", arch: "x64" };
+
+    const single = tokenizePromptReferences("Run benchmarks on @gpu-4090 please.", {
+      nodes: [nodeB as never],
+    });
+    expect(single.filter((s) => s.kind !== "text")).toHaveLength(0);
+
+    const multi = tokenizePromptReferences("Run benchmarks on @gpu-4090 please.", {
+      nodes: [nodeA as never, nodeB as never],
+    });
+    const refs = multi.filter((s) => s.kind !== "text");
+    expect(refs).toHaveLength(1);
+    expect(refs[0]).toMatchObject({
+      kind: "machine",
+      raw: "@gpu-4090",
+      sigil: "@",
+      name: "gpu-4090",
+      nodeId: "node_remote",
+    });
+  });
+
   it("tokenizes inline @att_... and @loc_... attachment references, extracts cited IDs, and rewrites staged IDs", () => {
     const prompt = "Compare @att_abc12345 with @loc_999_xyz and ignore email@att_abc12345.";
     const attachments = [

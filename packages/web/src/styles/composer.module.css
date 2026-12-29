@@ -1033,6 +1033,22 @@
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand-gold) 48%, transparent);
 }
 
+.vref[data-kind="machine"] {
+  color: color-mix(in srgb, var(--status-review) 46%, var(--text-primary));
+  background: color-mix(in srgb, var(--status-review) 9%, var(--bg-surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-review) 28%, transparent);
+}
+
+.vref[data-kind="machine"] .vrefIcon {
+  color: var(--status-review);
+}
+
+.vref[data-kind="machine"]:hover,
+.vref[data-kind="machine"][data-selected="true"] {
+  background: color-mix(in srgb, var(--status-review) 15%, var(--bg-surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-review) 46%, transparent);
+}
+
 .vref[data-kind="command"] {
   color: var(--ref-cmd-fg);
   background: var(--ref-cmd-bg);

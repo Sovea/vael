@@ -1699,6 +1699,14 @@ export class RunService extends ControlPlaneService {
       prefixBlocks.push(referencedPresetsBlock);
     }
 
+    const referencedMachinesBlock =
+      !input.parentRunId && !isAdviser
+        ? this.services.prompts.buildReferencedMachinesBlock(input.prompt, nodeId)
+        : null;
+    if (referencedMachinesBlock) {
+      prefixBlocks.push(referencedMachinesBlock);
+    }
+
     const trimmedUserPrompt = input.prompt.trim();
     const effectivePrompt =
       prefixBlocks.length > 0

@@ -547,4 +547,62 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
       await client.disconnect();
     }
   });
+
+  it("injects Referenced Machines delegation guidance when the user mentions @remote without switching Lead", async () => {
+    const localMock = new MockProviderAdapter();
+    const localNodeWithMock = new LocalInProcessNode({
+      dataDir: path.join(tmpRoot, "hub-data-ref"),
+      mockAdapter: localMock,
+      registryUrl: "http://127.0.0.1:1/unreachable",
+      enableMockAgent: true,
+    });
+    const refCp = new VaelControlPlane({
+      dataDir: path.join(tmpRoot, "hub-data-ref"),
+      localNode: localNodeWithMock,
+      outboxPollIntervalMs: 60_000,
+      enableMockAgent: true,
+    });
+    const refServer = new VaelServer(refCp, {
+      host: "127.0.0.1",
+      port: 0,
+      authToken,
+      webDistDir: null,
+    });
+    const bound = await refServer.start();
+    const remoteClient = new VaelNodeWsClient({
+      nodeId: "node_worker_gpu",
+      name: "gpu-4090",
+      tags: ["cuda"],
+      dataDir: path.join(tmpRoot, "gpu-data"),
+      hubWsUrl: `ws://${bound.host}:${bound.port}/ws/node`,
+      authToken,
+      autoReconnect: false,
+      mockAdapter: new MockProviderAdapter(),
+      registryUrl: "http://127.0.0.1:1/unreachable",
+    });
+    try {
+      await remoteClient.connect();
+      const task = await refCp.createTask({
+        title: "Device delegation mention test",
+        preferredNodeId: refCp.localNodeId,
+      });
+      const run = await refCp.startRun(task.id, {
+        agentId: "mock",
+        model: "default",
+        cwdScope: ".",
+        reuseSession: true,
+        prompt: "Ask @gpu-4090 to run the CUDA benchmark and summarize here.",
+      });
+      const settled = await refCp.waitForRun(run.id);
+      expect(settled.status).toBe("completed");
+      expect(settled.nodeId).toBe(refCp.localNodeId);
+      const trace = localMock.traces.at(-1);
+      expect(trace?.prompt).toContain("Referenced Machines");
+      expect(trace?.prompt).toContain('nodeId: "node_worker_gpu"');
+      expect(trace?.prompt).toContain("@gpu-4090");
+    } finally {
+      await remoteClient.disconnect();
+      await refServer.stop();
+    }
+  });
 });

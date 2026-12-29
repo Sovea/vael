@@ -14,7 +14,16 @@ import {
   VaelError,
 } from "@vael/shared";
 import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
-import { events, nodes, runs, taskRepos, tasks } from "../db/index.js";
+import {
+  events,
+  nodeAgentConfigs,
+  nodeRepos,
+  nodes,
+  repos,
+  runs,
+  taskRepos,
+  tasks,
+} from "../db/index.js";
 import type { BuiltProviderHandoff, HistoryReadField } from "../handoff.js";
 import {
   buildCounselContext,
@@ -124,7 +133,7 @@ export class PromptComposer extends ControlPlaneService {
     );
     if (caps.onlineNodeCount > 1) {
       lines.push(
-        `- Another machine: \`${t("spawn_run")}\` with \`nodeId\`, or a preset bound to that machine's tags.`,
+        `- Another machine (keep your own session intact; supports parallel multi-machine work): call \`${t("list_nodes")}\` to inspect fleet machines, \`${t("mount_repo")}({ repoRef, nodeId })\` if a repo is needed there, and \`${t("spawn_run")}({ nodeId, prompt })\` (or a preset bound to that machine's tags).`,
       );
     }
     lines.push(`- A decision only the user can make: \`${t("request_decision")}\`.`);
@@ -229,6 +238,103 @@ export class PromptComposer extends ControlPlaneService {
       lines.push(
         `- \`@${p.id}\` -> \`profileId: "${p.id}"\` (${p.name} · ${specParts.join(", ")})${desc ? `: ${desc}` : ""}`,
       );
+    }
+    return lines.join("\n");
+  }
+
+  /**
+   * Resolves explicit `@machine` mentions in a user message against registered execution nodes
+   * so Lead keeps its own warm session intact and delegates work to that machine as a resource.
+   */
+  buildReferencedMachinesBlock(prompt: string, currentNodeId?: string | null): string | null {
+    if (!prompt.includes("@")) return null;
+    const allNodes = this.ctx.db
+      .select({
+        id: nodes.id,
+        name: nodes.name,
+        os: nodes.os,
+        arch: nodes.arch,
+        status: nodes.status,
+      })
+      .from(nodes)
+      .all();
+    if (allNodes.length < 2) return null;
+
+    const byId = new Map<string, (typeof allNodes)[number]>();
+    const byName = new Map<string, (typeof allNodes)[number]>();
+    for (const n of allNodes) {
+      byId.set(n.id.toLowerCase(), n);
+      byName.set(n.name.trim().toLowerCase(), n);
+    }
+
+    const regex = /(?<![a-zA-Z0-9._%+-\\])@([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
+    const matched: Array<(typeof allNodes)[number]> = [];
+    const seenIds = new Set<string>();
+
+    for (const match of prompt.matchAll(regex)) {
+      const rawBody = (match[1] ?? "").replace(/[._-]+$/, "");
+      if (!rawBody) continue;
+      const lower = rawBody.toLowerCase();
+      const found = byId.get(lower) ?? byName.get(lower);
+      if (!found || seenIds.has(found.id)) continue;
+      if (currentNodeId && found.id === currentNodeId) continue;
+      seenIds.add(found.id);
+      matched.push(found);
+    }
+
+    if (matched.length === 0) return null;
+
+    const matchedIds = matched.map((n) => n.id);
+    const enabledAgentsByNode = new Map<string, string[]>();
+    const agentRows = this.ctx.db
+      .select({
+        nodeId: nodeAgentConfigs.nodeId,
+        agentId: nodeAgentConfigs.agentId,
+        enabled: nodeAgentConfigs.enabled,
+      })
+      .from(nodeAgentConfigs)
+      .where(inArray(nodeAgentConfigs.nodeId, matchedIds))
+      .all();
+    for (const row of agentRows) {
+      if (row.enabled !== 1) continue;
+      const list = enabledAgentsByNode.get(row.nodeId) ?? [];
+      list.push(row.agentId);
+      enabledAgentsByNode.set(row.nodeId, list);
+    }
+
+    const localReposByNode = new Map<string, string[]>();
+    const repoRows = this.ctx.db
+      .select({
+        nodeId: nodeRepos.nodeId,
+        slug: repos.slug,
+        sourceMode: nodeRepos.sourceMode,
+      })
+      .from(nodeRepos)
+      .innerJoin(repos, eq(nodeRepos.repoId, repos.id))
+      .where(inArray(nodeRepos.nodeId, matchedIds))
+      .all();
+    for (const row of repoRows) {
+      if (row.sourceMode !== "local") continue;
+      const list = localReposByNode.get(row.nodeId) ?? [];
+      if (!list.includes(row.slug)) list.push(row.slug);
+      localReposByNode.set(row.nodeId, list);
+    }
+
+    const t = (suffix: string) => mcpToolName(suffix);
+    const lines = [
+      `[${BRAND.name} Referenced Machines]`,
+      `The user explicitly named the following execution machine(s). Keep this lead session intact and delegate the requested work to the machine with \`${t("spawn_run")}({ nodeId, prompt })\` (mount any required repo onto that machine first with \`${t("mount_repo")}({ repoRef, nodeId })\`, then await results with \`${t("wait_runs")}\`):`,
+    ];
+    for (const n of matched) {
+      const providers = enabledAgentsByNode.get(n.id) ?? [];
+      const localRepos = localReposByNode.get(n.id) ?? [];
+      const metaParts = [
+        `${n.os} ${n.arch}`,
+        n.status !== "online" ? `status: ${n.status}` : null,
+        providers.length > 0 ? `providers: ${providers.join(", ")}` : null,
+        localRepos.length > 0 ? `local repos: ${localRepos.slice(0, 6).join(", ")}` : null,
+      ].filter(Boolean);
+      lines.push(`- \`@${n.name}\` -> \`nodeId: "${n.id}"\` (${metaParts.join(" · ")})`);
     }
     return lines.join("\n");
   }

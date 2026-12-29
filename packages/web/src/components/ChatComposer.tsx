@@ -38,6 +38,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Server,
   Settings2,
   Shield,
   Sparkles,
@@ -679,6 +680,7 @@ interface TriggerCandidate {
     | "repo"
     | "task"
     | "profile"
+    | "machine"
     | "vael_cmd"
     | "acp_cmd"
     | "repo_skill"
@@ -691,6 +693,7 @@ interface TriggerCandidate {
   repoSlugs?: string[];
   taskTitle?: string;
   profile?: AgentProfile;
+  node?: NodeRecord;
   attachment?: ComposerAttachmentItem;
   vaelAction?: "model" | "mount" | "diff" | "new";
 }
@@ -1114,7 +1117,10 @@ export function ChatComposer({
   const isExplicitlyTargeted = Boolean(
     selectedNodeId && baselineNodeId && selectedNodeId !== baselineNodeId,
   );
-  const showNodeCapsule = nodes.length >= 2 && Boolean(effectiveNode);
+  // In reply mode, keep the toolbar pure by default (Device-as-Resource via @device delegation);
+  // only reveal the device trigger in draft mode or when an explicit failover/handover is staged.
+  const showNodeCapsule =
+    nodes.length >= 2 && Boolean(effectiveNode) && (mode === "draft" || isExplicitlyTargeted);
   const alternativeOnlineNode = useMemo(
     () =>
       sortedNodesForPicker.find((n) => n.status === "online" && n.id !== effectiveNodeId) ?? null,
@@ -1913,6 +1919,7 @@ export function ChatComposer({
       repos,
       tasks,
       profiles: enabledProfiles,
+      nodes,
       globalSkills,
       slashCommands: activeProvider?.commands ?? [],
       attachments: [
@@ -1933,6 +1940,7 @@ export function ChatComposer({
       repos,
       tasks,
       enabledProfiles,
+      nodes,
       globalSkills,
       activeProvider?.commands,
       attachments,
@@ -2643,7 +2651,43 @@ export function ChatComposer({
           };
         });
 
-      return [...attachmentItems, ...repoItems, ...taskItems, ...profileItems].slice(0, 14);
+      const machineItems: TriggerCandidate[] =
+        nodes.length >= 2
+          ? sortedNodesForPicker
+              .filter((n) => n.status === "online" && n.id !== effectiveNodeId)
+              .map((n) => ({
+                rank: rankTriggerMatch(q, [n.name, n.id], [n.os, n.arch, ...n.tags]),
+                node: n,
+              }))
+              .filter((entry): entry is { rank: number; node: NodeRecord } => entry.rank !== null)
+              .sort((a, b) => a.rank - b.rank)
+              .map(({ node: n }) => {
+                const localCount = getNodeLocalRepoCount(n.id, repos);
+                const platform = `${n.os} ${n.arch}`;
+                const detail =
+                  localCount > 0
+                    ? `${platform} · ${t("common.units.repos", { count: localCount })}`
+                    : platform;
+                return {
+                  section: t("composer.trigger.section.machines"),
+                  kind: "machine",
+                  key: `machine:${n.id}`,
+                  token: `@${n.name}`,
+                  title: `@${n.name}`,
+                  subtitle: t("composer.trigger.delegateSub", { detail }),
+                  badge: t("composer.trigger.badge.machine"),
+                  node: n,
+                };
+              })
+          : [];
+
+      return [
+        ...attachmentItems,
+        ...repoItems,
+        ...machineItems,
+        ...profileItems,
+        ...taskItems,
+      ].slice(0, 14);
     }
 
     // "/" — Vael built-in commands + ACP native provider commands + Skills
@@ -2742,6 +2786,7 @@ export function ChatComposer({
     effectiveNodeId,
     effectiveNode,
     nodes,
+    sortedNodesForPicker,
     t,
   ]);
 
@@ -2834,6 +2879,22 @@ export function ChatComposer({
               agentId: p.agentId,
               model: p.model,
             }),
+      });
+      requestAnimationFrame(() => editorRef.current?.focus());
+      return;
+    }
+
+    if (candidate.kind === "machine" && candidate.node) {
+      const n = candidate.node;
+      editorRef.current?.insertReference(currentMatch, {
+        kind: "machine",
+        raw: `@${n.name}`,
+        sigil: "@",
+        name: n.name,
+        tooltip: t("composer.trigger.machineTooltip", {
+          name: n.name,
+          platform: `${n.os} ${n.arch}`,
+        }),
       });
       requestAnimationFrame(() => editorRef.current?.focus());
       return;
@@ -3391,6 +3452,8 @@ export function ChatComposer({
                           <MessageSquare size={14} color="var(--ref-task-fg)" />
                         ) : cand.kind === "profile" ? (
                           <Layers size={14} color="var(--brand-gold)" />
+                        ) : cand.kind === "machine" ? (
+                          <Server size={13.5} color="var(--status-review)" />
                         ) : cand.kind === "repo_skill" || cand.kind === "global_skill" ? (
                           <Sparkles size={14} color="var(--ref-skill-prefix)" />
                         ) : (

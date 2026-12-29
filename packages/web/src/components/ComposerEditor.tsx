@@ -488,6 +488,7 @@ function parseComposerClipboardPayload(raw: string): ComposerClipboardPayload | 
       "command",
       "task",
       "preset",
+      "machine",
       "attachment",
     ]);
     const paragraphs: ClipboardSliceNode[][] = [];

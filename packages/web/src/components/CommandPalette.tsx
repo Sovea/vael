@@ -126,7 +126,7 @@ export function CommandPalette({
         icon: <Plus size={14} />,
         run: () => openNewTaskDraft(),
       },
-      ...(nodes.length >= 2
+      ...(nodes.length >= 2 && activeDraftKey === NEW_TASK_DRAFT_KEY
         ? nodes.map((node) => {
             const isActiveTarget = currentTargetNodeId === node.id;
             const dotColor =
