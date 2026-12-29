@@ -232,10 +232,13 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
     const nodeId = c.req.query("nodeId")?.trim() || undefined;
     const forceDownload = c.req.query("download") === "1" || c.req.query("download") === "true";
     const ifNoneMatch = forceDownload ? undefined : (c.req.header("if-none-match") ?? undefined);
+    const maxDownloadBytes = forceDownload
+      ? ctx.controlPlane.getSettings().maxFileDownloadSizeMb * 1024 * 1024
+      : undefined;
     const result = await ctx.controlPlane.readTaskFileRaw(c.req.param("id"), {
       filePath,
       nodeId,
-      maxBytes: forceDownload ? 100_000_000 : undefined,
+      maxBytes: maxDownloadBytes,
       ifNoneMatch,
     });
 
@@ -246,6 +249,7 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
       "Content-Security-Policy":
         "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
       "X-Vael-Display-Path": encodeURIComponent(result.displayPath),
+      "X-Vael-Absolute-Path": encodeURIComponent(result.absolutePath),
       "X-Vael-Size-Bytes": String(result.sizeBytes),
     };
     if (result.mountSlug) {

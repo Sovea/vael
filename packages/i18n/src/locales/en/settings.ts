@@ -156,6 +156,11 @@ export const settingsEn = {
     "Run a fast best-effort git fetch before branching a new worktree.",
   "directory.workspaceFetchRemote.keywords": "fetch remote git refs mount sync",
   "directory.workspaceFetchRemote.title": "Fetch remote refs before mounting",
+  "directory.workspaceFileDownloadSize.description":
+    "Maximum per-file size allowed when downloading workspace, repository, or artifact files.",
+  "directory.workspaceFileDownloadSize.keywords":
+    "download file size limit mb gb workspace artifact export",
+  "directory.workspaceFileDownloadSize.title": "Maximum file download size",
   "directory.workspaceMountMode.description":
     "Work in your local directory or always create an isolated Git worktree.",
   "directory.workspaceMountMode.keywords":
@@ -583,7 +588,7 @@ export const settingsEn = {
     "Maximum files attached in one message. Turns over 12 files write <code>.vael/attachments/_manifest.json</code> for compact agent context.",
   "workspace.attachments.countTitle": "Attachments per turn",
   "workspace.attachments.customLabel": "Custom (1–2048 MB)",
-  "workspace.attachments.sectionTitle": "Attachments",
+  "workspace.attachments.sectionTitle": "Files & Attachments",
   "workspace.attachments.sizeDescription":
     "Per-file size ceiling enforced both before browser upload and during streaming ingest on the daemon.",
   "workspace.attachments.sizeTitle": "Maximum attachment size",
@@ -605,6 +610,10 @@ export const settingsEn = {
   "workspace.fetchRemote.description":
     "Runs a fast best-effort git fetch before branching a worktree so tasks start from up-to-date remote refs. Falls back cleanly when offline.",
   "workspace.fetchRemote.title": "Fetch remote refs before mounting",
+  "workspace.fileDownload.customLabel": "Custom (1–2048 MB)",
+  "workspace.fileDownload.sizeDescription":
+    "Maximum size for downloading a single file from the Files panel or preview. Local files stream directly up to this ceiling; remote nodes remain capped at 25 MB per RPC transfer.",
+  "workspace.fileDownload.sizeTitle": "Maximum file download size",
   "workspace.gitSectionTitle": "Git & Worktrees",
   "workspace.mountMode.direct.description":
     "Work directly in your local checkout by default. Switches automatically to an isolated worktree if another active task is using it or a custom base branch is chosen.",

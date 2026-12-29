@@ -56,6 +56,7 @@ type DirectoryKeyBase =
   | "workspaceFetchRemote"
   | "workspaceAttachmentSize"
   | "workspaceAttachmentCount"
+  | "workspaceFileDownloadSize"
   | "workspaceUtilityModel"
   | "workspaceAutoResume"
   | "workspaceCounsel"
@@ -144,6 +145,12 @@ const SETTINGS_DIRECTORY_SPECS: ReadonlyArray<SettingsDirectorySpec> = [
     tab: "workspace",
     scope: "hub",
     keyBase: "workspaceAttachmentCount",
+  },
+  {
+    id: "workspace-file-download-size",
+    tab: "workspace",
+    scope: "hub",
+    keyBase: "workspaceFileDownloadSize",
   },
   {
     id: "workspace-utility-model",

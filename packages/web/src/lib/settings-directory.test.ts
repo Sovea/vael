@@ -66,5 +66,11 @@ describe("settings-directory", () => {
 
     const enTls = searchSettings("tls", t);
     expect(enTls[0]?.entry.id).toBe("system-tls");
+
+    const zhDownload = searchSettings("下载", t);
+    expect(zhDownload.some((m) => m.entry.id === "workspace-file-download-size")).toBe(true);
+
+    const enDownload = searchSettings("download", t);
+    expect(enDownload.some((m) => m.entry.id === "workspace-file-download-size")).toBe(true);
   });
 });

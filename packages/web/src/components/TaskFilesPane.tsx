@@ -89,6 +89,7 @@ export function TaskFilesPane({
   const { t } = useT();
   const { isCompact } = useViewport();
   const openDiffForFile = useVaelStore((s) => s.openDiffForFile);
+  const maxFileDownloadSizeMb = useVaelStore((s) => s.settings.maxFileDownloadSizeMb);
 
   const [entriesByDir, setEntriesByDir] = useState<Record<string, TaskFileEntry[]>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
@@ -181,6 +182,7 @@ export function TaskFilesPane({
         const result = await downloadTaskFile(task.id, entry.path, {
           filename: entry.name,
           sizeBytes: entry.sizeBytes,
+          maxBytes: maxFileDownloadSizeMb * 1024 * 1024,
         });
         toast.success(
           t("inspector.files.downloadedToast", { filename: result.filename }),
@@ -195,7 +197,7 @@ export function TaskFilesPane({
         setDownloadingPath((curr) => (curr === entry.path ? null : curr));
       }
     },
-    [downloadingPath, task.id, t],
+    [downloadingPath, maxFileDownloadSizeMb, task.id, t],
   );
 
   const handleCopyPath = useCallback(
@@ -225,7 +227,7 @@ export function TaskFilesPane({
     const { entry } = contextMenu;
     if (entry.kind === "dir") {
       const isExpanded = Boolean(expandedDirs[entry.path]);
-      return [
+      const dirItems: ActionMenuItem[] = [
         {
           id: "toggle",
           label: isExpanded
@@ -248,16 +250,29 @@ export function TaskFilesPane({
           },
         },
         { type: "separator", id: "sep-dir" },
-        {
-          id: "copy-dir-path",
-          label: t("inspector.files.copyPath"),
+      ];
+      if (entry.absolutePath) {
+        const absPath = entry.absolutePath;
+        dirItems.push({
+          id: "copy-dir-absolute-path",
+          label: t("inspector.files.copyAbsolutePath"),
           icon: <Copy size={12} />,
           onSelect: () => {
             setContextMenu(null);
-            void handleCopyPath(entry.path);
+            void handleCopyPath(absPath);
           },
+        });
+      }
+      dirItems.push({
+        id: "copy-dir-relative-path",
+        label: t("inspector.files.copyRelativePath"),
+        icon: <Copy size={12} />,
+        onSelect: () => {
+          setContextMenu(null);
+          void handleCopyPath(entry.path);
         },
-      ];
+      });
+      return dirItems;
     }
 
     const diffMatch = changedFileMap.get(entry.path);
@@ -295,16 +310,28 @@ export function TaskFilesPane({
           void handleDownloadEntry(entry);
         },
       },
-      {
-        id: "copy-path",
-        label: t("inspector.files.copyPath"),
+    ];
+    if (entry.absolutePath) {
+      const absPath = entry.absolutePath;
+      items.push({
+        id: "copy-absolute-path",
+        label: t("inspector.files.copyAbsolutePath"),
         icon: <Copy size={12} />,
         onSelect: () => {
           setContextMenu(null);
-          void handleCopyPath(entry.path);
+          void handleCopyPath(absPath);
         },
+      });
+    }
+    items.push({
+      id: "copy-relative-path",
+      label: t("inspector.files.copyRelativePath"),
+      icon: <Copy size={12} />,
+      onSelect: () => {
+        setContextMenu(null);
+        void handleCopyPath(entry.path);
       },
-    ];
+    });
 
     if (diffMatch) {
       items.push({

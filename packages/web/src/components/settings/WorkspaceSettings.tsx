@@ -2,14 +2,24 @@ import { useT } from "@vael/i18n/react";
 import {
   type DefaultBaseStrategy,
   MAX_ATTACHMENT_SIZE_MB,
+  MAX_FILE_DOWNLOAD_SIZE_MB,
   MIN_ATTACHMENT_SIZE_MB,
+  MIN_FILE_DOWNLOAD_SIZE_MB,
   type MountMode,
   type OrchestratorReadyAgent,
   selectUtilityModelCandidate,
   type UtilityModelConfig,
   type UtilityModelMode,
 } from "@vael/shared";
-import { FolderOpen, GitBranch, Paperclip, RefreshCw, Scale, Sparkles } from "lucide-react";
+import {
+  Download,
+  FolderOpen,
+  GitBranch,
+  Paperclip,
+  RefreshCw,
+  Scale,
+  Sparkles,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../../api/client.js";
 import { useVaelStore } from "../../store/vael-store.js";
@@ -56,6 +66,9 @@ export function WorkspaceSettings() {
   const [savingExperimental, setSavingExperimental] = useState(false);
   const [customMaxMbDraft, setCustomMaxMbDraft] = useState(() =>
     String(settings.maxAttachmentSizeMb),
+  );
+  const [customDownloadMaxMbDraft, setCustomDownloadMaxMbDraft] = useState(() =>
+    String(settings.maxFileDownloadSizeMb),
   );
 
   const mountModeOptions: Array<{ value: MountMode; label: string; description: string }> = [
@@ -109,6 +122,10 @@ export function WorkspaceSettings() {
   useEffect(() => {
     setCustomMaxMbDraft(String(settings.maxAttachmentSizeMb));
   }, [settings.maxAttachmentSizeMb]);
+
+  useEffect(() => {
+    setCustomDownloadMaxMbDraft(String(settings.maxFileDownloadSizeMb));
+  }, [settings.maxFileDownloadSizeMb]);
 
   const readyUtilityAgents = useMemo<OrchestratorReadyAgent[]>(() => {
     const out: OrchestratorReadyAgent[] = [];
@@ -196,6 +213,22 @@ export function WorkspaceSettings() {
     setSavingAttachments(true);
     try {
       const res = await vaelApi.updateSettings({ maxAttachmentsPerTurn: nextCount });
+      useVaelStore.setState({ settings: res.settings });
+    } finally {
+      setSavingAttachments(false);
+    }
+  }
+
+  async function updateMaxFileDownloadSizeMb(nextMb: number) {
+    const clamped = Math.max(
+      MIN_FILE_DOWNLOAD_SIZE_MB,
+      Math.min(MAX_FILE_DOWNLOAD_SIZE_MB, Math.round(nextMb)),
+    );
+    setCustomDownloadMaxMbDraft(String(clamped));
+    if (clamped === settings.maxFileDownloadSizeMb) return;
+    setSavingAttachments(true);
+    try {
+      const res = await vaelApi.updateSettings({ maxFileDownloadSizeMb: clamped });
       useVaelStore.setState({ settings: res.settings });
     } finally {
       setSavingAttachments(false);
@@ -393,6 +426,55 @@ export function WorkspaceSettings() {
               />
             }
           />
+
+          <SettingsRowStack
+            settingId="workspace-file-download-size"
+            highlightedId={highlightedId}
+            icon={<Download size={14} />}
+            title={t("settings.workspace.fileDownload.sizeTitle")}
+            description={t("settings.workspace.fileDownload.sizeDescription")}
+          >
+            <div className={styles.customControlsRow}>
+              <SegmentedControl<string>
+                value={String(settings.maxFileDownloadSizeMb)}
+                options={ATTACHMENT_SIZE_PRESETS}
+                disabled={savingAttachments}
+                onChange={(val) => void updateMaxFileDownloadSizeMb(Number(val))}
+              />
+              <div className={styles.customInputGroup}>
+                <span className={styles.rowDesc}>
+                  {t("settings.workspace.fileDownload.customLabel")}
+                </span>
+                <Input
+                  type="number"
+                  size="sm"
+                  mono
+                  min={MIN_FILE_DOWNLOAD_SIZE_MB}
+                  max={MAX_FILE_DOWNLOAD_SIZE_MB}
+                  disabled={savingAttachments}
+                  style={{ width: 82, textAlign: "right" }}
+                  value={customDownloadMaxMbDraft}
+                  onChange={(e) => setCustomDownloadMaxMbDraft(e.target.value)}
+                  onBlur={() => {
+                    const parsed = Number(customDownloadMaxMbDraft);
+                    if (Number.isFinite(parsed) && parsed >= MIN_FILE_DOWNLOAD_SIZE_MB) {
+                      void updateMaxFileDownloadSizeMb(parsed);
+                    } else {
+                      setCustomDownloadMaxMbDraft(String(settings.maxFileDownloadSizeMb));
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      const parsed = Number(customDownloadMaxMbDraft);
+                      if (Number.isFinite(parsed) && parsed >= MIN_FILE_DOWNLOAD_SIZE_MB) {
+                        void updateMaxFileDownloadSizeMb(parsed);
+                      }
+                    }
+                  }}
+                />
+              </div>
+            </div>
+          </SettingsRowStack>
         </SettingsSheet>
       </SettingsSection>
 

@@ -16,6 +16,7 @@ import {
   type GlobalSkillRecord,
   MAX_ATTACHMENTS_PER_TURN,
   MAX_COUNSEL_ADVISERS,
+  MAX_FILE_DOWNLOAD_SIZE_MB,
   type MountGitStatus,
   MountModeSchema,
   type PendingPermissionRequest,
@@ -1108,6 +1109,7 @@ export type NodeGetMountGitStatusRequest = z.infer<typeof NodeGetMountGitStatusR
 export const TaskFileEntrySchema = z.object({
   name: z.string(),
   path: z.string(),
+  absolutePath: z.string().optional(),
   kind: z.enum(["file", "dir"]),
   sizeBytes: z.number().int().nonnegative().nullable(),
 });
@@ -1166,7 +1168,12 @@ export type NodeReadTaskFileResult = z.infer<typeof NodeReadTaskFileResultSchema
 export const NodeReadTaskFileRawRequestSchema = z.object({
   taskId: z.string(),
   filePath: z.string().min(1),
-  maxBytes: z.number().int().positive().max(250_000_000).optional(),
+  maxBytes: z
+    .number()
+    .int()
+    .positive()
+    .max(MAX_FILE_DOWNLOAD_SIZE_MB * 1024 * 1024)
+    .optional(),
   ifNoneMatch: z.string().optional(),
 });
 export type NodeReadTaskFileRawRequest = z.infer<typeof NodeReadTaskFileRawRequestSchema>;

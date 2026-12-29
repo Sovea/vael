@@ -81,7 +81,7 @@ function cachedImageToFileResult(
   return {
     taskId,
     displayPath: entry.resolvedPath,
-    absolutePath: entry.resolvedPath,
+    absolutePath: entry.absolutePath ?? entry.resolvedPath,
     mountSlug: entry.mountSlug ?? null,
     repoRelativePath: entry.repoRelativePath ?? null,
     kind: "image",
@@ -106,6 +106,7 @@ export function FilePreviewPane({
   const { t, format } = useT();
   const theme = useVaelStore((s) => s.theme);
   const openDiffForFile = useVaelStore((s) => s.openDiffForFile);
+  const maxFileDownloadSizeMb = useVaelStore((s) => s.settings.maxFileDownloadSizeMb);
   const nodes = useVaelStore((s) => s.nodes);
   const host = useHost();
 
@@ -320,6 +321,7 @@ export function FilePreviewPane({
     try {
       const result = await downloadTaskFile(filePayload.taskId, targetPath, {
         sizeBytes: fileData?.sizeBytes ?? null,
+        maxBytes: maxFileDownloadSizeMb * 1024 * 1024,
       });
       setDownloadedRecently(true);
       toast.success(
@@ -509,7 +511,7 @@ export function FilePreviewPane({
           )}
           <span
             className={styles.breadcrumb}
-            title={fileData?.displayPath ?? filePayload?.filePath}
+            title={fileData?.absolutePath ?? fileData?.displayPath ?? filePayload?.filePath}
           >
             {fileData?.displayPath ?? filePayload?.filePath}
           </span>
@@ -776,19 +778,36 @@ export function FilePreviewPane({
                       ? t("inspector.preview.downloaded")
                       : t("inspector.preview.downloadFile")}
                 </button>
-                <button
-                  type="button"
-                  className={ui.btn}
-                  onClick={() =>
-                    void handleCopyText(
-                      fileData.displayPath,
-                      t("inspector.files.copiedPathToast", { path: fileData.displayPath }),
-                    )
-                  }
-                >
-                  <Copy size={13} />
-                  {t("inspector.files.copyPath")}
-                </button>
+                {fileData.absolutePath && (
+                  <button
+                    type="button"
+                    className={ui.btn}
+                    onClick={() =>
+                      void handleCopyText(
+                        fileData.absolutePath,
+                        t("inspector.files.copiedPathToast", { path: fileData.absolutePath }),
+                      )
+                    }
+                  >
+                    <Copy size={13} />
+                    {t("inspector.files.copyAbsolutePath")}
+                  </button>
+                )}
+                {fileData.displayPath !== fileData.absolutePath && (
+                  <button
+                    type="button"
+                    className={ui.btn}
+                    onClick={() =>
+                      void handleCopyText(
+                        fileData.displayPath,
+                        t("inspector.files.copiedPathToast", { path: fileData.displayPath }),
+                      )
+                    }
+                  >
+                    <Copy size={13} />
+                    {t("inspector.files.copyRelativePath")}
+                  </button>
+                )}
               </div>
             </div>
           </div>

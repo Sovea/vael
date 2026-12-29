@@ -17,6 +17,9 @@ export const errorsEn = {
   "code.STALE_DISPATCH": "This run was superseded by a newer dispatch.",
   "code.UNAUTHORIZED": "Authentication required.",
   "code.VALIDATION_ERROR": "Invalid request parameters.",
+  "fileDownload.remoteLimitExceeded": "File exceeds the {maxMb} MB remote node transfer limit.",
+  "fileDownload.sizeExceeded":
+    "File exceeds the {maxMb} MB download limit. Adjust it in Settings → Workspace.",
   "node.offline": "Node {nodeName} is offline.",
   "pairing.expired": "This pairing code has expired or was already used.",
   "repo.notFound": "Repository was not found.",

@@ -930,6 +930,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     },
     maxAttachmentSizeMb: 100,
     maxAttachmentsPerTurn: 50,
+    maxFileDownloadSizeMb: 100,
   },
   systemUpdate: null,
   serverVersion: null,

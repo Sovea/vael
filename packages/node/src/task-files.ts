@@ -316,6 +316,7 @@ export async function listTaskFiles(
         entries.push({
           name: dirent.name,
           path: logicalChildPath,
+          absolutePath: childReal,
           kind: "dir",
           sizeBytes: null,
         });
@@ -323,6 +324,7 @@ export async function listTaskFiles(
         entries.push({
           name: dirent.name,
           path: logicalChildPath,
+          absolutePath: childReal,
           kind: "file",
           sizeBytes: st.size,
         });
@@ -341,6 +343,7 @@ export async function listTaskFiles(
           entries.push({
             name: "artifacts",
             path: "artifacts",
+            absolutePath: ctx.artifactsReal,
             kind: "dir",
             sizeBytes: null,
           });
@@ -356,6 +359,7 @@ export async function listTaskFiles(
           entries.push({
             name: "spec.md",
             path: "spec.md",
+            absolutePath: ctx.specReal,
             kind: "file",
             sizeBytes: st.size,
           });
@@ -562,9 +566,21 @@ export async function readTaskFileRaw(
     ? requestedMax
     : Math.min(requestedMax, MAX_REMOTE_RAW_BYTES);
   if (resolved.sizeBytes > maxBytes) {
+    const isRemoteCapped = !options?.localStreamOnly && requestedMax > MAX_REMOTE_RAW_BYTES;
+    const limitMb = Number((maxBytes / (1024 * 1024)).toFixed(1));
+    const actualMb = (resolved.sizeBytes / (1024 * 1024)).toFixed(1);
     throw new VaelError(
       "VALIDATION_ERROR",
-      `File '${resolved.loc.displayPath}' exceeds raw preview limit (${resolved.sizeBytes} bytes > ${maxBytes} bytes).`,
+      isRemoteCapped
+        ? `File '${resolved.loc.displayPath}' (${actualMb} MB) exceeds the remote node transfer limit (${limitMb} MB).`
+        : `File '${resolved.loc.displayPath}' (${actualMb} MB) exceeds the ${limitMb} MB file size limit.`,
+      { sizeBytes: resolved.sizeBytes, maxBytes, isRemoteCapped },
+      {
+        key: isRemoteCapped
+          ? "errors.fileDownload.remoteLimitExceeded"
+          : "errors.fileDownload.sizeExceeded",
+        params: { maxMb: limitMb },
+      },
     );
   }
 

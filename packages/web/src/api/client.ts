@@ -420,6 +420,7 @@ export async function fetchAuthenticatedAttachmentUrl(attachmentId: string): Pro
 export interface CachedTaskImageEntry {
   blobUrl: string;
   resolvedPath: string;
+  absolutePath?: string | null;
   mimeType: string;
   sizeBytes: number;
   mountSlug?: string | null;
@@ -641,6 +642,7 @@ export async function fetchTaskImage(
         const blob = await res.blob();
         const blobUrl = URL.createObjectURL(blob);
         const resolvedPath = decodeHeaderValue(res.headers.get("x-vael-display-path")) ?? filePath;
+        const absolutePath = decodeHeaderValue(res.headers.get("x-vael-absolute-path"));
         const sizeHeader = Number(res.headers.get("x-vael-size-bytes"));
         const sizeBytes = Number.isFinite(sizeHeader) && sizeHeader >= 0 ? sizeHeader : blob.size;
         const mountSlug = decodeHeaderValue(res.headers.get("x-vael-mount-slug"));
@@ -649,6 +651,7 @@ export async function fetchTaskImage(
         return storeTaskImageEntry(taskId, [candidateKey, filePath, resolvedPath], {
           blobUrl,
           resolvedPath,
+          absolutePath,
           mimeType: contentType || blob.type || "image/png",
           sizeBytes,
           mountSlug,
@@ -697,8 +700,26 @@ function triggerBrowserDownload(href: string, filename: string): void {
 export async function downloadTaskFile(
   taskId: string,
   filePath: string,
-  options?: { filename?: string; sizeBytes?: number | null },
+  options?: { filename?: string; sizeBytes?: number | null; maxBytes?: number },
 ): Promise<{ filename: string; sizeBytes: number | null }> {
+  if (
+    typeof options?.maxBytes === "number" &&
+    typeof options?.sizeBytes === "number" &&
+    options.sizeBytes > options.maxBytes
+  ) {
+    const maxMb = Number((options.maxBytes / (1024 * 1024)).toFixed(1));
+    throw new ApiError(
+      `File exceeds the ${maxMb} MB download limit.`,
+      undefined,
+      400,
+      "VALIDATION_ERROR",
+      {
+        key: "errors.fileDownload.sizeExceeded",
+        params: { maxMb },
+      },
+    );
+  }
+
   const fallbackName =
     options?.filename?.trim() || filePath.trim().split(/[\\/]/).filter(Boolean).pop() || "download";
   const url = `/api/tasks/${encodeURIComponent(taskId)}/files/raw?path=${encodeURIComponent(filePath)}&download=1`;
@@ -722,13 +743,14 @@ export async function downloadTaskFile(
   });
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as {
-      error?: { code?: string; message?: string };
+      error?: { code?: string; message?: string; i18n?: VaelErrorI18nMeta };
     };
     throw new ApiError(
       errBody.error?.message ?? `Failed to download file (HTTP ${res.status})`,
       undefined,
       res.status,
       errBody.error?.code,
+      errBody.error?.i18n,
     );
   }
 

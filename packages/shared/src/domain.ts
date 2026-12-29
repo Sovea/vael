@@ -975,6 +975,10 @@ export const DEFAULT_MAX_ATTACHMENT_SIZE_MB = 100;
 export const MIN_ATTACHMENT_SIZE_MB = 1;
 export const MAX_ATTACHMENT_SIZE_MB = 2048;
 
+export const DEFAULT_MAX_FILE_DOWNLOAD_SIZE_MB = 100;
+export const MIN_FILE_DOWNLOAD_SIZE_MB = 1;
+export const MAX_FILE_DOWNLOAD_SIZE_MB = 2048;
+
 export const DEFAULT_MAX_ATTACHMENTS_PER_TURN = 50;
 export const MIN_ATTACHMENTS_PER_TURN = 5;
 export const MAX_ATTACHMENTS_PER_TURN = 200;
@@ -1005,6 +1009,13 @@ export const GlobalSettingsSchema = z.object({
     .min(MIN_ATTACHMENTS_PER_TURN)
     .max(MAX_ATTACHMENTS_PER_TURN)
     .default(DEFAULT_MAX_ATTACHMENTS_PER_TURN),
+  /** Maximum size in MiB allowed when downloading a single task workspace/repo/artifact file. */
+  maxFileDownloadSizeMb: z
+    .number()
+    .int()
+    .min(MIN_FILE_DOWNLOAD_SIZE_MB)
+    .max(MAX_FILE_DOWNLOAD_SIZE_MB)
+    .default(DEFAULT_MAX_FILE_DOWNLOAD_SIZE_MB),
 });
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 

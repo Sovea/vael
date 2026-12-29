@@ -17,6 +17,8 @@
   "code.STALE_DISPATCH": "该运行已被更新的调度取代。",
   "code.UNAUTHORIZED": "需要身份认证。",
   "code.VALIDATION_ERROR": "请求参数无效。",
+  "fileDownload.remoteLimitExceeded": "文件超出远端 Node 的 {maxMb} MB 传输大小限制。",
+  "fileDownload.sizeExceeded": "文件超出 {maxMb} MB 下载大小限制，可在「设置 → 工作区」中调整。",
   "node.offline": "Node {nodeName} 当前离线。",
   "pairing.expired": "配对码已过期或已被使用。",
   "repo.notFound": "未找到对应仓库。",
