@@ -31,7 +31,7 @@
 .workSpine {
   --spine-rail-center: 5.5px;
   --spine-gutter: 20px;
-  --spine-cycle: 2.6s;
+  --spine-cycle: 2.2s;
   position: relative;
   isolation: isolate;
   display: flex;
@@ -50,14 +50,13 @@
   gap: 3px;
 }
 
-/* 8px vertical clip corridor centered on the rail axis so the 2px luminous beam & glow breathe freely
-   while clipping strictly at exact top/bottom node centers. */
+/* Vertical rail corridor clipped cleanly at exact top/bottom node centers */
 .spineRailTrack {
   position: absolute;
-  left: calc(var(--spine-rail-center) - var(--spine-gutter) - 4px);
+  left: calc(var(--spine-rail-center) - var(--spine-gutter) - 3px);
   top: 12px;
   bottom: 12px;
-  width: 8px;
+  width: 6px;
   z-index: 0;
   overflow: hidden;
   pointer-events: none;
@@ -100,60 +99,50 @@
   background: color-mix(in srgb, var(--status-approval) 58%, var(--frontier-spine));
 }
 
-/* GPU-composited downward energy comet:
-   2px full-bodied luminous core + soft glow; tip reaches exact bottom (active diamond center) at 42%
-   regardless of dynamic rail height, triggering the diamond ignition and circular ripple. */
+/* GPU-composited downward light current:
+   Matches the 1.5px rail width with double-feathered ends so light reads as flowing smoothly
+   inside the wire itself; leading heart arrives at the active diamond around 42–46%. */
 .spineRailBeam {
   position: absolute;
   left: 50%;
   top: 0;
   bottom: 0;
-  width: 2px;
-  margin-left: -1px;
+  width: 1.5px;
+  margin-left: -0.75px;
   border-radius: 2px;
   background: linear-gradient(
     to bottom,
     transparent 0%,
-    transparent 30%,
-    color-mix(in srgb, var(--frontier-live) 42%, transparent) 52%,
-    var(--frontier-live) 74%,
-    var(--frontier-live-end, var(--frontier-live)) 92%,
-    color-mix(
-        in srgb,
-        var(--frontier-shimmer-peak) 88%,
-        var(--frontier-live-end, var(--frontier-live))
-      )
-      100%
+    transparent 24%,
+    color-mix(in srgb, var(--frontier-live) 36%, transparent) 46%,
+    var(--frontier-live) 68%,
+    var(--frontier-live-end, var(--frontier-live)) 84%,
+    color-mix(in srgb, var(--frontier-live-end, var(--frontier-live)) 44%, transparent) 93%,
+    transparent 100%
   );
-  filter: drop-shadow(0 0 2.5px color-mix(in srgb, var(--frontier-live) 65%, transparent));
   will-change: transform, opacity;
   animation: spineBeamTravel var(--spine-cycle) linear infinite;
 }
 
-:global([data-theme="light"]) .spineRailBeam {
-  filter: drop-shadow(0 0 1.5px color-mix(in srgb, var(--frontier-live) 32%, transparent));
-}
-
 @keyframes spineBeamTravel {
-  0% {
-    transform: translateY(-100%);
+  0%,
+  5% {
+    transform: translateY(-96%);
     opacity: 0;
-    animation-timing-function: cubic-bezier(0.42, 0.04, 0.76, 0.96);
+    animation-timing-function: cubic-bezier(0.37, 0.04, 0.63, 0.96);
   }
-  6% {
-    opacity: 1;
+  15% {
+    opacity: 0.94;
   }
-  42% {
-    transform: translateY(0%);
-    opacity: 1;
-    animation-timing-function: ease-out;
+  44% {
+    opacity: 0.94;
   }
-  52% {
-    transform: translateY(70%);
+  58% {
+    transform: translateY(74%);
     opacity: 0;
   }
   100% {
-    transform: translateY(70%);
+    transform: translateY(74%);
     opacity: 0;
   }
 }
@@ -211,13 +200,12 @@
   left: calc(var(--spine-rail-center) - var(--spine-gutter));
   top: 12px;
   transform: translate(-50%, -50%);
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--bg-canvas);
   border: 1.5px solid
     color-mix(in srgb, var(--frontier-done-node, var(--border-strong)) 88%, transparent);
-  box-shadow: 0 0 0 2px var(--bg-canvas);
   z-index: 2;
 }
 
@@ -237,12 +225,11 @@
 
 /* Collapsed earlier-steps node: vertical three micro-dots */
 .spineNode[data-kind="collapsed"] {
-  width: 7px;
+  width: 5px;
   height: 11px;
   border: 0;
   border-radius: 2px;
   background: var(--bg-canvas);
-  box-shadow: 0 0 0 2px var(--bg-canvas);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -259,7 +246,44 @@
   height: 2px;
   border-radius: 50%;
   background: var(--text-muted);
-  opacity: 0.85;
+  opacity: 0.78;
+}
+
+/* Active spine: sequential light cascade down the 3 collapsed dots into the rail beam */
+.workSpine[data-state="active"] .spineNode[data-kind="collapsed"]::before,
+.workSpine[data-state="active"] .spineNode[data-kind="collapsed"] .spineCollapsedDot,
+.workSpine[data-state="active"] .spineNode[data-kind="collapsed"]::after {
+  will-change: transform, opacity, background-color;
+  animation: spineCollapsedDotPulse var(--spine-cycle) linear infinite;
+}
+
+.workSpine[data-state="active"] .spineNode[data-kind="collapsed"] .spineCollapsedDot {
+  animation-delay: calc(var(--spine-cycle) * 0.032);
+}
+
+.workSpine[data-state="active"] .spineNode[data-kind="collapsed"]::after {
+  animation-delay: calc(var(--spine-cycle) * 0.064);
+}
+
+@keyframes spineCollapsedDotPulse {
+  0% {
+    background: var(--text-muted);
+    opacity: 0.75;
+    transform: scale(1);
+    animation-timing-function: ease-out;
+  }
+  7% {
+    background: var(--frontier-live);
+    opacity: 1;
+    transform: scale(1.26);
+    animation-timing-function: ease-in-out;
+  }
+  18%,
+  100% {
+    background: var(--text-muted);
+    opacity: 0.75;
+    transform: scale(1);
+  }
 }
 
 .ledgerRowHead {
@@ -614,7 +638,7 @@
   border-radius: 1.5px;
   transform: rotate(45deg);
   background: var(--frontier-live);
-  box-shadow: 0 0 0 2.5px var(--bg-canvas);
+  box-shadow: 0 0 0 1px var(--bg-canvas);
   transition: background-color 220ms var(--ease-out);
   will-change: transform, opacity, filter;
   animation: frontierIgnite var(--spine-cycle) linear infinite;
@@ -655,90 +679,92 @@
   display: none;
 }
 
-/* Causal multi-node ignition: quiet poise while beam descends (0..39%),
-   then brightens & swells at 42% on exact beam contact. */
+/* Organic multi-node ignition: subtle live poise while current descends,
+   then smoothly swells as the light reaches the diamond (~42–50%) and eases back down. */
 @keyframes frontierIgnite {
   0%,
-  39% {
-    transform: rotate(45deg) scale(0.9);
-    opacity: 0.85;
-    filter: brightness(1) drop-shadow(0 0 0 transparent);
+  100% {
+    transform: rotate(45deg) scale(0.92);
+    opacity: 0.86;
+    filter: brightness(1);
+    animation-timing-function: ease-in-out;
   }
-  43% {
-    transform: rotate(45deg) scale(1.18);
+  34% {
+    transform: rotate(45deg) scale(0.95);
+    opacity: 0.9;
+    filter: brightness(1.02);
+    animation-timing-function: cubic-bezier(0.25, 0.1, 0.25, 1);
+  }
+  49% {
+    transform: rotate(45deg) scale(1.11);
     opacity: 1;
-    filter: brightness(1.24)
-      drop-shadow(0 0 5px color-mix(in srgb, var(--frontier-live) 65%, transparent));
+    filter: brightness(1.12);
     animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
   }
-  56% {
-    transform: rotate(45deg) scale(0.98);
-    opacity: 0.94;
-    filter: brightness(1.04)
-      drop-shadow(0 0 1px color-mix(in srgb, var(--frontier-live) 24%, transparent));
-  }
-  78%,
-  100% {
-    transform: rotate(45deg) scale(0.9);
-    opacity: 0.85;
-    filter: brightness(1) drop-shadow(0 0 0 transparent);
+  82% {
+    transform: rotate(45deg) scale(0.93);
+    opacity: 0.87;
+    filter: brightness(1);
   }
 }
 
-/* Outward circular ripple triggered immediately upon beam arrival at 43% */
+/* Outward circular ripple blooms smoothly upon current contact (~42%) and glides outward */
 @keyframes frontierRippleExpand {
   0%,
-  42% {
-    transform: scale(0.58);
+  41% {
+    transform: scale(0.64);
     opacity: 0;
+    animation-timing-function: ease-out;
   }
-  44% {
-    transform: scale(0.72);
-    opacity: 0.68;
+  50% {
+    transform: scale(0.92);
+    opacity: 0.54;
     animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
   }
-  84%,
+  92%,
   100% {
-    transform: scale(2.05);
+    transform: scale(1.95);
     opacity: 0;
   }
 }
 
-/* Single-node self-contained heartbeat when no rail exists above */
+/* Single-node self-contained gentle heartbeat when no rail exists above */
 @keyframes frontierSingleBreath {
   0%,
   100% {
-    transform: rotate(45deg) scale(0.9);
-    opacity: 0.85;
-    filter: brightness(1) drop-shadow(0 0 0 transparent);
+    transform: rotate(45deg) scale(0.92);
+    opacity: 0.86;
+    filter: brightness(1);
+    animation-timing-function: ease-in-out;
   }
-  22% {
-    transform: rotate(45deg) scale(1.14);
+  32% {
+    transform: rotate(45deg) scale(1.1);
     opacity: 1;
-    filter: brightness(1.18)
-      drop-shadow(0 0 4px color-mix(in srgb, var(--frontier-live) 52%, transparent));
+    filter: brightness(1.12);
+    animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
   }
-  50% {
-    transform: rotate(45deg) scale(0.94);
-    opacity: 0.9;
-    filter: brightness(1) drop-shadow(0 0 0 transparent);
+  74% {
+    transform: rotate(45deg) scale(0.93);
+    opacity: 0.87;
+    filter: brightness(1);
   }
 }
 
 @keyframes frontierSingleRipple {
   0%,
-  18% {
-    transform: scale(0.6);
+  24% {
+    transform: scale(0.64);
     opacity: 0;
+    animation-timing-function: ease-out;
   }
-  22% {
-    transform: scale(0.75);
-    opacity: 0.58;
+  35% {
+    transform: scale(0.9);
+    opacity: 0.5;
     animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
   }
-  72%,
+  82%,
   100% {
-    transform: scale(1.95);
+    transform: scale(1.9);
     opacity: 0;
   }
 }
@@ -798,11 +824,11 @@
 
 @keyframes inkSweep {
   0%,
-  44% {
+  40% {
     background-position: 115% 0;
-    animation-timing-function: cubic-bezier(0.25, 0.1, 0.25, 1);
+    animation-timing-function: cubic-bezier(0.32, 0.08, 0.24, 1);
   }
-  78%,
+  84%,
   100% {
     background-position: -15% 0;
   }
@@ -810,11 +836,11 @@
 
 @keyframes inkSweepSingle {
   0%,
-  20% {
+  26% {
     background-position: 115% 0;
-    animation-timing-function: cubic-bezier(0.25, 0.1, 0.25, 1);
+    animation-timing-function: cubic-bezier(0.32, 0.08, 0.24, 1);
   }
-  62%,
+  74%,
   100% {
     background-position: -15% 0;
   }
@@ -909,7 +935,7 @@ button.frontierTarget:hover {
   transform: translate(-50%, -50%) rotate(45deg);
   border-radius: 1px;
   background: color-mix(in srgb, var(--frontier-live) 78%, var(--bg-canvas));
-  box-shadow: 0 0 0 2px var(--bg-canvas);
+  box-shadow: 0 0 0 1px var(--bg-canvas);
   z-index: 3;
   pointer-events: none;
 }
@@ -1236,6 +1262,9 @@ button.frontierTarget:hover {
 @media (prefers-reduced-motion: reduce) {
   .spineRailTrack,
   .spineRailBeam,
+  .workSpine[data-state="active"] .spineNode[data-kind="collapsed"]::before,
+  .workSpine[data-state="active"] .spineNode[data-kind="collapsed"] .spineCollapsedDot,
+  .workSpine[data-state="active"] .spineNode[data-kind="collapsed"]::after,
   .frontierDiamond,
   .frontierRipple,
   .frontierVerb,
