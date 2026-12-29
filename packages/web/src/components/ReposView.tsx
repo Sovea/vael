@@ -1,16 +1,6 @@
 import { useT } from "@vael/i18n/react";
 import type { NodeRecord, RepoWithLocations } from "@vael/shared";
-import {
-  Check,
-  FolderPlus,
-  GitBranch,
-  Link2Off,
-  Network,
-  Pencil,
-  Plus,
-  Trash2,
-  X,
-} from "lucide-react";
+import { Check, GitBranch, Link2Off, Network, Pencil, Plus, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { vaelApi } from "../api/client.js";
 import {
@@ -334,9 +324,7 @@ export function ReposView() {
                         {groupedForSelectedMachine.remoteClone.length}
                       </span>
                     </div>
-                    {groupedForSelectedMachine.remoteClone.map((r) =>
-                      renderRepoRow(r, { canLinkOnSelectedMachine: true }),
-                    )}
+                    {groupedForSelectedMachine.remoteClone.map((r) => renderRepoRow(r))}
                   </div>
                 )}
               </div>
@@ -369,7 +357,7 @@ export function ReposView() {
     </div>
   );
 
-  function renderRepoRow(r: RepoWithLocations, options?: { canLinkOnSelectedMachine?: boolean }) {
+  function renderRepoRow(r: RepoWithLocations) {
     const isEditing = editingId === r.id;
     const compactOrigin = r.remoteUrl ? formatCompactRemoteOrigin(r.remoteUrl) : null;
     const localNodeIds = new Set(
@@ -380,16 +368,12 @@ export function ReposView() {
     const unlinkedOnlineNodes = hasMultipleMachines
       ? sortedNodes.filter((n) => n.status === "online" && !localNodeIds.has(n.id))
       : [];
-    const visibleLocations = selectedMachineId
-      ? r.locations.filter((loc) => loc.nodeId === selectedMachineId)
-      : r.locations;
-    const canLinkInline =
-      hasMultipleMachines &&
-      !isEditing &&
-      (selectedMachine
-        ? selectedMachine.status === "online" && !localNodeIds.has(selectedMachine.id)
-        : unlinkedOnlineNodes.length > 0);
-    const inlineLinkTarget = selectedMachine ?? unlinkedOnlineNodes[0] ?? null;
+    const selectedMachineLoc = selectedMachine
+      ? (r.locations.find((loc) => loc.nodeId === selectedMachine.id) ?? null)
+      : null;
+    const canLinkInlineAllMachines =
+      hasMultipleMachines && !selectedMachine && !isEditing && unlinkedOnlineNodes.length > 0;
+    const inlineLinkTarget = unlinkedOnlineNodes[0] ?? null;
 
     return (
       <div key={r.id} className={styles.repoItem}>
@@ -418,20 +402,6 @@ export function ReposView() {
           </div>
 
           <div className={styles.repoActions}>
-            {options?.canLinkOnSelectedMachine &&
-              selectedMachine &&
-              selectedMachine.status === "online" && (
-                <button
-                  type="button"
-                  className={ui.btn}
-                  style={{ padding: "4px 8px", fontSize: 12 }}
-                  disabled={busy}
-                  onClick={() => openLinkForRepo(r, selectedMachine.id)}
-                >
-                  <FolderPlus size={12} />
-                  {t("fleet.repos.linkLocalFolder")}
-                </button>
-              )}
             <button
               type="button"
               className={`${ui.btn} ${ui.btnGhost}`}
@@ -522,67 +492,156 @@ export function ReposView() {
 
             {hasMultipleMachines ? (
               <div className={styles.locationTree}>
-                {visibleLocations.length === 0 && r.remoteUrl && (
-                  <div className={styles.locationRow}>
-                    <span className={styles.locationPath}>{t("fleet.repos.pullOnDemand")}</span>
-                  </div>
-                )}
-                {visibleLocations.map((loc) => {
-                  const ownerNode = nodeById.get(loc.nodeId);
-                  const isBareOnly = loc.sourceMode === "bare_pool" && !loc.localPath;
-                  const canUnlink = r.locations.length > 1 || Boolean(r.remoteUrl);
-                  return (
-                    <div key={loc.id} className={styles.locationRow}>
-                      <div className={styles.locationMain}>
-                        <span className={styles.locationDevice}>
-                          <span
-                            className={layout.machineBeaconSm}
-                            data-state={getMachineBeaconState(ownerNode)}
-                          />
-                          <span className={styles.locationDeviceName}>
-                            {ownerNode?.name ?? loc.nodeId}
+                {selectedMachine ? (
+                  (() => {
+                    const isBareOnly =
+                      selectedMachineLoc?.sourceMode === "bare_pool" &&
+                      !selectedMachineLoc.localPath;
+                    const hasLocal =
+                      selectedMachineLoc?.sourceMode === "local" &&
+                      Boolean(selectedMachineLoc.localPath);
+                    const canUnlink =
+                      Boolean(selectedMachineLoc) &&
+                      (r.locations.length > 1 || Boolean(r.remoteUrl));
+                    const canLinkOnSelected = selectedMachine.status === "online" && !hasLocal;
+                    return (
+                      <div className={styles.locationRow}>
+                        <div className={styles.locationMain}>
+                          <span className={styles.locationDevice}>
+                            <span
+                              className={layout.machineBeaconSm}
+                              data-state={getMachineBeaconState(selectedMachine)}
+                            />
+                            <span className={styles.locationDeviceName}>
+                              {selectedMachine.name}
+                            </span>
                           </span>
-                        </span>
-                        <span className={`${styles.locationPath} mono`}>
-                          {loc.localPath ?? loc.barePath ?? t("fleet.repos.remoteLocation")}
-                        </span>
-                        {isBareOnly && (
-                          <span className={styles.locationHint}>
-                            {t("fleet.repos.bareCacheTag")}
-                          </span>
+                          {selectedMachineLoc ? (
+                            <>
+                              <span className={`${styles.locationPath} mono`}>
+                                {selectedMachineLoc.localPath ??
+                                  selectedMachineLoc.barePath ??
+                                  t("fleet.repos.remoteLocation")}
+                              </span>
+                              {isBareOnly && (
+                                <span className={styles.locationHint}>
+                                  {t("fleet.repos.bareCacheTag")}
+                                </span>
+                              )}
+                            </>
+                          ) : (
+                            <span className={styles.locationStatusText}>
+                              {selectedMachine.status === "online"
+                                ? t("fleet.repos.unlinkedCloneOnDemand")
+                                : t("fleet.repos.unlinkedMachineStatus", {
+                                    status: formatNodeStatus(selectedMachine.status),
+                                  })}
+                            </span>
+                          )}
+                        </div>
+                        {(canLinkOnSelected || canUnlink) && (
+                          <div className={styles.locationRowActions}>
+                            {canLinkOnSelected && (
+                              <button
+                                type="button"
+                                className={styles.locationLinkBtn}
+                                disabled={busy}
+                                onClick={() => openLinkForRepo(r, selectedMachine.id)}
+                              >
+                                <Plus size={11} />
+                                {t("fleet.repos.linkLocalFolder")}
+                              </button>
+                            )}
+                            {canUnlink && selectedMachineLoc && (
+                              <button
+                                type="button"
+                                className={styles.locationUnlinkBtn}
+                                disabled={busy}
+                                title={t("fleet.repos.unlinkLocationTitle", {
+                                  machine: selectedMachine.name,
+                                })}
+                                onClick={() => void handleUnlinkLocation(r, selectedMachine.id)}
+                              >
+                                <Link2Off
+                                  size={11}
+                                  style={{ marginRight: 4, verticalAlign: "-1.5px" }}
+                                />
+                                {t("fleet.repos.unlinkLocation")}
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
-                      {canUnlink && (
-                        <button
-                          type="button"
-                          className={styles.locationUnlinkBtn}
-                          disabled={busy}
-                          title={t("fleet.repos.unlinkLocationTitle", {
-                            machine: ownerNode?.name ?? loc.nodeId,
-                          })}
-                          onClick={() => void handleUnlinkLocation(r, loc.nodeId)}
-                        >
-                          <Link2Off size={11} style={{ marginRight: 4, verticalAlign: "-1.5px" }} />
-                          {t("fleet.repos.unlinkLocation")}
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-                {canLinkInline && inlineLinkTarget && (
-                  <button
-                    type="button"
-                    className={styles.locationAddRow}
-                    disabled={busy}
-                    onClick={() => openLinkForRepo(r, inlineLinkTarget.id)}
-                  >
-                    <Plus size={11} />
-                    <span>
-                      {selectedMachine || unlinkedOnlineNodes.length === 1
-                        ? t("fleet.repos.linkOnDevice", { machine: inlineLinkTarget.name })
-                        : t("fleet.repos.linkOnAnotherDevice")}
-                    </span>
-                  </button>
+                    );
+                  })()
+                ) : (
+                  <>
+                    {r.locations.length === 0 && r.remoteUrl && (
+                      <div className={styles.locationRow}>
+                        <span className={styles.locationPath}>{t("fleet.repos.pullOnDemand")}</span>
+                      </div>
+                    )}
+                    {r.locations.map((loc) => {
+                      const ownerNode = nodeById.get(loc.nodeId);
+                      const isBareOnly = loc.sourceMode === "bare_pool" && !loc.localPath;
+                      const canUnlink = r.locations.length > 1 || Boolean(r.remoteUrl);
+                      return (
+                        <div key={loc.id} className={styles.locationRow}>
+                          <div className={styles.locationMain}>
+                            <span className={styles.locationDevice}>
+                              <span
+                                className={layout.machineBeaconSm}
+                                data-state={getMachineBeaconState(ownerNode)}
+                              />
+                              <span className={styles.locationDeviceName}>
+                                {ownerNode?.name ?? loc.nodeId}
+                              </span>
+                            </span>
+                            <span className={`${styles.locationPath} mono`}>
+                              {loc.localPath ?? loc.barePath ?? t("fleet.repos.remoteLocation")}
+                            </span>
+                            {isBareOnly && (
+                              <span className={styles.locationHint}>
+                                {t("fleet.repos.bareCacheTag")}
+                              </span>
+                            )}
+                          </div>
+                          {canUnlink && (
+                            <button
+                              type="button"
+                              className={styles.locationUnlinkBtn}
+                              disabled={busy}
+                              title={t("fleet.repos.unlinkLocationTitle", {
+                                machine: ownerNode?.name ?? loc.nodeId,
+                              })}
+                              onClick={() => void handleUnlinkLocation(r, loc.nodeId)}
+                            >
+                              <Link2Off
+                                size={11}
+                                style={{ marginRight: 4, verticalAlign: "-1.5px" }}
+                              />
+                              {t("fleet.repos.unlinkLocation")}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {canLinkInlineAllMachines && inlineLinkTarget && (
+                      <button
+                        type="button"
+                        className={styles.locationAddRow}
+                        disabled={busy}
+                        onClick={() => openLinkForRepo(r, inlineLinkTarget.id)}
+                      >
+                        <Plus size={11} />
+                        <span>
+                          {unlinkedOnlineNodes.length === 1
+                            ? t("fleet.repos.linkOnDevice", { machine: inlineLinkTarget.name })
+                            : t("fleet.repos.linkOnAnotherDevice")}
+                        </span>
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             ) : (
