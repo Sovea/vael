@@ -207,6 +207,7 @@ export interface ProjectedMountMeta {
   localPath?: string;
   branchName?: string;
   baseRef?: string;
+  headSha?: string | null;
 }
 
 const DIRECT_MOUNTS_META_FILENAME = "direct-mounts.json";
@@ -361,12 +362,17 @@ export async function projectWorkspaceContext(input: {
       const resolvedRealPath = isDirectMount
         ? (meta?.localPath ?? (await realpath(wtPath).catch(() => null)))
         : null;
-      const [branchRes, shaRes] = await Promise.all([
-        tryExecGit(["symbolic-ref", "--short", "HEAD"], wtPath, 5_000),
-        tryExecGit(["rev-parse", "--short", "HEAD"], wtPath, 5_000),
-      ]);
-      const branch = branchRes?.stdout || meta?.branchName || "";
-      const sha = shaRes?.stdout || "";
+      const hasFreshMountMeta = Boolean(meta?.branchName && meta?.headSha);
+      const [branchRes, shaRes] = hasFreshMountMeta
+        ? [null, null]
+        : await Promise.all([
+            tryExecGit(["symbolic-ref", "--short", "HEAD"], wtPath, 5_000),
+            tryExecGit(["rev-parse", "--short", "HEAD"], wtPath, 5_000),
+          ]);
+      const branch = hasFreshMountMeta
+        ? (meta?.branchName ?? "")
+        : branchRes?.stdout || meta?.branchName || "";
+      const sha = hasFreshMountMeta ? (meta?.headSha ?? "") : shaRes?.stdout || "";
       const baseRef = !isDirectMount ? meta?.baseRef || "" : "";
       const parts: string[] = [];
       if (isDirectMount) {

@@ -659,6 +659,12 @@ export const NodeCleanupTaskRequestSchema = z.object({
   deleteBranches: z.boolean().default(true),
   branchCleanupPolicy: BranchCleanupPolicySchema.optional(),
   removeTaskDir: z.boolean().optional(),
+  /**
+   * Optional timestamp (ms since epoch) when the daemon already verified worktrees clean
+   * immediately prior to synchronous online dispatch. When fresh (<= 30s), the node skips
+   * repeating a full `git status` scan; delayed/offline deliveries still re-verify safely.
+   */
+  verifiedCleanAt: z.number().int().nonnegative().optional(),
   mounts: z.array(
     z.object({
       repoId: z.string(),

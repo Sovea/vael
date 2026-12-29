@@ -116,6 +116,7 @@ import { applyPaletteToDocument, subscribePaletteStorage } from "./lib/palette.j
 import { registerVaelServiceWorker } from "./lib/pwa.js";
 import { deriveSidebarTaskDisplay, isTaskWorking } from "./lib/sidebar-task-status.js";
 import { formatCompactElapsedDuration, formatCompactRelativeTime } from "./lib/sidebar-time.js";
+import { resolvePostCloseNavigation } from "./lib/task-close-navigation.js";
 import { applyResolvedTheme, subscribeSystemTheme, subscribeThemeStorage } from "./lib/theme.js";
 import {
   DESKTOP_COMPACT_SIDEBAR_MAX_PX,
@@ -665,6 +666,7 @@ export function App() {
     message: string;
   } | null>(null);
   const [sidebarForceArchiving, setSidebarForceArchiving] = useState(false);
+  const orderedVisibleOpenTaskIdsRef = useRef<string[]>([]);
 
   const hasAnyWorkingTask = useMemo(() => tasks.some((t) => isTaskWorking(t)), [tasks]);
 
@@ -827,6 +829,79 @@ export function App() {
     [refreshTasks, setTaskBusy],
   );
 
+  const navigateAfterTaskRemoved = useCallback(
+    (closedTaskId: string) => {
+      const decision = resolvePostCloseNavigation({
+        selectedTaskId,
+        closedTaskId,
+        allTasks: tasks,
+        orderedVisibleOpenIds: orderedVisibleOpenTaskIdsRef.current,
+      });
+      if (decision.kind === "stay") {
+        return;
+      }
+      setInspectorOpen(false);
+      setBottomTerminalOpen(false);
+      if (decision.kind === "select_task") {
+        selectTask(decision.taskId, { replace: true });
+        return;
+      }
+      const seededRepos = scopeFilter.kind === "repo" ? [scopeFilter.slug] : undefined;
+      const resolvedNodeId =
+        machineFilterId ??
+        (seededRepos ? resolvePreferredNodeIdForRepos(seededRepos, repos, nodes) : undefined);
+      openNewTaskDraft({
+        repos: seededRepos,
+        nodeId: resolvedNodeId ?? undefined,
+      });
+    },
+    [
+      selectedTaskId,
+      tasks,
+      selectTask,
+      openNewTaskDraft,
+      scopeFilter,
+      machineFilterId,
+      repos,
+      nodes,
+    ],
+  );
+
+  const reopenArchivedTaskAndSelect = useCallback(
+    async (taskInfo: { id: string; title: string }) => {
+      setTaskBusy(taskInfo.id, true);
+      try {
+        await vaelApi.reopenTask(taskInfo.id);
+        await refreshTasks();
+        selectTask(taskInfo.id);
+        toast.success(t("tasks.sidebar.toast.reopened"), taskInfo.title);
+      } catch (err) {
+        toast.error(
+          t("tasks.detail.menu.reopenTask"),
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        setTaskBusy(taskInfo.id, false);
+      }
+    },
+    [refreshTasks, selectTask, setTaskBusy, t],
+  );
+
+  const showArchivedToastWithUndo = useCallback(
+    (taskInfo: { id: string; title: string }) => {
+      toast.info(t("tasks.sidebar.toast.archived"), taskInfo.title, {
+        timeout: 5500,
+        action: {
+          label: t("tasks.detail.closed.reopen"),
+          onClick: () => {
+            void reopenArchivedTaskAndSelect(taskInfo);
+          },
+        },
+      });
+    },
+    [reopenArchivedTaskAndSelect, t],
+  );
+
   const handleSidebarArchiveTask = useCallback(
     async (task: TaskDetail, force = false) => {
       setTaskContextMenu(null);
@@ -837,12 +912,9 @@ export function App() {
         await vaelApi.closeTask(task.id, "completed", false, force);
         deleteComposerDraft(task.id);
         setPendingForceArchive(null);
-        if (selectedTaskId === task.id) {
-          setInspectorOpen(false);
-          setBottomTerminalOpen(false);
-        }
+        navigateAfterTaskRemoved(task.id);
         await refreshTasks();
-        toast.info(t("tasks.sidebar.toast.archived"), task.title);
+        showArchivedToastWithUndo({ id: task.id, title: task.title });
       } catch (err) {
         if (!force && err instanceof ApiError && Array.isArray(err.details?.dirtyMounts)) {
           setPendingForceArchive({
@@ -857,7 +929,7 @@ export function App() {
         if (force) setSidebarForceArchiving(false);
       }
     },
-    [refreshTasks, selectedTaskId, setTaskBusy, t],
+    [navigateAfterTaskRemoved, refreshTasks, setTaskBusy, showArchivedToastWithUndo],
   );
 
   const handleSidebarReopenTask = useCallback(
@@ -924,11 +996,7 @@ export function App() {
       await vaelApi.deleteTask(target.id, { deleteBranches: true, force: true });
       deleteComposerDraft(target.id);
       setPendingSidebarDeleteTask(null);
-      if (selectedTaskId === target.id) {
-        openNewTaskDraft();
-        setInspectorOpen(false);
-        setBottomTerminalOpen(false);
-      }
+      navigateAfterTaskRemoved(target.id);
       await refreshTasks();
       toast.info(t("tasks.sidebar.toast.deleted"), target.title);
     } catch (err) {
@@ -936,14 +1004,7 @@ export function App() {
     } finally {
       setSidebarDeleting(false);
     }
-  }, [
-    openNewTaskDraft,
-    pendingSidebarDeleteTask,
-    refreshTasks,
-    selectedTaskId,
-    sidebarDeleting,
-    t,
-  ]);
+  }, [navigateAfterTaskRemoved, pendingSidebarDeleteTask, refreshTasks, sidebarDeleting, t]);
 
   useEffect(() => {
     void bootstrap();
@@ -1375,6 +1436,37 @@ export function App() {
 
     return { attention, buckets: sortedBuckets };
   }, [needsAttentionTasks, activeTasks, failedTasks, nodeById, t]);
+
+  // Keep a live reference to the top-to-bottom open task order currently rendered in the sidebar
+  // so archiving/deleting the active task smoothly advances to its visual neighbor.
+  orderedVisibleOpenTaskIdsRef.current = useMemo(() => {
+    if (effectiveGroupBy === "repo") {
+      return [
+        ...repoGroupedView.attention.map((item) => item.id),
+        ...repoGroupedView.buckets.flatMap((bucket) => bucket.tasks.map((item) => item.id)),
+      ];
+    }
+    if (effectiveGroupBy === "machine") {
+      return [
+        ...machineGroupedView.attention.map((item) => item.id),
+        ...machineGroupedView.buckets.flatMap((bucket) => bucket.tasks.map((item) => item.id)),
+      ];
+    }
+    return [
+      ...needsAttentionTasks.map((item) => item.id),
+      ...runningTasks.map((item) => item.id),
+      ...idleTasks.map((item) => item.id),
+      ...failedTasks.map((item) => item.id),
+    ];
+  }, [
+    effectiveGroupBy,
+    repoGroupedView,
+    machineGroupedView,
+    needsAttentionTasks,
+    runningTasks,
+    idleTasks,
+    failedTasks,
+  ]);
 
   const activeScopeChipLabel = useMemo(() => {
     if (scopeFilter.kind === "repoless") return t("tasks.sidebar.filter.repoless");
@@ -2863,9 +2955,11 @@ export function App() {
         onToggleTerminal={toggleTerminal}
         onOpenInspectorTool={openInspectorTool}
         onOpenPreview={openPreviewInInspector}
-        onTaskClosed={() => {
-          setInspectorOpen(false);
-          setBottomTerminalOpen(false);
+        onTaskClosed={(closedInfo) => {
+          navigateAfterTaskRemoved(closedInfo.taskId);
+          if (closedInfo.action === "archived") {
+            showArchivedToastWithUndo({ id: closedInfo.taskId, title: closedInfo.title });
+          }
         }}
         mountOpen={mountOpen}
         setMountOpen={setMountOpen}

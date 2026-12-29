@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { type DefaultBaseStrategy, type RepoRefEntry, VaelError } from "@vael/shared";
 
@@ -65,6 +65,82 @@ export async function tryExecGit(
   } catch {
     return null;
   }
+}
+
+/**
+ * Executes a Git command that consumes structured batch input on stdin (for example
+ * `git update-ref --stdin`), avoiding N process spawns for N ref mutations.
+ */
+export async function execGitWithStdin(
+  args: string[],
+  cwd: string,
+  stdinContent: string,
+  timeoutMs = 15_000,
+): Promise<GitExecResult> {
+  return await new Promise<GitExecResult>((resolve, reject) => {
+    const child = spawn("git", args, {
+      cwd,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env: {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: "0",
+      },
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill("SIGKILL");
+      reject(
+        new VaelError(
+          "GIT_ERROR",
+          `git ${args.join(" ")} timed out after ${timeoutMs}ms in ${cwd}`,
+          {
+            args,
+            cwd,
+            timeoutMs,
+          },
+        ),
+      );
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new VaelError("GIT_ERROR", `git ${args.join(" ")} failed in ${cwd}: ${err.message}`));
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8").trim();
+      const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
+      if (code === 0) {
+        resolve({ stdout, stderr });
+      } else {
+        reject(
+          new VaelError(
+            "GIT_ERROR",
+            `git ${args.join(" ")} failed in ${cwd}: ${stderr || `exit code ${code}`}`,
+            { args, cwd, stderr, exitCode: code },
+          ),
+        );
+      }
+    });
+
+    child.stdin.on("error", () => {
+      // Ignore EPIPE if git exits early
+    });
+    child.stdin.end(stdinContent, "utf8");
+  });
 }
 
 export async function detectPrimaryRemote(repoDir: string): Promise<string | null> {
@@ -180,19 +256,55 @@ export async function resolveBaseRef(
   throw new VaelError("GIT_ERROR", `Unable to resolve a valid base ref in ${repoDir}`);
 }
 
+function extractBranchForTargetedFetch(
+  targetRef: string | undefined,
+  remote: string,
+): string | null {
+  const trimmed = targetRef?.trim();
+  if (!trimmed) return null;
+  if (trimmed === "HEAD" || /^[0-9a-f]{7,40}$/i.test(trimmed)) return null;
+  const remotePrefix = `${remote}/`;
+  const withoutRemote = trimmed.startsWith(remotePrefix)
+    ? trimmed.slice(remotePrefix.length)
+    : trimmed;
+  if (withoutRemote.startsWith("refs/")) {
+    const match = /^refs\/(?:heads|remotes\/[^/]+)\/(.+)$/.exec(withoutRemote);
+    return match?.[1] ?? null;
+  }
+  return withoutRemote || null;
+}
+
 export async function tryFetchRemoteBestEffort(
   repoDir: string,
-  options: { isBare?: boolean; timeoutMs?: number } = {},
+  options: { isBare?: boolean; timeoutMs?: number; targetRef?: string } = {},
 ): Promise<{ fetched: boolean; warning: string | null }> {
   const remote = (await detectPrimaryRemote(repoDir)) ?? (options.isBare ? "origin" : null);
   if (!remote) {
     return { fetched: false, warning: null };
   }
+  const timeoutMs = options.timeoutMs ?? 8_000;
+  const targetBranch = extractBranchForTargetedFetch(options.targetRef, remote);
+
+  // Fast targeted single-ref fetch with `--no-tags` avoids pulling thousands of unrelated
+  // branches/tags on large monorepos. Falls back to full fetch if the target ref is a tag
+  // or non-branch refspec.
+  if (targetBranch) {
+    const targetedArgs = options.isBare
+      ? ["fetch", "--no-tags", remote, `+refs/heads/${targetBranch}:refs/heads/${targetBranch}`]
+      : ["fetch", "--no-tags", remote, targetBranch];
+    try {
+      await execGit(targetedArgs, repoDir, timeoutMs);
+      return { fetched: true, warning: null };
+    } catch {
+      // Fall through to general fetch (e.g. tag, deleted branch, or custom refspec)
+    }
+  }
+
   const args = options.isBare
-    ? ["fetch", "--prune", remote, "+refs/heads/*:refs/heads/*"]
-    : ["fetch", "--prune", remote];
+    ? ["fetch", "--no-tags", "--prune", remote, "+refs/heads/*:refs/heads/*"]
+    : ["fetch", "--no-tags", "--prune", remote];
   try {
-    await execGit(args, repoDir, options.timeoutMs ?? 8_000);
+    await execGit(args, repoDir, timeoutMs);
     return { fetched: true, warning: null };
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);

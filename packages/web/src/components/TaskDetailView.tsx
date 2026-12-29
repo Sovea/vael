@@ -246,7 +246,11 @@ export function TaskDetailView({
   onToggleTerminal: () => void;
   onOpenInspectorTool: (tool: InspectorToolId) => void;
   onOpenPreview: (payload: InspectorPreviewPayload, options?: { pinned?: boolean }) => void;
-  onTaskClosed?: () => void;
+  onTaskClosed?: (info: {
+    taskId: string;
+    title: string;
+    action: "archived" | "killed" | "deleted";
+  }) => void;
   mountOpen: boolean;
   setMountOpen: (open: boolean) => void;
 }) {
@@ -2795,8 +2799,15 @@ export function TaskDetailView({
     try {
       await vaelApi.closeTask(task.id, mode, mode === "killed", force);
       deleteComposerDraft(task.id);
-      openNewTaskDraft();
-      onTaskClosed?.();
+      if (onTaskClosed) {
+        onTaskClosed({
+          taskId: task.id,
+          title: task.title,
+          action: mode === "completed" ? "archived" : "killed",
+        });
+      } else {
+        openNewTaskDraft();
+      }
       await refreshTasks();
     } catch (err) {
       setCloseWarning({
@@ -2859,8 +2870,15 @@ export function TaskDetailView({
       await vaelApi.deleteTask(task.id, { deleteBranches: true, force: true });
       deleteComposerDraft(task.id);
       setDeleteConfirmOpen(false);
-      openNewTaskDraft();
-      onTaskClosed?.();
+      if (onTaskClosed) {
+        onTaskClosed({
+          taskId: task.id,
+          title: task.title,
+          action: "deleted",
+        });
+      } else {
+        openNewTaskDraft();
+      }
       await refreshTasks();
     } catch (err) {
       setDeleteError(err instanceof Error ? err.message : String(err));

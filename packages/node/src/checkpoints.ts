@@ -14,7 +14,7 @@ import type {
 } from "@vael/shared";
 import { BRAND, VaelError } from "@vael/shared";
 import type { KeyedAsyncLock } from "@vael/shared/locks";
-import { detectPrimaryRemote, execGit, execGitRaw, tryExecGit } from "./git.js";
+import { detectPrimaryRemote, execGit, execGitRaw, execGitWithStdin, tryExecGit } from "./git.js";
 import { isGitDirectory } from "./repo-fs.js";
 
 const CHECKPOINT_GIT_IDENTITY_ENV: Record<string, string> = {
@@ -178,6 +178,10 @@ async function writeWorkingTreeSha(worktreePath: string): Promise<string> {
 async function initializedSubmodules(root: string): Promise<Map<string, string>> {
   const paths = new Map<string, string>();
   async function visit(dir: string, prefix: string) {
+    // Fast path: skip `git ls-files --stage -z` (tens of MB on large repos) when no `.gitmodules` exists.
+    if (!(await pathExists(path.join(dir, ".gitmodules")))) {
+      return;
+    }
     const { stdout } = await execGitRaw(["ls-files", "--stage", "-z"], dir);
     for (const entry of stdout.split("\0")) {
       const link = /^160000 [0-9a-f]+ 0\t([\s\S]+)$/.exec(entry)?.[1];
@@ -528,16 +532,31 @@ export async function pruneTaskCheckpoints(
   const safeTask = sanitizeRefSegment(input.taskId);
   const prefix = `refs/vael/checkpoints/${safeTask}`;
 
-  for (const worktreePath of input.worktreePaths) {
-    if (!(await pathExists(worktreePath))) continue;
-    await repoLock.withLock(worktreePath, async () => {
-      const children = await initializedSubmodules(worktreePath);
-      for (const dir of [worktreePath, ...children.values()]) {
-        const refs = await tryExecGit(["for-each-ref", "--format=%(refname)", prefix], dir);
-        for (const ref of refs?.stdout.split(/\r?\n/) ?? []) {
-          if (ref) await tryExecGit(["update-ref", "-d", ref], dir);
+  await Promise.all(
+    input.worktreePaths.map(async (worktreePath) => {
+      if (!(await pathExists(worktreePath))) return;
+      await repoLock.withLock(worktreePath, async () => {
+        const children = await initializedSubmodules(worktreePath);
+        for (const dir of [worktreePath, ...children.values()]) {
+          const refsRes = await tryExecGit(["for-each-ref", "--format=%(refname)", prefix], dir);
+          const refs = (refsRes?.stdout.split(/\r?\n/) ?? []).filter((r) => r.length > 0);
+          if (refs.length === 0) continue;
+          if (refs.length === 1) {
+            const onlyRef = refs[0];
+            if (onlyRef) await tryExecGit(["update-ref", "-d", onlyRef], dir);
+            continue;
+          }
+          const batchInput = `${refs.map((ref) => `delete ${ref}`).join("\n")}\n`;
+          try {
+            await execGitWithStdin(["update-ref", "--stdin"], dir, batchInput);
+          } catch {
+            // Fallback to individual deletes if a ref vanished concurrently
+            for (const ref of refs) {
+              await tryExecGit(["update-ref", "-d", ref], dir);
+            }
+          }
         }
-      }
-    });
-  }
+      });
+    }),
+  );
 }
