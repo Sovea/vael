@@ -394,20 +394,22 @@ function ProgressiveLedgerList({
       {slice.hiddenCount > 0 && (
         <div className={styles.ledgerPagerRow}>
           {showSpineNode && (
-            <span className={styles.spineNode} data-kind="done" style={{ top: 7 }} />
+            <span className={styles.spineNode} data-kind="collapsed" aria-hidden="true">
+              <span className={styles.spineCollapsedDot} />
+            </span>
           )}
           <button
             type="button"
             className={styles.earlierBtn}
             onClick={() => setVisibleLimit((prev) => prev + LEDGER_PAGE_SIZE)}
           >
-            <ChevronRight size={11} className={styles.earlierChevron} />
             <span>
               {t("tasks.liveSpine.showEarlierPage", {
                 next: slice.nextPageCount,
                 total: slice.hiddenCount,
               })}
             </span>
+            <ChevronRight size={11} className={styles.earlierChevron} />
           </button>
           {slice.hiddenCount > slice.nextPageCount && (
             <button
@@ -468,10 +470,14 @@ function CompletedWorkGroup({
           {showCompactTailOnly ? (
             <div className={styles.ledgerList}>
               {compactCanCompress && (
-                <div className={styles.earlierBtn} aria-hidden="true">
-                  <span className={styles.spineNode} data-kind="done" style={{ top: 7 }} />
-                  <ChevronRight size={11} className={styles.earlierChevron} />
-                  <span>{t("tasks.liveSpine.earlierSteps", { count: compactHiddenCount })}</span>
+                <div className={styles.earlierRow} aria-hidden="true">
+                  <span className={styles.spineNode} data-kind="collapsed">
+                    <span className={styles.spineCollapsedDot} />
+                  </span>
+                  <div className={styles.earlierBtn}>
+                    <span>{t("tasks.liveSpine.earlierSteps", { count: compactHiddenCount })}</span>
+                    <ChevronRight size={11} className={styles.earlierChevron} />
+                  </div>
                 </div>
               )}
               {compactVisibleTools.map(renderEntry)}
@@ -855,185 +861,271 @@ export function LiveWorkSpine({
                 ),
               )}
 
-              {showFrontier && (
-                <div
-                  className={styles.workSpine}
-                  data-state={live.phase === "blocked" ? "blocked" : "active"}
-                  data-blocked-kind={
-                    live.phase === "blocked" ? (live.blockedReason ?? undefined) : undefined
-                  }
-                >
-                  {activeTailSettledTools.length > 0 && (
-                    <div className={styles.ledgerList}>
-                      {activeTailCanCompress && (
-                        <button
-                          type="button"
-                          className={styles.earlierBtn}
-                          aria-expanded={activeTailExpanded}
-                          onClick={() => toggleWorkGroup(activeTailKey)}
-                        >
-                          <span className={styles.spineNode} data-kind="done" style={{ top: 7 }} />
-                          <ChevronRight size={11} className={styles.earlierChevron} />
-                          <span>
-                            {activeTailExpanded
-                              ? t("tasks.liveSpine.hideEarlierSteps")
-                              : t("tasks.liveSpine.earlierSteps", { count: activeTailHiddenCount })}
-                          </span>
-                        </button>
-                      )}
-                      {activeTailCanCompress ? (
-                        <>
-                          <CollapsibleMotion open={activeTailExpanded}>
-                            <ProgressiveLedgerList
-                              entries={activeTailSettledTools.slice(0, -ACTIVE_RECENT_STEPS_WINDOW)}
-                              renderEntry={renderEntry}
-                            />
-                          </CollapsibleMotion>
-                          {activeTailSettledTools
-                            .slice(-ACTIVE_RECENT_STEPS_WINDOW)
-                            .map(renderEntry)}
-                        </>
-                      ) : (
-                        activeTailVisibleTools.map(renderEntry)
-                      )}
-                    </div>
-                  )}
+              {showFrontier &&
+                (() => {
+                  const hasNodesAboveFrontier = activeTailSettledTools.length > 0;
+                  const activeToolsList = live.phase === "tools" ? live.activeTools : [];
+                  const primaryActiveTool = activeToolsList[0] ?? null;
+                  const parallelTailTools = activeToolsList.slice(1);
+                  const hasParallelTail = parallelTailTools.length > 0;
+                  const isSingleNode = !hasNodesAboveFrontier && !hasParallelTail;
+                  const primaryToolDesc = primaryActiveTool
+                    ? describeToolActivity(primaryActiveTool, t)
+                    : null;
+                  const lastParallelTool = parallelTailTools[parallelTailTools.length - 1] ?? null;
+                  const lastParallelToolDesc = lastParallelTool
+                    ? describeToolActivity(lastParallelTool, t)
+                    : null;
 
-                  <div
-                    className={styles.frontier}
-                    data-tone={live.tone === "blocked" ? "blocked" : "live"}
-                    data-blocked-kind={
-                      live.tone === "blocked" ? (live.blockedReason ?? undefined) : undefined
-                    }
-                    aria-live="polite"
-                  >
-                    <span className={styles.frontierBeacon} aria-hidden="true">
-                      <span className={styles.frontierDiamond} />
-                    </span>
-
-                    {live.phase === "waking" && (
-                      <div className={styles.frontierHead}>
+                  const renderActiveToolRowContent = (
+                    tool: RunToolCallRecord,
+                    desc: ReturnType<typeof describeToolActivity>,
+                  ) => {
+                    const toolFilePath = desc.filePath;
+                    return (
+                      <div className={styles.parallelToolRow}>
                         <div className={styles.frontierPrimary}>
-                          <span className={styles.frontierVerb}>{live.wakingLabel}</span>
-                          {cwdScope && cwdScope !== "." && (
-                            <span className={styles.frontierContext}>{cwdScope}</span>
+                          <span className={styles.frontierVerb}>{desc.activeVerb}</span>
+                          {toolFilePath && onOpenFile ? (
+                            <button
+                              type="button"
+                              className={styles.frontierTarget}
+                              title={t("tasks.liveSpine.openFileInSidePanel", {
+                                path: toolFilePath,
+                              })}
+                              onClick={() => onOpenFile({ path: toolFilePath })}
+                            >
+                              <FileCode2 size={11} style={{ flexShrink: 0 }} />
+                              <span className={styles.chipText}>{desc.target}</span>
+                            </button>
+                          ) : desc.target ? (
+                            <span className={styles.frontierTarget} title={desc.target}>
+                              <span className={styles.chipText}>{desc.target}</span>
+                            </span>
+                          ) : null}
+                        </div>
+                        <ToolStepDuration tool={tool} />
+                      </div>
+                    );
+                  };
+
+                  return (
+                    <div
+                      className={styles.workSpine}
+                      data-state={live.phase === "blocked" ? "blocked" : "active"}
+                      data-blocked-kind={
+                        live.phase === "blocked" ? (live.blockedReason ?? undefined) : undefined
+                      }
+                      data-single={isSingleNode ? "true" : "false"}
+                      data-has-incoming={hasNodesAboveFrontier ? "true" : "false"}
+                    >
+                      <div className={styles.spineRailSegment}>
+                        {hasNodesAboveFrontier && (
+                          <div className={styles.spineRailTrack} aria-hidden="true">
+                            <span className={styles.spineRailLine} />
+                            {live.phase !== "blocked" && <span className={styles.spineRailBeam} />}
+                          </div>
+                        )}
+
+                        {activeTailSettledTools.length > 0 && (
+                          <div className={styles.ledgerList}>
+                            {activeTailCanCompress && (
+                              <div className={styles.earlierRow}>
+                                <span
+                                  className={styles.spineNode}
+                                  data-kind="collapsed"
+                                  aria-hidden="true"
+                                >
+                                  <span className={styles.spineCollapsedDot} />
+                                </span>
+                                <button
+                                  type="button"
+                                  className={styles.earlierBtn}
+                                  aria-expanded={activeTailExpanded}
+                                  onClick={() => toggleWorkGroup(activeTailKey)}
+                                >
+                                  <span>
+                                    {activeTailExpanded
+                                      ? t("tasks.liveSpine.hideEarlierSteps")
+                                      : t("tasks.liveSpine.earlierSteps", {
+                                          count: activeTailHiddenCount,
+                                        })}
+                                  </span>
+                                  <ChevronRight size={11} className={styles.earlierChevron} />
+                                </button>
+                              </div>
+                            )}
+                            {activeTailCanCompress ? (
+                              <>
+                                <CollapsibleMotion open={activeTailExpanded}>
+                                  <ProgressiveLedgerList
+                                    entries={activeTailSettledTools.slice(
+                                      0,
+                                      -ACTIVE_RECENT_STEPS_WINDOW,
+                                    )}
+                                    renderEntry={renderEntry}
+                                  />
+                                </CollapsibleMotion>
+                                {activeTailSettledTools
+                                  .slice(-ACTIVE_RECENT_STEPS_WINDOW)
+                                  .map(renderEntry)}
+                              </>
+                            ) : (
+                              activeTailVisibleTools.map(renderEntry)
+                            )}
+                          </div>
+                        )}
+
+                        <div
+                          className={styles.frontier}
+                          data-tone={live.tone === "blocked" ? "blocked" : "live"}
+                          data-blocked-kind={
+                            live.tone === "blocked" ? (live.blockedReason ?? undefined) : undefined
+                          }
+                          aria-live="polite"
+                        >
+                          <span className={styles.frontierBeacon} aria-hidden="true">
+                            <span className={styles.frontierRipple} />
+                            <span className={styles.frontierDiamond} />
+                          </span>
+
+                          {live.phase === "waking" && (
+                            <div className={styles.frontierHead}>
+                              <div className={styles.frontierPrimary}>
+                                <span className={styles.frontierVerb}>{live.wakingLabel}</span>
+                                {cwdScope && cwdScope !== "." && (
+                                  <span className={styles.frontierContext}>{cwdScope}</span>
+                                )}
+                              </div>
+                            </div>
+                          )}
+
+                          {live.phase === "thinking" && (
+                            <div className={styles.frontierHead}>
+                              <div className={styles.frontierPrimary}>
+                                <span className={styles.frontierVerb}>
+                                  {t("tasks.liveSpine.thinking")}
+                                </span>
+                                {live.thoughtFocus && (
+                                  <span className={styles.frontierContext}>
+                                    {live.thoughtFocus}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          )}
+
+                          {live.phase === "tools" &&
+                            primaryActiveTool &&
+                            primaryToolDesc &&
+                            renderActiveToolRowContent(primaryActiveTool, primaryToolDesc)}
+
+                          {live.phase === "subagents" && (
+                            <div className={styles.frontierHead}>
+                              <div className={styles.frontierPrimary}>
+                                <span className={styles.frontierVerb}>{live.frontierLabel}</span>
+                              </div>
+                            </div>
+                          )}
+
+                          {live.phase === "blocked" && (
+                            <div className={styles.frontierHead}>
+                              <div className={styles.frontierPrimary}>
+                                <span className={styles.frontierVerb}>
+                                  {live.blockedReason === "permission"
+                                    ? t("tasks.liveSpine.blockedPermission")
+                                    : live.blockedReason === "elicitation"
+                                      ? t("tasks.liveSpine.blockedElicitation")
+                                      : t("tasks.liveSpine.blockedDecision")}
+                                </span>
+                              </div>
+                            </div>
                           )}
                         </div>
                       </div>
-                    )}
 
-                    {live.phase === "thinking" && (
-                      <>
-                        <div className={styles.frontierHead}>
-                          <div className={styles.frontierPrimary}>
-                            <span className={styles.frontierVerb}>
-                              {t("tasks.liveSpine.thinking")}
-                            </span>
-                            {live.thoughtFocus && (
-                              <span className={styles.frontierContext}>{live.thoughtFocus}</span>
-                            )}
-                          </div>
-                        </div>
-                        {live.latestThought && (
-                          <button
-                            type="button"
-                            className={styles.thoughtWhisperBtn}
-                            aria-expanded={whisperExpanded}
-                            onClick={() => setWhisperExpanded((v) => !v)}
-                          >
-                            {!whisperExpanded && (
-                              <div className={styles.thoughtWhisperMask}>{live.latestThought}</div>
-                            )}
-                            <CollapsibleMotion open={whisperExpanded}>
-                              <div className={styles.thoughtWhisperExpanded}>
-                                <MarkdownView
-                                  content={
-                                    blocks.findLast((b) => b.kind === "thought")?.text ??
-                                    live.latestThought
-                                  }
-                                  mode={isStreaming ? "streaming" : "static"}
-                                  className={styles.ledgerProseMarkdown}
-                                  taskId={taskId}
-                                  baseDir={baseDir}
-                                  onOpenFile={onOpenFile}
-                                  knownFileRefs={knownFileRefs}
-                                  mountedSlugs={mountedSlugs}
-                                />
-                              </div>
-                            </CollapsibleMotion>
-                            <span className={styles.thoughtWhisperHint}>
+                      {live.phase === "thinking" && live.latestThought && (
+                        <button
+                          type="button"
+                          className={styles.thoughtWhisperBtn}
+                          aria-expanded={whisperExpanded}
+                          onClick={() => setWhisperExpanded((v) => !v)}
+                        >
+                          {!whisperExpanded && (
+                            <div className={styles.thoughtWhisperMask}>{live.latestThought}</div>
+                          )}
+                          <CollapsibleMotion open={whisperExpanded}>
+                            <div className={styles.thoughtWhisperExpanded}>
+                              <MarkdownView
+                                content={
+                                  blocks.findLast((b) => b.kind === "thought")?.text ??
+                                  live.latestThought
+                                }
+                                mode={isStreaming ? "streaming" : "static"}
+                                className={styles.ledgerProseMarkdown}
+                                taskId={taskId}
+                                baseDir={baseDir}
+                                onOpenFile={onOpenFile}
+                                knownFileRefs={knownFileRefs}
+                                mountedSlugs={mountedSlugs}
+                              />
+                            </div>
+                          </CollapsibleMotion>
+                          <span className={styles.thoughtWhisperHint}>
+                            <span>
                               {whisperExpanded
                                 ? t("tasks.liveSpine.collapseReasoning")
                                 : t("tasks.liveSpine.inspectReasoning")}
                             </span>
-                          </button>
-                        )}
-                      </>
-                    )}
-
-                    {live.phase === "tools" && live.activeTools.length > 0 && (
-                      <div className={styles.parallelTools}>
-                        {live.activeTools.map((tool) => {
-                          const desc = describeToolActivity(tool, t);
-                          const toolFilePath = desc.filePath;
-                          return (
-                            <div key={tool.id} className={styles.parallelToolBlock}>
-                              <div className={styles.parallelToolRow}>
-                                <div className={styles.frontierPrimary}>
-                                  <span className={styles.frontierVerb}>{desc.activeVerb}</span>
-                                  {toolFilePath && onOpenFile ? (
-                                    <button
-                                      type="button"
-                                      className={styles.frontierTarget}
-                                      title={t("tasks.liveSpine.openFileInSidePanel", {
-                                        path: toolFilePath,
-                                      })}
-                                      onClick={() => onOpenFile({ path: toolFilePath })}
-                                    >
-                                      <FileCode2 size={11} style={{ flexShrink: 0 }} />
-                                      <span className={styles.chipText}>{desc.target}</span>
-                                    </button>
-                                  ) : desc.target ? (
-                                    <span className={styles.frontierTarget} title={desc.target}>
-                                      <span className={styles.chipText}>{desc.target}</span>
-                                    </span>
-                                  ) : null}
-                                </div>
-                                <ToolStepDuration tool={tool} />
-                              </div>
-                              {desc.outputPreview && (
-                                <div className={styles.toolLivePeek}>{desc.outputPreview}</div>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {live.phase === "subagents" && (
-                      <div className={styles.frontierHead}>
-                        <div className={styles.frontierPrimary}>
-                          <span className={styles.frontierVerb}>{live.frontierLabel}</span>
-                        </div>
-                      </div>
-                    )}
-
-                    {live.phase === "blocked" && (
-                      <div className={styles.frontierHead}>
-                        <div className={styles.frontierPrimary}>
-                          <span className={styles.frontierVerb}>
-                            {live.blockedReason === "permission"
-                              ? t("tasks.liveSpine.blockedPermission")
-                              : live.blockedReason === "elicitation"
-                                ? t("tasks.liveSpine.blockedElicitation")
-                                : t("tasks.liveSpine.blockedDecision")}
+                            <ChevronRight
+                              size={11}
+                              className={styles.thoughtWhisperChevron}
+                              data-expanded={whisperExpanded ? "true" : "false"}
+                            />
                           </span>
+                        </button>
+                      )}
+
+                      {live.phase === "tools" &&
+                        !hasParallelTail &&
+                        primaryToolDesc?.outputPreview && (
+                          <div className={styles.toolLivePeek}>{primaryToolDesc.outputPreview}</div>
+                        )}
+
+                      {live.phase === "tools" && hasParallelTail && (
+                        <div className={styles.parallelTail}>
+                          <div className={styles.parallelBranchSegment}>
+                            {primaryToolDesc?.outputPreview && (
+                              <div className={styles.toolLivePeek}>
+                                {primaryToolDesc.outputPreview}
+                              </div>
+                            )}
+                            {parallelTailTools.map((tool, idx) => {
+                              const isLast = idx === parallelTailTools.length - 1;
+                              const desc = isLast
+                                ? (lastParallelToolDesc ?? describeToolActivity(tool, t))
+                                : describeToolActivity(tool, t);
+                              return (
+                                <div key={tool.id} className={styles.parallelToolBlock}>
+                                  <span className={styles.frontierSubNode} aria-hidden="true" />
+                                  {renderActiveToolRowContent(tool, desc)}
+                                  {!isLast && desc.outputPreview && (
+                                    <div className={styles.toolLivePeek}>{desc.outputPreview}</div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                          {lastParallelToolDesc?.outputPreview && (
+                            <div className={styles.toolLivePeek}>
+                              {lastParallelToolDesc.outputPreview}
+                            </div>
+                          )}
                         </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
+                      )}
+                    </div>
+                  );
+                })()}
             </div>
           )
         : (hasProcessHistory || live.isRedirected) && (
