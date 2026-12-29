@@ -22,6 +22,13 @@ export function getLocalizedAttentionLabels(
         singleBannerTitle: t("tasks.attention.permission.bannerTitle"),
         reviewActionLabel: t("tasks.attention.permission.reviewAction"),
       };
+    case "elicitation":
+      return {
+        shortLabel: t("tasks.attention.elicitation.shortLabel"),
+        paletteHint: t("tasks.attention.elicitation.paletteHint"),
+        singleBannerTitle: t("tasks.attention.elicitation.bannerTitle", { count }),
+        reviewActionLabel: t("tasks.attention.elicitation.reviewAction"),
+      };
     case "decision":
       return {
         shortLabel: t("tasks.attention.decision.shortLabel"),
@@ -74,6 +81,8 @@ export function formatLocalizedAttentionReasonPhase(
   switch (reason.kind) {
     case "permission":
       return t("tasks.attention.permission.phase", { count: reason.count });
+    case "elicitation":
+      return t("tasks.attention.elicitation.phase", { count: reason.count });
     case "decision":
       return reason.explicit
         ? t("tasks.attention.decision.phaseExplicit", { count: reason.count })

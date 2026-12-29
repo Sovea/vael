@@ -46,6 +46,7 @@ import type {
   NodeSelfUpdateResult,
   OrchestratorPreview,
   OrchestratorStats,
+  PendingElicitationRequest,
   PendingPermissionRequest,
   ProbeNodeEndpointsResponse,
   PushStatus,
@@ -61,6 +62,7 @@ import type {
   RepoWithLocations,
   RespondAuthElicitationInput,
   RespondPermissionInput,
+  RespondRunElicitationInput,
   RetargetMountMode,
   ReviewRecord,
   RewindRunInput,
@@ -1292,6 +1294,17 @@ export const vaelApi = {
     apiFetch<{ ok: boolean }>(
       "POST",
       `/api/runs/${encodeURIComponent(runId)}/permissions/${encodeURIComponent(requestId)}/respond`,
+      input,
+    ),
+  listPendingElicitations: (taskId?: string) =>
+    apiFetch<{ elicitations: PendingElicitationRequest[] }>(
+      "GET",
+      `/api/elicitations${taskId ? `?taskId=${encodeURIComponent(taskId)}` : ""}`,
+    ),
+  respondRunElicitation: (runId: string, requestId: string, input: RespondRunElicitationInput) =>
+    apiFetch<{ ok: boolean }>(
+      "POST",
+      `/api/runs/${encodeURIComponent(runId)}/elicitations/${encodeURIComponent(requestId)}/respond`,
       input,
     ),
   updateRunPermissionMode: (runId: string, permissionMode: "ask" | "auto_edits" | "full_auto") =>

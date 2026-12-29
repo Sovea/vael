@@ -17,6 +17,7 @@ import {
   RegisterRepoInputSchema,
   RespondDecisionInputSchema,
   RespondPermissionInputSchema,
+  RespondRunElicitationInputSchema,
   RetargetTaskMountInputSchema,
   RewindRunInputSchema,
   SeekCounselInputSchema,
@@ -159,6 +160,21 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
   app.post("/api/runs/:runId/permissions/:requestId/respond", async (c) => {
     const body = RespondPermissionInputSchema.parse(await c.req.json());
     const result = await ctx.controlPlane.respondRunPermission(
+      c.req.param("runId"),
+      c.req.param("requestId"),
+      body,
+    );
+    return c.json(result);
+  });
+
+  app.get("/api/elicitations", (c) => {
+    const taskId = c.req.query("taskId");
+    return c.json({ elicitations: ctx.controlPlane.listPendingElicitations(taskId) });
+  });
+
+  app.post("/api/runs/:runId/elicitations/:requestId/respond", async (c) => {
+    const body = RespondRunElicitationInputSchema.parse(await c.req.json());
+    const result = await ctx.controlPlane.respondRunElicitation(
       c.req.param("runId"),
       c.req.param("requestId"),
       body,

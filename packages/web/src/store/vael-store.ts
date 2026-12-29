@@ -22,12 +22,14 @@ import {
   type GlobalSkillRecord,
   type HubMigrationState,
   type NodeRecord,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
   type RelayAuthCallbackResult,
   type RepoEdgeRecord,
   type RepoWithLocations,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
+  type RespondRunElicitationInput,
   type RunRecord,
   type RunStreamMessage,
   type RunTranscript,
@@ -109,9 +111,11 @@ import {
   reconcileOptimisticTask,
   removeOptimisticRun,
   removeOptimisticTask,
+  removeTaskElicitation,
   removeTaskPermission,
   replaceRun,
   type TaskDetailCache,
+  upsertTaskElicitation,
   upsertTaskPermission,
 } from "./event-snapshots.js";
 import { LiveRunTracker } from "./live-runs.js";
@@ -788,6 +792,11 @@ interface VaelStoreState {
     requestId: string,
     input: RespondPermissionInput,
   ) => Promise<void>;
+  respondRunElicitation: (
+    runId: string,
+    requestId: string,
+    input: RespondRunElicitationInput,
+  ) => Promise<void>;
   updateRunPermissionMode: (
     runId: string,
     permissionMode: "ask" | "auto_edits" | "full_auto",
@@ -1000,8 +1009,10 @@ function applyHubSettings(settings: GlobalSettings): void {
 }
 
 type LivePermissionDelta =
-  | { kind: "add"; perm: PendingPermissionRequest; at: number }
-  | { kind: "remove"; requestId: string; taskId?: string; at: number };
+  | { kind: "add_perm"; perm: PendingPermissionRequest; at: number }
+  | { kind: "remove_perm"; requestId: string; taskId?: string; at: number }
+  | { kind: "add_elicit"; elicitation: PendingElicitationRequest; at: number }
+  | { kind: "remove_elicit"; requestId: string; taskId?: string; at: number };
 
 const PERMISSION_DELTA_WINDOW_MS = 30_000;
 const recentPermissionDeltas: LivePermissionDelta[] = [];
@@ -1015,17 +1026,27 @@ function recordPermissionDelta(delta: LivePermissionDelta): void {
 }
 
 /**
- * Replays any live WebSocket permission events observed since an HTTP task fetch began so a
- * slower `listTasks` / `getTask` response can never overwrite a fresher transient permission.
+ * Replays any live WebSocket permission/elicitation events observed since an HTTP task fetch began
+ * so a slower `listTasks` / `getTask` response can never overwrite fresher transient requests.
  */
 function replayPermissionDeltasSince(tasks: TaskDetail[], sinceMs: number): TaskDetail[] {
   let next = tasks;
   for (const delta of recentPermissionDeltas) {
     if (delta.at < sinceMs) continue;
-    next =
-      delta.kind === "add"
-        ? upsertTaskPermission(next, delta.perm)
-        : removeTaskPermission(next, delta.requestId, delta.taskId);
+    switch (delta.kind) {
+      case "add_perm":
+        next = upsertTaskPermission(next, delta.perm);
+        break;
+      case "remove_perm":
+        next = removeTaskPermission(next, delta.requestId, delta.taskId);
+        break;
+      case "add_elicit":
+        next = upsertTaskElicitation(next, delta.elicitation);
+        break;
+      case "remove_elicit":
+        next = removeTaskElicitation(next, delta.requestId, delta.taskId);
+        break;
+    }
   }
   return next;
 }
@@ -2426,9 +2447,18 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   async respondRunPermission(runId, requestId, input) {
     await vaelApi.respondRunPermission(runId, requestId, input);
-    recordPermissionDelta({ kind: "remove", requestId, at: Date.now() });
+    recordPermissionDelta({ kind: "remove_perm", requestId, at: Date.now() });
     set((s) => ({
       tasks: removeTaskPermission(s.tasks, requestId),
+    }));
+    syncAppBadge(get().tasks);
+  },
+
+  async respondRunElicitation(runId, requestId, input) {
+    await vaelApi.respondRunElicitation(runId, requestId, input);
+    recordPermissionDelta({ kind: "remove_elicit", requestId, at: Date.now() });
+    set((s) => ({
+      tasks: removeTaskElicitation(s.tasks, requestId),
     }));
     syncAppBadge(get().tasks);
   },
@@ -2442,7 +2472,11 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         const owningTask = nextTasks.find((t) => t.id === result.run.taskId);
         const matchingPerms = owningTask?.pendingPermissions.filter((p) => p.runId === runId) ?? [];
         for (const perm of matchingPerms) {
-          recordPermissionDelta({ kind: "remove", requestId: perm.requestId, at: Date.now() });
+          recordPermissionDelta({
+            kind: "remove_perm",
+            requestId: perm.requestId,
+            at: Date.now(),
+          });
           nextTasks = removeTaskPermission(nextTasks, perm.requestId);
         }
       }
@@ -3185,6 +3219,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                   syncMode?: ClientSyncMode;
                   resyncRequired?: boolean;
                   pendingPermissions?: PendingPermissionRequest[];
+                  pendingElicitations?: PendingElicitationRequest[];
                   delta?: ClientSyncDelta;
                   serverVersion?: string;
                   webBuildHash?: string;
@@ -3242,6 +3277,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                 loadedTaskDetails: get().loadedTaskDetails,
                 selectedTaskId: get().selectedTaskId,
                 pendingPermissions: hello.pendingPermissions,
+                pendingElicitations: hello.pendingElicitations,
                 delta: hello.delta,
               });
 
@@ -3397,7 +3433,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           }
           if (parsed.method === "vael.permissionRequest" && parsed.params) {
             const perm = parsed.params as PendingPermissionRequest;
-            recordPermissionDelta({ kind: "add", perm, at: Date.now() });
+            recordPermissionDelta({ kind: "add_perm", perm, at: Date.now() });
             set((s) => ({
               tasks: upsertTaskPermission(s.tasks, perm),
             }));
@@ -3409,13 +3445,39 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             if (p.requestId) {
               const requestId = p.requestId;
               recordPermissionDelta({
-                kind: "remove",
+                kind: "remove_perm",
                 requestId,
                 ...(p.taskId ? { taskId: p.taskId } : {}),
                 at: Date.now(),
               });
               set((s) => ({
                 tasks: removeTaskPermission(s.tasks, requestId, p.taskId),
+              }));
+              syncAppBadge(get().tasks);
+            }
+            return;
+          }
+          if (parsed.method === "vael.elicitationRequest" && parsed.params) {
+            const elicitation = parsed.params as PendingElicitationRequest;
+            recordPermissionDelta({ kind: "add_elicit", elicitation, at: Date.now() });
+            set((s) => ({
+              tasks: upsertTaskElicitation(s.tasks, elicitation),
+            }));
+            syncAppBadge(get().tasks);
+            return;
+          }
+          if (parsed.method === "vael.elicitationResolved" && parsed.params) {
+            const p = parsed.params as { requestId?: string; taskId?: string };
+            if (p.requestId) {
+              const requestId = p.requestId;
+              recordPermissionDelta({
+                kind: "remove_elicit",
+                requestId,
+                ...(p.taskId ? { taskId: p.taskId } : {}),
+                at: Date.now(),
+              });
+              set((s) => ({
+                tasks: removeTaskElicitation(s.tasks, requestId, p.taskId),
               }));
               syncAppBadge(get().tasks);
             }

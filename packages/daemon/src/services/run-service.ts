@@ -6,10 +6,12 @@ import type {
   NodeMcpServerSpec,
   NodeRunAttachment,
   NormalizedRunEvent,
+  PendingElicitationRequest,
   PendingPermissionRequest,
   PermissionMode,
   ProviderSessionRecord,
   RespondPermissionInput,
+  RespondRunElicitationInput,
   RunIndexItem,
   RunLiveSnapshot,
   RunRecord,
@@ -143,6 +145,7 @@ export class RunService extends ControlPlaneService {
   private readonly runIngestLock = new KeyedAsyncLock();
 
   readonly pendingPermissions = new Map<string, PendingPermissionRequest>();
+  readonly pendingElicitations = new Map<string, PendingElicitationRequest>();
   readonly runTokens = new Map<string, RunTokenClaims>();
   readonly activeRunPromises = new Map<string, Promise<void>>();
   private readonly runContexts = new Map<string, RunIngestionContext>();
@@ -226,6 +229,7 @@ export class RunService extends ControlPlaneService {
   releaseRunResources(run: Pick<typeof runs.$inferSelect, "id">): void {
     const runId = run.id;
     this.clearPendingPermissionsForRun(runId);
+    this.clearPendingElicitationsForRun(runId);
     this.revokeTokensForRun(runId);
     this.dropRunContext(runId);
     this.resolveRunWaiters(runId);
@@ -521,6 +525,40 @@ export class RunService extends ControlPlaneService {
     return taskId ? all.filter((p) => p.taskId === taskId) : all;
   }
 
+  listPendingElicitations(taskId?: string): PendingElicitationRequest[] {
+    const all = [...this.pendingElicitations.values()];
+    return taskId ? all.filter((e) => e.taskId === taskId) : all;
+  }
+
+  async respondRunElicitation(
+    runId: string,
+    requestId: string,
+    response: RespondRunElicitationInput,
+  ): Promise<{ ok: boolean }> {
+    const pending = this.pendingElicitations.get(requestId);
+    if (!pending || pending.runId !== runId) {
+      throw new VaelError(
+        "NOT_FOUND",
+        `No pending elicitation request '${requestId}' for run '${runId}'`,
+      );
+    }
+    const executor = this.services.nodes.getOnlineExecutor(pending.nodeId);
+    if (!executor.respondRunElicitation) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Node '${pending.nodeId}' does not support interactive elicitation responses`,
+      );
+    }
+    this.pendingElicitations.delete(requestId);
+    this.ctx.emitTransient("vael.elicitationResolved", {
+      requestId,
+      taskId: pending.taskId,
+      runId,
+    });
+    await executor.respondRunElicitation(runId, requestId, response);
+    return { ok: true };
+  }
+
   async respondRunPermission(
     runId: string,
     requestId: string,
@@ -639,6 +677,18 @@ export class RunService extends ControlPlaneService {
       if (req.runId !== runId) continue;
       this.pendingPermissions.delete(reqId);
       this.ctx.emitTransient("vael.permissionResolved", {
+        requestId: reqId,
+        taskId: req.taskId,
+        runId,
+      });
+    }
+  }
+
+  clearPendingElicitationsForRun(runId: string): void {
+    for (const [reqId, req] of this.pendingElicitations.entries()) {
+      if (req.runId !== runId) continue;
+      this.pendingElicitations.delete(reqId);
+      this.ctx.emitTransient("vael.elicitationResolved", {
         requestId: reqId,
         taskId: req.taskId,
         runId,
@@ -2412,6 +2462,27 @@ export class RunService extends ControlPlaneService {
     });
   }
 
+  handleNodeElicitationRequest(
+    _nodeId: string,
+    runId: string,
+    dispatchId: string,
+    req: PendingElicitationRequest,
+  ): void {
+    if (!this.ctx.sqlite.open) return;
+    const current = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!current || (dispatchId && current.currentDispatchId !== dispatchId)) {
+      return;
+    }
+    this.pendingElicitations.set(req.requestId, req);
+    this.ctx.emitTransient("vael.elicitationRequest", req);
+    this.ctx.dispatchPushAsync({
+      title: `${BRAND.name} — Input requested`,
+      body: req.title || req.message || "An agent is waiting for your answer.",
+      taskId: req.taskId,
+      tag: `${BRAND.cli}-elicit-${req.taskId}`,
+    });
+  }
+
   private async driveInProcessRunExecution(
     executor: NodeExecutor,
     params: import("@vael/shared").NodeExecuteRunRequest,
@@ -2435,12 +2506,21 @@ export class RunService extends ControlPlaneService {
             req,
           );
         },
+        (req) => {
+          this.handleNodeElicitationRequest(
+            executor.descriptor.id,
+            params.runId,
+            params.dispatchId,
+            req,
+          );
+        },
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       await this.failRunIfCurrent(params.runId, params.dispatchId, msg);
     } finally {
       this.clearPendingPermissionsForRun(params.runId);
+      this.clearPendingElicitationsForRun(params.runId);
       this.revokeTokensForRun(params.runId);
       this.runContexts.delete(params.runId);
       this.resolveRunWaiters(params.runId);

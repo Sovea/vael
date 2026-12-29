@@ -37,6 +37,7 @@ import {
   type NodeTerminalExitEvent,
   type NodeTerminalOutputEvent,
   type NormalizedRunEvent,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
   PROTOCOL_VERSION,
   ReadTaskFileInputSchema,
@@ -1035,6 +1036,29 @@ export class VaelServer {
               );
             } else {
               this.controlPlane.handleNodePermissionRequest(
+                remoteExecutor.descriptor.id,
+                params.runId,
+                params.dispatchId ?? "",
+                params.request,
+              );
+            }
+          }
+        } else if (msg.method === "node.elicitationRequest" && remoteExecutor) {
+          const params = msg.params as
+            | {
+                runId?: string;
+                dispatchId?: string;
+                request?: PendingElicitationRequest;
+              }
+            | undefined;
+          if (params?.runId && params.request) {
+            if (remoteExecutor.hasElicitationListener(params.runId)) {
+              await remoteExecutor.handleElicitationRequestNotification(
+                params.runId,
+                params.request,
+              );
+            } else {
+              this.controlPlane.handleNodeElicitationRequest(
                 remoteExecutor.descriptor.id,
                 params.runId,
                 params.dispatchId ?? "",

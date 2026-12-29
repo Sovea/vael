@@ -13,18 +13,22 @@ import {
   type AuthSessionState,
   BRAND,
   createPrefixedId,
+  type ElicitationOption,
   formatAcpOptionError,
   isReadOnlyMcpToolTitle,
   type NodeCompleteTextRequest,
   type NodeCompleteTextResult,
   type NodeMcpServerSpec,
   type NormalizedRunEvent,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
   type PermissionMode,
   type ProviderSessionContinuity,
   type RelayAuthCallbackResult,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
+  type RespondRunElicitationInput,
+  type RunElicitationField,
   readBrandEnv,
   VaelError,
 } from "@vael/shared";
@@ -116,6 +120,114 @@ function isAuthRequiredError(err: unknown, hasAuthMethods: boolean): boolean {
   return /\b(unauthenticated|unauthorized|authentication required|auth required|api[_ ]?key)\b/i.test(
     msg,
   );
+}
+
+function parseElicitationEnumOptions(raw: unknown): ElicitationOption[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: ElicitationOption[] = [];
+  for (const item of raw) {
+    if (typeof item === "string") {
+      out.push({ value: item, label: item });
+    } else if (isRecord(item) && typeof item.const === "string") {
+      const title = typeof item.title === "string" && item.title.trim() ? item.title : item.const;
+      const description =
+        typeof item.description === "string" && item.description.trim() ? item.description : null;
+      out.push({
+        value: item.const,
+        label: title,
+        ...(description ? { description } : {}),
+      });
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+const VALID_ELICITATION_FORMATS = new Set(["email", "uri", "date", "date-time"]);
+
+/**
+ * Parses an ACP/MCP `requestedSchema` JSON Schema object into Vael's normalized
+ * {@link RunElicitationField} descriptors, supporting text, number/integer, boolean,
+ * untitled/titled single-select (`enum` / `oneOf`), and untitled/titled multi-select
+ * (`type: "array"` with `items.enum` / `items.anyOf`).
+ */
+export function extractRunElicitationFields(schema: unknown): RunElicitationField[] {
+  if (!isRecord(schema) || !isRecord(schema.properties)) return [];
+  const props = schema.properties;
+  const requiredSet = new Set(
+    Array.isArray(schema.required)
+      ? schema.required.filter((item): item is string => typeof item === "string")
+      : [],
+  );
+  const fields: RunElicitationField[] = [];
+  for (const [name, def] of Object.entries(props)) {
+    if (!isRecord(def)) continue;
+    const rawType = typeof def.type === "string" ? def.type : "string";
+    const singleOptions =
+      parseElicitationEnumOptions(def.oneOf) ?? parseElicitationEnumOptions(def.enum);
+    const itemsRec = isRecord(def.items) ? def.items : null;
+    const multiOptions = itemsRec
+      ? (parseElicitationEnumOptions(itemsRec.anyOf) ??
+        parseElicitationEnumOptions(itemsRec.oneOf) ??
+        parseElicitationEnumOptions(itemsRec.enum))
+      : undefined;
+
+    const type: RunElicitationField["type"] =
+      rawType === "array"
+        ? "multiselect"
+        : singleOptions
+          ? "enum"
+          : rawType === "integer"
+            ? "integer"
+            : rawType === "number"
+              ? "number"
+              : rawType === "boolean"
+                ? "boolean"
+                : "string";
+
+    const title = typeof def.title === "string" && def.title.trim() ? def.title : name;
+    const description = typeof def.description === "string" ? def.description : null;
+    const format =
+      typeof def.format === "string" && VALID_ELICITATION_FORMATS.has(def.format)
+        ? (def.format as NonNullable<RunElicitationField["format"]>)
+        : null;
+    const secret = def.format === "password" || def.writeOnly === true;
+
+    let defaultValue: RunElicitationField["defaultValue"];
+    if (type === "multiselect" && Array.isArray(def.default)) {
+      defaultValue = def.default.filter((x): x is string => typeof x === "string");
+    } else if (
+      typeof def.default === "string" ||
+      typeof def.default === "number" ||
+      typeof def.default === "boolean"
+    ) {
+      defaultValue = def.default;
+    }
+
+    const numOrNull = (val: unknown): number | null =>
+      typeof val === "number" && Number.isFinite(val) ? val : null;
+    const nonNegIntOrNull = (val: unknown): number | null =>
+      typeof val === "number" && Number.isInteger(val) && val >= 0 ? val : null;
+
+    fields.push({
+      name,
+      title,
+      description,
+      type,
+      required: requiredSet.has(name),
+      secret,
+      format,
+      minLength: nonNegIntOrNull(def.minLength),
+      maxLength: nonNegIntOrNull(def.maxLength),
+      pattern: typeof def.pattern === "string" ? def.pattern : null,
+      minimum: numOrNull(def.minimum),
+      maximum: numOrNull(def.maximum),
+      minItems: nonNegIntOrNull(def.minItems),
+      maxItems: nonNegIntOrNull(def.maxItems),
+      options: type === "multiselect" ? multiOptions : singleOptions,
+      defaultValue,
+    });
+  }
+  return fields;
 }
 
 function extractElicitationFields(schema: unknown): AuthElicitationField[] {
@@ -391,11 +503,26 @@ interface PendingPermissionEntry {
   resolve: (resp: RespondPermissionInput) => void;
 }
 
+interface PendingElicitationEntry {
+  requestId: string;
+  elicitationId: string | null;
+  resolve: (resp: RespondRunElicitationInput) => void;
+}
+
 interface RunPermissionState {
   readOnly: boolean;
   permissionMode: PermissionMode;
   alwaysAllowedKeys: Set<string>;
   pendingPermissions: Map<string, PendingPermissionEntry>;
+}
+
+const INTERACTIVE_QUESTION_TOOL_RE =
+  /(?:^|[\s:./_-])(ask[_-]?question|ask[_-]?user(?:[_-]?question)?|request[_-]?user[_-]?input)(?:$|[\s:./_-])/i;
+
+function isInteractiveQuestionTool(toolTitle: string, toolKind: string): boolean {
+  return (
+    INTERACTIVE_QUESTION_TOOL_RE.test(toolTitle) || INTERACTIVE_QUESTION_TOOL_RE.test(toolKind)
+  );
 }
 
 function isSafeAutoEditToolKind(toolKind: string): boolean {
@@ -412,6 +539,7 @@ function isSafeAutoEditToolKind(toolKind: string): boolean {
 interface ActiveAcpProcess {
   dispose: () => Promise<void>;
   permissionState: RunPermissionState;
+  pendingElicitations: Map<string, PendingElicitationEntry>;
   cancelled: boolean;
   /** Sends a cooperative ACP `session/cancel` notification once a session is open. */
   requestCancel?: () => Promise<void>;
@@ -422,6 +550,7 @@ interface ActiveAcpProcess {
 interface InteractiveTurnBinding {
   ctx: AgentRunExecutionContext;
   permissionState: RunPermissionState;
+  pendingElicitations: Map<string, PendingElicitationEntry>;
   updates: SessionUpdateState;
   emit: (...events: NormalizedRunEvent[]) => Promise<void>;
 }
@@ -790,6 +919,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       alwaysAllowedKeys: new Set<string>(),
       pendingPermissions: new Map<string, PendingPermissionEntry>(),
     };
+    const pendingElicitations = new Map<string, PendingElicitationEntry>();
     const updates: SessionUpdateState = {
       normalizer: new SessionUpdateNormalizer(),
       replayingHistory: false,
@@ -798,7 +928,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     };
     const emit = (...events: NormalizedRunEvent[]) => emitInOrder(updates, ctx, events);
 
-    entry.turnSlot.current = { ctx, permissionState, updates, emit };
+    entry.turnSlot.current = { ctx, permissionState, pendingElicitations, updates, emit };
     let resolvePromptDone = () => {};
     const promptDone = new Promise<void>((resolve) => {
       resolvePromptDone = resolve;
@@ -807,6 +937,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     const activeEntry: ActiveAcpProcess = {
       dispose: () => this.disposeInteractiveEntry(entry),
       permissionState,
+      pendingElicitations,
       cancelled: false,
       requestCancel: () =>
         entry.acp.connection.agent.notify("session/cancel", { sessionId: entry.sessionId }),
@@ -862,6 +993,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         pending.resolve({ decision: "reject" });
       }
       permissionState.pendingPermissions.clear();
+      for (const pending of pendingElicitations.values()) {
+        pending.resolve({ action: "cancel" });
+      }
+      pendingElicitations.clear();
       this.activeRuns.delete(ctx.request.runId);
       entry.turnSlot.current = null;
       this.writeDynamicTokenFile(entry.tokenFilePath, "");
@@ -906,6 +1041,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       alwaysAllowedKeys: new Set<string>(),
       pendingPermissions: new Map<string, PendingPermissionEntry>(),
     };
+    const pendingElicitations = new Map<string, PendingElicitationEntry>();
     const updates: SessionUpdateState = {
       normalizer: new SessionUpdateNormalizer(),
       replayingHistory: false,
@@ -915,7 +1051,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     const emit = (...events: NormalizedRunEvent[]) => emitInOrder(updates, ctx, events);
 
     const turnSlot: { current: InteractiveTurnBinding | null } = {
-      current: { ctx, permissionState, updates, emit },
+      current: { ctx, permissionState, pendingElicitations, updates, emit },
     };
 
     const runtime: {
@@ -952,6 +1088,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
           session: {
             cursors: {},
           },
+          elicitation: {
+            form: {},
+            url: {},
+          },
         },
         spawnErrorMessage: `Failed to spawn ACP agent '${ctx.request.agentId}'`,
         disposeGraceMs: 2_000,
@@ -975,6 +1115,43 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
             }
             return this.handlePermissionRequest(active.ctx, active.permissionState, reqCtx.params);
           });
+          // Handle ACP interactive elicitation/create (form questionnaires & URL out-of-band flows)
+          // using a passthrough parser so v2/extension shapes bypass strict v1 schema validation.
+          clientApp.onRequest(
+            "elicitation/create",
+            (raw: unknown) => raw,
+            async (reqCtx) => {
+              const active = turnSlot.current;
+              if (!active) {
+                return { action: "cancel" };
+              }
+              return this.handleRunElicitationRequest(
+                active.ctx,
+                active.pendingElicitations,
+                reqCtx.params,
+              );
+            },
+          );
+          clientApp.onNotification(
+            "elicitation/complete",
+            (raw: unknown) => raw,
+            (notifCtx) => {
+              const active = turnSlot.current;
+              if (!active || !isRecord(notifCtx.params)) return;
+              const elicitationId =
+                typeof notifCtx.params.elicitationId === "string"
+                  ? notifCtx.params.elicitationId
+                  : null;
+              if (!elicitationId) return;
+              for (const [reqId, pending] of active.pendingElicitations.entries()) {
+                if (pending.elicitationId === elicitationId || reqId === elicitationId) {
+                  active.pendingElicitations.delete(reqId);
+                  pending.resolve({ action: "accept" });
+                  break;
+                }
+              }
+            },
+          );
         },
         onConnected: (handle) => {
           runtime.proc = handle;
@@ -984,6 +1161,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
               await handle.dispose(2_000);
             },
             permissionState,
+            pendingElicitations,
             cancelled: false,
           };
           runtime.activeEntry = activeEntry;
@@ -1054,6 +1232,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         entry.resolve({ decision: "reject" });
       }
       permissionState.pendingPermissions.clear();
+      for (const entry of pendingElicitations.values()) {
+        entry.resolve({ action: "cancel" });
+      }
+      pendingElicitations.clear();
       this.activeRuns.delete(ctx.request.runId);
       turnSlot.current = null;
       this.writeDynamicTokenFile(tokenFilePath, "");
@@ -1111,7 +1293,12 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       options.find((o) => o.kind === "reject_once") ??
       options.find((o) => o.kind === "reject_always");
 
-    if (readOnly) {
+    // Never auto-approve or auto-reject interactive user-question tools (fallback path for older
+    // ACP agents that map ask_question / AskUserQuestion onto session/request_permission).
+    const requiresInteractiveQuestionPrompt =
+      Boolean(ctx.onPermissionRequest) && isInteractiveQuestionTool(toolTitle, toolKind);
+
+    if (readOnly && !requiresInteractiveQuestionPrompt) {
       const isSafeReadOnlyTool =
         toolKind === "read" ||
         toolKind === "search" ||
@@ -1132,7 +1319,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       return { outcome: { outcome: "cancelled" } };
     }
 
-    if (mode === "full_auto" || state.alwaysAllowedKeys.has(allowKey)) {
+    if (
+      !requiresInteractiveQuestionPrompt &&
+      (mode === "full_auto" || state.alwaysAllowedKeys.has(allowKey))
+    ) {
       const chosen = pickAllow(true);
       if (chosen?.optionId) {
         return { outcome: { outcome: "selected", optionId: chosen.optionId } };
@@ -1140,7 +1330,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       return { outcome: { outcome: "cancelled" } };
     }
 
-    if (mode === "auto_edits") {
+    if (!requiresInteractiveQuestionPrompt && mode === "auto_edits") {
       // Fail-closed: empty/unknown toolKind MUST require interactive human approval.
       if (isSafeAutoEditToolKind(toolKind)) {
         const chosen = pickAllow(false);
@@ -1214,6 +1404,77 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       return { outcome: { outcome: "selected", optionId: rejected.optionId } };
     }
     return { outcome: { outcome: "cancelled" } };
+  }
+
+  private async handleRunElicitationRequest(
+    ctx: AgentRunExecutionContext,
+    pendingElicitations: Map<string, PendingElicitationEntry>,
+    rawParams: unknown,
+  ): Promise<{ action: "accept" | "decline" | "cancel"; content?: Record<string, unknown> }> {
+    if (!ctx.onElicitationRequest) {
+      return { action: "cancel" };
+    }
+    const p = isRecord(rawParams) ? rawParams : {};
+    const mode: "form" | "url" = p.mode === "url" ? "url" : "form";
+    const schema = isRecord(p.requestedSchema) ? p.requestedSchema : null;
+    const fields = mode === "form" ? extractRunElicitationFields(schema) : [];
+    const schemaTitle =
+      schema && typeof schema.title === "string" && schema.title.trim()
+        ? schema.title.trim()
+        : null;
+    const schemaDescription =
+      schema && typeof schema.description === "string" && schema.description.trim()
+        ? schema.description.trim()
+        : null;
+    const message =
+      typeof p.message === "string" && p.message.trim()
+        ? p.message.trim()
+        : (schemaTitle ?? "Input requested by agent");
+    const url = typeof p.url === "string" && p.url.trim() ? p.url.trim() : null;
+    const toolCallId =
+      typeof p.toolCallId === "string" && p.toolCallId.trim() ? p.toolCallId.trim() : null;
+    const elicitationId =
+      typeof p.elicitationId === "string" && p.elicitationId.trim() ? p.elicitationId.trim() : null;
+    const requestId =
+      elicitationId && !pendingElicitations.has(elicitationId)
+        ? elicitationId
+        : createPrefixedId("elc");
+
+    const request: PendingElicitationRequest = {
+      requestId,
+      taskId: ctx.request.taskId,
+      runId: ctx.request.runId,
+      nodeId: ctx.nodeId,
+      toolCallId,
+      mode,
+      title: schemaTitle,
+      message,
+      description: schemaDescription,
+      url,
+      fields,
+      createdAt: Date.now(),
+    };
+
+    const userResp = await new Promise<RespondRunElicitationInput>((resolve) => {
+      pendingElicitations.set(requestId, {
+        requestId,
+        elicitationId,
+        resolve,
+      });
+      void Promise.resolve(ctx.onElicitationRequest?.(request)).catch(() => {
+        if (pendingElicitations.delete(requestId)) {
+          resolve({ action: "cancel" });
+        }
+      });
+    });
+
+    if (userResp.action === "accept") {
+      return {
+        action: "accept",
+        ...(userResp.content ? { content: userResp.content } : {}),
+      };
+    }
+    return { action: userResp.action };
   }
 
   /**
@@ -2115,6 +2376,23 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     entry.resolve(response);
   }
 
+  async respondElicitation(
+    runId: string,
+    requestId: string,
+    response: RespondRunElicitationInput,
+  ): Promise<void> {
+    const active = this.activeRuns.get(runId);
+    const entry = active?.pendingElicitations.get(requestId);
+    if (!active || !entry) {
+      throw new VaelError(
+        "NOT_FOUND",
+        `No pending elicitation request '${requestId}' for run '${runId}'`,
+      );
+    }
+    active.pendingElicitations.delete(requestId);
+    entry.resolve(response);
+  }
+
   async updatePermissionMode(
     runId: string,
     permissionMode: PermissionMode,
@@ -2131,6 +2409,9 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
 
     const autoApprovedRequestIds: string[] = [];
     for (const [requestId, entry] of [...state.pendingPermissions.entries()]) {
+      if (isInteractiveQuestionTool(entry.toolTitle, entry.toolKind)) {
+        continue;
+      }
       if (permissionMode === "full_auto") {
         state.pendingPermissions.delete(requestId);
         entry.resolve({ decision: "allow_always" });
@@ -2152,6 +2433,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       entry.resolve({ decision: "reject" });
     }
     active.permissionState.pendingPermissions.clear();
+    for (const entry of active.pendingElicitations.values()) {
+      entry.resolve({ action: "cancel" });
+    }
+    active.pendingElicitations.clear();
     this.activeRuns.delete(runId);
 
     // Give cooperative ACP agents a short grace window to checkpoint their session via

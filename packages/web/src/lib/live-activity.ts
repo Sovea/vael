@@ -89,7 +89,7 @@ export interface RunLiveSummary {
   activeTools: RunToolCallRecord[];
   latestThought: string | null;
   thoughtFocus: string | null;
-  blockedReason: "permission" | "decision" | null;
+  blockedReason: "permission" | "elicitation" | "decision" | null;
   frontierLabel: string;
   receiptLabel: string;
   isRedirected: boolean;
@@ -593,6 +593,7 @@ export function deriveRunLiveState(params: {
   mountEventCount?: number;
   activeSubagentCount?: number;
   hasPendingPermission?: boolean;
+  hasPendingElicitation?: boolean;
   hasPendingDecision?: boolean;
   hasDeltaContext?: boolean;
   idlePlaceholder?: string;
@@ -604,6 +605,7 @@ export function deriveRunLiveState(params: {
     mountEventCount = 0,
     activeSubagentCount = 0,
     hasPendingPermission = false,
+    hasPendingElicitation = false,
     hasPendingDecision = false,
     hasDeltaContext = false,
     idlePlaceholder,
@@ -648,8 +650,9 @@ export function deriveRunLiveState(params: {
   const waitingChildrenCount =
     activeSubagentCount > 0 ? activeSubagentCount : run.waitingForRunIds.length;
 
-  let blockedReason: "permission" | "decision" | null = null;
+  let blockedReason: "permission" | "elicitation" | "decision" | null = null;
   if (hasPendingPermission) blockedReason = "permission";
+  else if (hasPendingElicitation) blockedReason = "elicitation";
   else if (hasPendingDecision || run.status === "waiting_decision") blockedReason = "decision";
 
   let wakingLabel =
@@ -706,9 +709,13 @@ export function deriveRunLiveState(params: {
         ? t
           ? t("tasks.liveActivity.frontier.approvalNeeded")
           : "Approval needed"
-        : t
-          ? t("tasks.liveActivity.frontier.waitingDecision")
-          : "Waiting for your decision";
+        : blockedReason === "elicitation"
+          ? t
+            ? t("tasks.liveActivity.frontier.waitingInput")
+            : "Waiting for your input"
+          : t
+            ? t("tasks.liveActivity.frontier.waitingDecision")
+            : "Waiting for your decision";
   } else if (phase === "tools" && activeTools.length > 0) {
     const first = activeTools[0];
     if (first && activeTools.length === 1) {

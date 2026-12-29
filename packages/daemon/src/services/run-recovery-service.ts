@@ -150,6 +150,15 @@ export class RunRecoveryService extends ControlPlaneService {
             );
           }
 
+          for (const elicitation of res.pendingElicitations ?? []) {
+            this.services.runs.handleNodeElicitationRequest(
+              nodeId,
+              dbRun.id,
+              dbRun.currentDispatchId,
+              elicitation,
+            );
+          }
+
           // Re-send any lost ACK, capped at the committed cursor. Trailing text may still
           // be buffered in memory and will be acknowledged by the journal flush.
           if (executor.ackRunEvents && res.latestEventSeq > 0) {

@@ -58,6 +58,7 @@ import {
   type NodeTerminalEventListener,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
   type PermissionMode,
   PROTOCOL_VERSION,
@@ -65,6 +66,7 @@ import {
   type RepoRefsResult,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
+  type RespondRunElicitationInput,
   readBrandEnv,
   type TaskRepoDiff,
   type TerminalSessionRecord,
@@ -491,6 +493,7 @@ export class LocalInProcessNode implements NodeExecutor {
     input: NodeExecuteRunRequest,
     onEvent: (event: NormalizedRunEvent) => void | Promise<void>,
     onPermissionRequest?: (request: PendingPermissionRequest) => void | Promise<void>,
+    onElicitationRequest?: (request: PendingElicitationRequest) => void | Promise<void>,
   ): Promise<void> {
     const adapter = this.adapters.find((a) => a.canHandle(input.agentId));
     if (!adapter) {
@@ -525,6 +528,7 @@ export class LocalInProcessNode implements NodeExecutor {
         : {}),
       onEvent,
       onPermissionRequest,
+      onElicitationRequest,
     });
   }
 
@@ -546,6 +550,27 @@ export class LocalInProcessNode implements NodeExecutor {
     throw new VaelError(
       "NOT_FOUND",
       `No pending permission request '${requestId}' for run '${runId}'`,
+    );
+  }
+
+  async respondRunElicitation(
+    runId: string,
+    requestId: string,
+    response: RespondRunElicitationInput,
+  ): Promise<void> {
+    for (const adapter of this.adapters) {
+      if (adapter.respondElicitation) {
+        try {
+          await adapter.respondElicitation(runId, requestId, response);
+          return;
+        } catch {
+          // Try next adapter
+        }
+      }
+    }
+    throw new VaelError(
+      "NOT_FOUND",
+      `No pending elicitation request '${requestId}' for run '${runId}'`,
     );
   }
 

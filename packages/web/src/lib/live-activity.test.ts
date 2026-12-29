@@ -178,6 +178,19 @@ describe("deriveRunLiveState", () => {
       frontierLabel: "Approval needed",
     });
 
+    expect(
+      deriveRunLiveState({
+        run: makeRun(),
+        blocks: toolBlocks,
+        hasPendingElicitation: true,
+      }),
+    ).toMatchObject({
+      phase: "blocked",
+      tone: "blocked",
+      blockedReason: "elicitation",
+      frontierLabel: "Waiting for your input",
+    });
+
     const settledBlocks: RunTranscriptBlock[] = [
       {
         kind: "tool",

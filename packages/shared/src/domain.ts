@@ -356,6 +356,49 @@ export const PendingPermissionRequestSchema = z.object({
 });
 export type PendingPermissionRequest = z.infer<typeof PendingPermissionRequestSchema>;
 
+export const ElicitationOptionSchema = z.object({
+  value: z.string(),
+  label: z.string(),
+  description: z.string().nullable().optional(),
+});
+export type ElicitationOption = z.infer<typeof ElicitationOptionSchema>;
+
+export const RunElicitationFieldSchema = z.object({
+  name: z.string(),
+  title: z.string(),
+  description: z.string().nullable().optional(),
+  type: z.enum(["string", "number", "integer", "boolean", "enum", "multiselect"]).default("string"),
+  required: z.boolean().default(false),
+  secret: z.boolean().default(false),
+  format: z.enum(["email", "uri", "date", "date-time"]).nullable().optional(),
+  minLength: z.number().int().nonnegative().nullable().optional(),
+  maxLength: z.number().int().nonnegative().nullable().optional(),
+  pattern: z.string().nullable().optional(),
+  minimum: z.number().nullable().optional(),
+  maximum: z.number().nullable().optional(),
+  minItems: z.number().int().nonnegative().nullable().optional(),
+  maxItems: z.number().int().nonnegative().nullable().optional(),
+  options: z.array(ElicitationOptionSchema).optional(),
+  defaultValue: z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]).optional(),
+});
+export type RunElicitationField = z.infer<typeof RunElicitationFieldSchema>;
+
+export const PendingElicitationRequestSchema = z.object({
+  requestId: z.string(),
+  taskId: z.string(),
+  runId: z.string(),
+  nodeId: z.string(),
+  toolCallId: z.string().nullable().optional(),
+  mode: z.enum(["form", "url"]),
+  title: z.string().nullable().optional(),
+  message: z.string(),
+  description: z.string().nullable().optional(),
+  url: z.string().nullable().optional(),
+  fields: z.array(RunElicitationFieldSchema).default([]),
+  createdAt: z.number().int(),
+});
+export type PendingElicitationRequest = z.infer<typeof PendingElicitationRequestSchema>;
+
 export const ProviderSessionRecordSchema = z.object({
   id: z.string(),
   taskId: z.string(),
@@ -685,6 +728,7 @@ export const TaskDetailSchema = TaskRecordSchema.extend({
   runs: z.array(RunRecordSchema).default([]),
   decisions: z.array(DecisionRecordSchema).default([]),
   pendingPermissions: z.array(PendingPermissionRequestSchema).default([]),
+  pendingElicitations: z.array(PendingElicitationRequestSchema).default([]),
   artifacts: z.array(ArtifactRecordSchema).default([]),
   rewinds: z.array(TaskRewindRecordSchema).default([]),
   reviews: z.array(ReviewRecordSchema).default([]),

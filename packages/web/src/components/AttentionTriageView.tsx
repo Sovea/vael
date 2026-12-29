@@ -258,7 +258,7 @@ export function AttentionTriageView({
                           startedAt={display.liveElapsedSinceMs}
                           createdAt={task.createdAt}
                           active
-                          paused={reason.kind !== "permission"}
+                          paused={reason.kind !== "permission" && reason.kind !== "elicitation"}
                         />
                       )}
                     </div>

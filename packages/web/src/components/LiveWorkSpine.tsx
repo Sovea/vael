@@ -126,7 +126,7 @@ export function LiveFrontierPill({
 }: {
   label: string;
   tone: "live" | "blocked";
-  blockedReason?: "permission" | "decision" | null;
+  blockedReason?: "permission" | "elicitation" | "decision" | null;
   startedAt: number | null;
   createdAt: number;
   paused: boolean;
@@ -499,6 +499,7 @@ export interface LiveWorkSpineProps {
   suppressStoppedNote?: boolean;
   activeSubagentCount?: number;
   hasPendingPermission?: boolean;
+  hasPendingElicitation?: boolean;
   hasPendingDecision?: boolean;
   hasDeltaContext?: boolean;
   isStreaming: boolean;
@@ -530,6 +531,7 @@ export function LiveWorkSpine({
   suppressStoppedNote = false,
   activeSubagentCount = 0,
   hasPendingPermission = false,
+  hasPendingElicitation = false,
   hasPendingDecision = false,
   hasDeltaContext = false,
   isStreaming,
@@ -570,6 +572,7 @@ export function LiveWorkSpine({
         mountEventCount: runMountEvents.length,
         activeSubagentCount,
         hasPendingPermission,
+        hasPendingElicitation,
         hasPendingDecision,
         hasDeltaContext,
         idlePlaceholder,
@@ -581,6 +584,7 @@ export function LiveWorkSpine({
       runMountEvents.length,
       activeSubagentCount,
       hasPendingPermission,
+      hasPendingElicitation,
       hasPendingDecision,
       hasDeltaContext,
       idlePlaceholder,
@@ -1020,7 +1024,9 @@ export function LiveWorkSpine({
                           <span className={styles.frontierVerb}>
                             {live.blockedReason === "permission"
                               ? t("tasks.liveSpine.blockedPermission")
-                              : t("tasks.liveSpine.blockedDecision")}
+                              : live.blockedReason === "elicitation"
+                                ? t("tasks.liveSpine.blockedElicitation")
+                                : t("tasks.liveSpine.blockedDecision")}
                           </span>
                         </div>
                       </div>

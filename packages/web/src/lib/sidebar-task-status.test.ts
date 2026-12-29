@@ -67,6 +67,7 @@ function makeTask(overrides: Partial<TaskDetail> = {}): TaskDetail {
     runs: [],
     decisions: [],
     pendingPermissions: [],
+    pendingElicitations: [],
     artifacts: [],
     rewinds: [],
     reviews: [],

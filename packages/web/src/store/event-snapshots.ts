@@ -1,5 +1,6 @@
 import type {
   ClientSyncDelta,
+  PendingElicitationRequest,
   PendingPermissionRequest,
   RunIndexItem,
   RunRecord,
@@ -280,6 +281,42 @@ export function removeTaskPermission(
   return changed ? next : tasks;
 }
 
+/** Upserts a live pending elicitation request onto its owning task record. */
+export function upsertTaskElicitation(
+  tasks: TaskDetail[],
+  elicitation: PendingElicitationRequest,
+): TaskDetail[] {
+  const taskIdx = tasks.findIndex((t) => t.id === elicitation.taskId);
+  const task = taskIdx >= 0 ? tasks[taskIdx] : undefined;
+  if (!task) return tasks;
+  const prev = task.pendingElicitations ?? [];
+  const nextElicitations = [
+    ...prev.filter((e) => e.requestId !== elicitation.requestId),
+    elicitation,
+  ];
+  return replaceTask(tasks, taskIdx, { ...task, pendingElicitations: nextElicitations });
+}
+
+/** Removes a resolved pending elicitation request from its owning task (or any task if omitted). */
+export function removeTaskElicitation(
+  tasks: TaskDetail[],
+  requestId: string,
+  taskId?: string,
+): TaskDetail[] {
+  let changed = false;
+  const next = tasks.map((task) => {
+    if (taskId && task.id !== taskId) return task;
+    const prev = task.pendingElicitations ?? [];
+    if (!prev.some((e) => e.requestId === requestId)) return task;
+    changed = true;
+    return {
+      ...task,
+      pendingElicitations: prev.filter((e) => e.requestId !== requestId),
+    };
+  });
+  return changed ? next : tasks;
+}
+
 /** Inserts a client-side optimistic task immediately on submit so navigation happens at 0ms. */
 export function appendOptimisticTask(tasks: TaskDetail[], task: TaskDetail): TaskDetail[] {
   if (tasks.some((t) => t.id === task.id)) return tasks;
@@ -544,9 +581,9 @@ function toRunIndexItem(run: RunRecord, existing?: RunIndexItem): RunIndexItem {
   };
 }
 
-function samePermissionList(
-  a: readonly PendingPermissionRequest[] | undefined,
-  b: readonly PendingPermissionRequest[],
+function sameRequestList(
+  a: readonly { requestId: string; runId: string; createdAt: number }[] | undefined,
+  b: readonly { requestId: string; runId: string; createdAt: number }[],
 ): boolean {
   const left = a ?? [];
   if (left.length !== b.length) return false;
@@ -566,6 +603,7 @@ export interface ApplyClientSyncDeltaInput {
   loadedTaskDetails: Readonly<TaskDetailCache>;
   selectedTaskId: string | null;
   pendingPermissions?: readonly PendingPermissionRequest[];
+  pendingElicitations?: readonly PendingElicitationRequest[];
   delta?: ClientSyncDelta;
 }
 
@@ -708,13 +746,38 @@ export function applyClientSyncDelta(input: ApplyClientSyncDeltaInput): ApplyCli
     let permsChanged = false;
     const reconciled = nextTasks.map((t) => {
       const serverPerms = byTask.get(t.id) ?? [];
-      if (samePermissionList(t.pendingPermissions, serverPerms)) {
+      if (sameRequestList(t.pendingPermissions, serverPerms)) {
         return t;
       }
       permsChanged = true;
       return { ...t, pendingPermissions: serverPerms };
     });
     if (permsChanged) {
+      nextTasks = reconciled;
+    }
+  }
+
+  if (input.pendingElicitations !== undefined) {
+    const byTask = new Map<string, PendingElicitationRequest[]>();
+    for (const elicit of input.pendingElicitations) {
+      const list = byTask.get(elicit.taskId);
+      if (list) {
+        list.push(elicit);
+      } else {
+        byTask.set(elicit.taskId, [elicit]);
+      }
+    }
+
+    let elicitsChanged = false;
+    const reconciled = nextTasks.map((t) => {
+      const serverElicits = byTask.get(t.id) ?? [];
+      if (sameRequestList(t.pendingElicitations, serverElicits)) {
+        return t;
+      }
+      elicitsChanged = true;
+      return { ...t, pendingElicitations: serverElicits };
+    });
+    if (elicitsChanged) {
       nextTasks = reconciled;
     }
   }

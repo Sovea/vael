@@ -110,7 +110,9 @@ export function deriveSidebarTaskDisplay(
     const liveElapsedSinceMs =
       activeRuns.length > 0
         ? earliestActiveRunStartMs(activeRuns)
-        : (task.pendingPermissions?.[0]?.createdAt ?? null);
+        : (task.pendingPermissions?.[0]?.createdAt ??
+          task.pendingElicitations?.[0]?.createdAt ??
+          null);
     return {
       tone: meta.tone,
       phaseLabel: t ? formatLocalizedAttentionPhase(attention, t) : formatAttentionPhase(attention),

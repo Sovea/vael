@@ -22,6 +22,7 @@ function summaryTask(id: string, title = id): TaskDetail {
     runs: [],
     decisions: [],
     pendingPermissions: [],
+    pendingElicitations: [],
     artifacts: [],
     rewinds: [],
     reviews: [],

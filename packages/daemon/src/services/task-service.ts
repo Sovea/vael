@@ -554,6 +554,7 @@ export class TaskService extends ControlPlaneService {
 
     const taskDecisions = this.services.decisions.listDecisions(taskId);
     const pendingPermissions = this.services.runs.listPendingPermissions(taskId);
+    const pendingElicitations = this.services.runs.listPendingElicitations(taskId);
 
     const countConsecutiveFailures = (
       orderedDescRows: ReadonlyArray<{
@@ -670,6 +671,7 @@ export class TaskService extends ControlPlaneService {
         runs: summaryRuns,
         decisions: taskDecisions.filter((d) => d.status === "pending"),
         pendingPermissions,
+        pendingElicitations,
         artifacts: [],
         rewinds: [],
         reviews: pendingReviews,
@@ -805,6 +807,7 @@ export class TaskService extends ControlPlaneService {
       runs: taskRuns,
       decisions: taskDecisions,
       pendingPermissions,
+      pendingElicitations,
       artifacts: taskArtifacts,
       rewinds: activeRewinds,
       reviews: this.services.reviews.listReviews(taskId),
@@ -2305,6 +2308,7 @@ export class TaskService extends ControlPlaneService {
       await Promise.all(
         liveRuns.map(async (r) => {
           this.services.runs.clearPendingPermissionsForRun(r.id);
+          this.services.runs.clearPendingElicitationsForRun(r.id);
           this.services.runs.revokeTokensForRun(r.id);
           const exec = this.ctx.executors.get(r.nodeId);
           if (exec) {
@@ -2778,6 +2782,7 @@ export class TaskService extends ControlPlaneService {
       await Promise.all(
         liveRuns.map(async (r) => {
           this.services.runs.clearPendingPermissionsForRun(r.id);
+          this.services.runs.clearPendingElicitationsForRun(r.id);
           this.services.runs.revokeTokensForRun(r.id);
           const exec = this.ctx.executors.get(r.nodeId);
           if (exec) {

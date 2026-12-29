@@ -540,7 +540,11 @@ export class ControlPlaneContext {
     const decisionRow = this.sqlite
       .prepare("SELECT COUNT(*) as cnt FROM tasks WHERE status = 'needs_decision'")
       .get() as { cnt: number } | undefined;
-    return (decisionRow?.cnt ?? 0) + this.services.runs.pendingPermissions.size;
+    return (
+      (decisionRow?.cnt ?? 0) +
+      this.services.runs.pendingPermissions.size +
+      this.services.runs.pendingElicitations.size
+    );
   }
 
   dispatchPushAsync(payload: PushNotificationPayload): void {

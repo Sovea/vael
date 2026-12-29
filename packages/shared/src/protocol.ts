@@ -19,6 +19,8 @@ import {
   MAX_FILE_DOWNLOAD_SIZE_MB,
   type MountGitStatus,
   MountModeSchema,
+  type PendingElicitationRequest,
+  PendingElicitationRequestSchema,
   type PendingPermissionRequest,
   PendingPermissionRequestSchema,
   type PermissionMode,
@@ -1131,6 +1133,20 @@ export const RespondPermissionInputSchema = z.object({
 });
 export type RespondPermissionInput = z.infer<typeof RespondPermissionInputSchema>;
 
+export const ElicitationContentValueSchema = z.union([
+  z.string(),
+  z.number(),
+  z.boolean(),
+  z.array(z.string()),
+]);
+export type ElicitationContentValue = z.infer<typeof ElicitationContentValueSchema>;
+
+export const RespondRunElicitationInputSchema = z.object({
+  action: z.enum(["accept", "decline", "cancel"]),
+  content: z.record(z.string(), ElicitationContentValueSchema).optional(),
+});
+export type RespondRunElicitationInput = z.infer<typeof RespondRunElicitationInputSchema>;
+
 export const UpdateRunPermissionModeInputSchema = z.object({
   permissionMode: PermissionModeSchema,
 });
@@ -1257,6 +1273,7 @@ export const NodeManagedRunSummarySchema = z.object({
   latestEventSeq: z.number().int().nonnegative(),
   ackedEventSeq: z.number().int().nonnegative(),
   pendingPermissions: z.array(PendingPermissionRequestSchema).default([]),
+  pendingElicitations: z.array(PendingElicitationRequestSchema).default([]),
 });
 export type NodeManagedRunSummary = z.infer<typeof NodeManagedRunSummarySchema>;
 
@@ -1273,6 +1290,7 @@ export interface NodeReattachRunResult {
   latestEventSeq: number;
   events: NodeBufferedRunEvent[];
   pendingPermissions: PendingPermissionRequest[];
+  pendingElicitations?: PendingElicitationRequest[];
 }
 
 export const NodeAckRunEventsRequestSchema = z.object({
@@ -1556,6 +1574,7 @@ export interface NodeExecutor {
     input: NodeExecuteRunRequest,
     onEvent: (event: NormalizedRunEvent) => void | Promise<void>,
     onPermissionRequest?: (request: PendingPermissionRequest) => void | Promise<void>,
+    onElicitationRequest?: (request: PendingElicitationRequest) => void | Promise<void>,
   ): Promise<void>;
   startRun?(input: NodeExecuteRunRequest): Promise<{ accepted: boolean }>;
   reattachRun?(input: NodeReattachRunRequest): Promise<NodeReattachRunResult>;
@@ -1566,6 +1585,11 @@ export interface NodeExecutor {
     runId: string,
     requestId: string,
     response: RespondPermissionInput,
+  ): Promise<void>;
+  respondRunElicitation?(
+    runId: string,
+    requestId: string,
+    response: RespondRunElicitationInput,
   ): Promise<void>;
   updateRunPermissionMode?(
     runId: string,

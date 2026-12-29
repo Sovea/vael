@@ -2,6 +2,7 @@ import {
   CLIENT_PROTOCOL_VERSION,
   type ClientSyncDelta,
   type ClientSyncMode,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
   type VaelEvent,
 } from "@vael/shared";
@@ -51,6 +52,8 @@ export interface HelloResult {
   syncMode?: ClientSyncMode;
   /** Present for `syncStrategy: "delta"` clients (even on `up_to_date`). */
   pendingPermissions?: PendingPermissionRequest[];
+  /** Present for `syncStrategy: "delta"` clients (even on `up_to_date`). */
+  pendingElicitations?: PendingElicitationRequest[];
   /** Present for `syncStrategy: "delta"` clients when entity or live-stream updates exist. */
   delta?: ClientSyncDelta;
 }
@@ -95,6 +98,7 @@ export interface ClientEventSyncSource {
     latestSeq: number;
     syncEpoch: string;
     pendingPermissions: PendingPermissionRequest[];
+    pendingElicitations?: PendingElicitationRequest[];
     delta?: ClientSyncDelta;
   }>;
 }
@@ -320,6 +324,7 @@ export class ClientEventSync {
       resyncRequired: effectiveMode === "full_resync",
       syncMode: effectiveMode,
       pendingPermissions: built.pendingPermissions,
+      pendingElicitations: built.pendingElicitations ?? [],
       ...(effectiveMode !== "full_resync" && built.delta ? { delta: built.delta } : {}),
     };
 

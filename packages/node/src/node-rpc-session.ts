@@ -41,11 +41,13 @@ import {
   type NodeStorageUsageRequest,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
   type PermissionMode,
   PROTOCOL_VERSION,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
+  type RespondRunElicitationInput,
   VaelError,
 } from "@vael/shared";
 import type { Logger } from "pino";
@@ -80,6 +82,7 @@ interface ManagedRunEntry {
   hasTerminalEvent: boolean;
   events: NodeBufferedRunEvent[];
   pendingPermissions: Map<string, PendingPermissionRequest>;
+  pendingElicitations: Map<string, PendingElicitationRequest>;
   finishedAt: number | null;
 }
 
@@ -221,6 +224,7 @@ export class NodeRpcSession {
         latestEventSeq: entry.nextSeq - 1,
         ackedEventSeq: entry.ackedSeq,
         pendingPermissions: [...entry.pendingPermissions.values()],
+        pendingElicitations: [...entry.pendingElicitations.values()],
       });
     }
     return out;
@@ -716,6 +720,7 @@ export class NodeRpcSession {
       hasTerminalEvent: false,
       events: [],
       pendingPermissions: new Map(),
+      pendingElicitations: new Map(),
       finishedAt: null,
     };
     this.managedRuns.set(input.runId, entry);
@@ -735,6 +740,14 @@ export class NodeRpcSession {
               request,
             });
           },
+          (request) => {
+            entry.pendingElicitations.set(request.requestId, request);
+            this.sendNotification("node.elicitationRequest", {
+              runId: input.runId,
+              dispatchId: input.dispatchId,
+              request,
+            });
+          },
         ),
       )
       .catch((err) => {
@@ -749,6 +762,7 @@ export class NodeRpcSession {
         entry.status = "finished";
         entry.finishedAt = Date.now();
         entry.pendingPermissions.clear();
+        entry.pendingElicitations.clear();
         if (!entry.hasTerminalEvent) {
           this.pushBufferedRunEvent(entry, {
             kind: "finished",
@@ -771,6 +785,7 @@ export class NodeRpcSession {
         latestEventSeq: 0,
         events: [],
         pendingPermissions: [],
+        pendingElicitations: [],
       };
     }
 
@@ -781,6 +796,7 @@ export class NodeRpcSession {
       latestEventSeq: entry.nextSeq - 1,
       events,
       pendingPermissions: [...entry.pendingPermissions.values()],
+      pendingElicitations: [...entry.pendingElicitations.values()],
     };
   }
 
@@ -1041,6 +1057,13 @@ export class NodeRpcSession {
               request,
             });
           },
+          (request) => {
+            this.sendNotification("node.elicitationRequest", {
+              runId: input.runId,
+              dispatchId: input.dispatchId,
+              request,
+            });
+          },
         );
         return { ok: true };
       }
@@ -1053,6 +1076,17 @@ export class NodeRpcSession {
         const managed = this.managedRuns.get(p.runId);
         managed?.pendingPermissions.delete(p.requestId);
         await this.localNode.respondRunPermission(p.runId, p.requestId, p.response);
+        return { ok: true };
+      }
+      case "node.respondRunElicitation": {
+        const p = params as {
+          runId: string;
+          requestId: string;
+          response: RespondRunElicitationInput;
+        };
+        const managed = this.managedRuns.get(p.runId);
+        managed?.pendingElicitations.delete(p.requestId);
+        await this.localNode.respondRunElicitation(p.runId, p.requestId, p.response);
         return { ok: true };
       }
       case "node.updateRunPermissionMode": {

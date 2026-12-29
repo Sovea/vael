@@ -1,5 +1,6 @@
 import type {
   CounselRecord,
+  PendingElicitationRequest,
   PendingPermissionRequest,
   ReviewRecord,
   RunRecord,
@@ -9,6 +10,7 @@ import { isSideRunTrigger } from "./domain.js";
 
 export type TaskAttentionKind =
   | "permission"
+  | "elicitation"
   | "decision"
   | "stagnation"
   | "failed"
@@ -26,7 +28,7 @@ export type TaskAttentionTier = "blocked" | "results";
 export type TaskAttentionTone = "approval" | "decision" | "failed" | "active";
 
 export interface TaskAttentionAnchor {
-  kind: "permission" | "decision" | "review" | "counsel" | "run";
+  kind: "permission" | "elicitation" | "decision" | "review" | "counsel" | "run";
   id: string;
   runId?: string | null;
 }
@@ -90,8 +92,21 @@ export const TASK_ATTENTION_META: Readonly<Record<TaskAttentionKind, TaskAttenti
     reviewActionLabel: "Review approval",
     formatPhase: (count) => (count > 1 ? `${count} approvals` : "Needs approval"),
   },
-  decision: {
+  elicitation: {
     priority: 1,
+    tier: "blocked",
+    tone: "decision",
+    countsForBadge: true,
+    shortLabel: "Input",
+    cssColorVar: "var(--status-decision)",
+    cssBgVar: "var(--status-decision-bg)",
+    paletteHint: "needs input",
+    singleBannerTitle: "Input needed",
+    reviewActionLabel: "Answer question",
+    formatPhase: (count) => (count > 1 ? `${count} questions` : "Needs input"),
+  },
+  decision: {
+    priority: 2,
     tier: "blocked",
     tone: "decision",
     countsForBadge: true,
@@ -105,7 +120,7 @@ export const TASK_ATTENTION_META: Readonly<Record<TaskAttentionKind, TaskAttenti
       count > 1 ? `${count} decisions` : explicit ? "1 decision" : "Needs decision",
   },
   stagnation: {
-    priority: 2,
+    priority: 3,
     tier: "blocked",
     tone: "failed",
     countsForBadge: false,
@@ -118,7 +133,7 @@ export const TASK_ATTENTION_META: Readonly<Record<TaskAttentionKind, TaskAttenti
     formatPhase: (count) => `Stagnated (${count} fails)`,
   },
   failed: {
-    priority: 3,
+    priority: 4,
     tier: "blocked",
     tone: "failed",
     countsForBadge: false,
@@ -131,7 +146,7 @@ export const TASK_ATTENTION_META: Readonly<Record<TaskAttentionKind, TaskAttenti
     formatPhase: () => "Failed",
   },
   review_blocking: {
-    priority: 4,
+    priority: 5,
     tier: "results",
     tone: "failed",
     countsForBadge: false,
@@ -144,7 +159,7 @@ export const TASK_ATTENTION_META: Readonly<Record<TaskAttentionKind, TaskAttenti
     formatPhase: (count) => (count > 1 ? `${count} blocking reviews` : "Blocking review"),
   },
   counsel_ready: {
-    priority: 5,
+    priority: 6,
     tier: "results",
     tone: "active",
     countsForBadge: false,
@@ -157,7 +172,7 @@ export const TASK_ATTENTION_META: Readonly<Record<TaskAttentionKind, TaskAttenti
     formatPhase: (count) => (count > 1 ? `${count} counsels ready` : "Counsel ready"),
   },
   review_issues: {
-    priority: 6,
+    priority: 7,
     tier: "results",
     tone: "approval",
     countsForBadge: false,
@@ -179,6 +194,7 @@ export interface TaskAttentionSummary {
   tier: TaskAttentionTier | null;
   totalCount: number;
   permissionCount: number;
+  elicitationCount: number;
   decisionCount: number;
   /** Active attention reasons ordered from highest urgency to lowest. */
   reasons: TaskAttentionReason[];
@@ -191,6 +207,7 @@ export interface TaskAttentionSummary {
 export type TaskAttentionInput = Pick<TaskDetail, "status"> & {
   decisions?: TaskDetail["decisions"];
   pendingPermissions?: TaskDetail["pendingPermissions"];
+  pendingElicitations?: TaskDetail["pendingElicitations"];
   reviews?: TaskDetail["reviews"];
   counsels?: TaskDetail["counsels"];
   runs?: TaskDetail["runs"];
@@ -298,6 +315,7 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
       tier: null,
       totalCount: 0,
       permissionCount: 0,
+      elicitationCount: 0,
       decisionCount: 0,
       reasons: [],
       primaryKind: null,
@@ -307,6 +325,8 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
 
   const pendingPerms = task.pendingPermissions ?? [];
   const permissionCount = pendingPerms.length;
+  const pendingElicitations = task.pendingElicitations ?? [];
+  const elicitationCount = pendingElicitations.length;
   const pendingDecisions = (task.decisions ?? []).filter((d) => d.status === "pending");
   const pendingDecisionRows = pendingDecisions.length;
   const decisionCount =
@@ -342,6 +362,33 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
         ? { key: "tasks.attention.permission.detailWithTool", params: { tool: toolLabel } }
         : { key: "tasks.attention.permission.detailDefault" },
       anchor: first ? { kind: "permission", id: first.requestId, runId: first.runId } : null,
+    });
+  }
+
+  if (elicitationCount > 0) {
+    const first: PendingElicitationRequest | undefined = pendingElicitations[0];
+    const headline =
+      clipLine(first?.title, 110) ??
+      firstMeaningfulLine(first?.message, 110) ??
+      clipLine(first?.fields[0]?.title, 110);
+    const detail =
+      first?.title && first.message
+        ? firstMeaningfulLine(first.message, 140)
+        : first?.description
+          ? firstMeaningfulLine(first.description, 140)
+          : first?.fields[0]?.title && first.fields[0].title !== headline
+            ? clipLine(first.fields[0].title, 140)
+            : null;
+    reasons.push({
+      kind: "elicitation",
+      tier: "blocked",
+      count: elicitationCount,
+      explicit: true,
+      whyNow: headline ?? "Waiting for your input",
+      whyNowI18n: headline ? null : { key: "tasks.attention.elicitation.whyNowFallback" },
+      detail: detail ?? "Live agent run waiting for your answer",
+      detailI18n: detail ? null : { key: "tasks.attention.elicitation.detailDefault" },
+      anchor: first ? { kind: "elicitation", id: first.requestId, runId: first.runId } : null,
     });
   }
 
@@ -469,6 +516,7 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
     tier: primaryReason?.tier ?? null,
     totalCount,
     permissionCount,
+    elicitationCount,
     decisionCount,
     reasons,
     primaryKind,
@@ -554,7 +602,10 @@ export function countAttentionBadge(tasks: readonly TaskAttentionInput[]): numbe
   for (const task of tasks) {
     const attention = deriveTaskAttention(task);
     if (!attention.needsAttention) continue;
-    total += attention.permissionCount + (attention.decisionCount > 0 ? 1 : 0);
+    total +=
+      attention.permissionCount +
+      attention.elicitationCount +
+      (attention.decisionCount > 0 ? 1 : 0);
   }
   return total;
 }

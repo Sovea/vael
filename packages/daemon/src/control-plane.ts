@@ -69,6 +69,7 @@ import type {
   OrchestratorPreview,
   OrchestratorStats,
   OutboxCommandRecord,
+  PendingElicitationRequest,
   PendingPermissionRequest,
   ProbeNodeEndpointsInput,
   ProbeNodeEndpointsResponse,
@@ -94,6 +95,7 @@ import type {
   RespondAuthElicitationInput,
   RespondDecisionInput,
   RespondPermissionInput,
+  RespondRunElicitationInput,
   RetargetTaskMountInput,
   ReviewRecord,
   RewindRunInput,
@@ -910,6 +912,20 @@ export class VaelControlPlane {
     return this.services.runs.respondRunPermission(runId, requestId, response);
   }
 
+  listPendingElicitations(taskId?: string): PendingElicitationRequest[] {
+    return this.services.runs.listPendingElicitations(taskId);
+  }
+
+  respondRunElicitation(
+    runId: string,
+    requestId: string,
+    response: RespondRunElicitationInput,
+  ): Promise<{
+    ok: boolean;
+  }> {
+    return this.services.runs.respondRunElicitation(runId, requestId, response);
+  }
+
   updateRunPermissionMode(
     runId: string,
     input: UpdateRunPermissionModeInput,
@@ -1162,6 +1178,15 @@ export class VaelControlPlane {
     this.services.runs.handleNodePermissionRequest(_nodeId, runId, dispatchId, req);
   }
 
+  handleNodeElicitationRequest(
+    _nodeId: string,
+    runId: string,
+    dispatchId: string,
+    req: PendingElicitationRequest,
+  ): void {
+    this.services.runs.handleNodeElicitationRequest(_nodeId, runId, dispatchId, req);
+  }
+
   reattachRunsForNode(
     nodeId: string,
     reportedRuns: NodeManagedRunSummary[],
@@ -1208,11 +1233,13 @@ export class VaelControlPlane {
     latestSeq: number;
     syncEpoch: string;
     pendingPermissions: PendingPermissionRequest[];
+    pendingElicitations: PendingElicitationRequest[];
     delta?: ClientSyncDelta;
   }> {
     const syncEpoch = this.ctx.getSyncEpoch();
     const latestSeq = this.ctx.getLatestEventSeq();
     const pendingPermissions = this.services.runs.listPendingPermissions();
+    const pendingElicitations = this.services.runs.listPendingElicitations();
 
     const lastSeq =
       typeof input.lastSeq === "number" && Number.isFinite(input.lastSeq)
@@ -1227,7 +1254,7 @@ export class VaelControlPlane {
         input.syncEpoch.length > 0 &&
         input.syncEpoch !== syncEpoch)
     ) {
-      return { mode: "full_resync", latestSeq, syncEpoch, pendingPermissions };
+      return { mode: "full_resync", latestSeq, syncEpoch, pendingPermissions, pendingElicitations };
     }
 
     const changes = lastSeq < latestSeq ? this.ctx.listEventChangesSince(lastSeq) : [];
@@ -1297,7 +1324,7 @@ export class VaelControlPlane {
     }
 
     if (changedTaskIds.size > MAX_DELTA_CHANGED_TASKS) {
-      return { mode: "full_resync", latestSeq, syncEpoch, pendingPermissions };
+      return { mode: "full_resync", latestSeq, syncEpoch, pendingPermissions, pendingElicitations };
     }
 
     const liveRuns: RunLiveSnapshot[] = [];
@@ -1329,6 +1356,7 @@ export class VaelControlPlane {
         latestSeq,
         syncEpoch,
         pendingPermissions,
+        pendingElicitations,
         ...(liveRuns.length > 0
           ? {
               delta: {
@@ -1377,6 +1405,7 @@ export class VaelControlPlane {
       latestSeq,
       syncEpoch,
       pendingPermissions,
+      pendingElicitations,
       delta: {
         changedTasks,
         deletedTaskIds: [...deletedTaskIds],

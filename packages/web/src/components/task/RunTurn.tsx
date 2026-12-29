@@ -7,6 +7,7 @@ import {
   type CounselRecord,
   type DecisionRecord,
   getTranscriptBlocks,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
   type PermissionMode,
   parseCounselWeighing,
@@ -501,6 +502,7 @@ export function RunTranscriptTimeline({
   suppressStoppedNote = false,
   activeSubagentCount = 0,
   hasPendingPermission = false,
+  hasPendingElicitation = false,
   hasPendingDecision = false,
   hasDeltaContext = false,
   isStreaming,
@@ -533,6 +535,7 @@ export function RunTranscriptTimeline({
   suppressStoppedNote?: boolean;
   activeSubagentCount?: number;
   hasPendingPermission?: boolean;
+  hasPendingElicitation?: boolean;
   hasPendingDecision?: boolean;
   hasDeltaContext?: boolean;
   isStreaming: boolean;
@@ -574,6 +577,7 @@ export function RunTranscriptTimeline({
       suppressStoppedNote={suppressStoppedNote}
       activeSubagentCount={activeSubagentCount}
       hasPendingPermission={hasPendingPermission}
+      hasPendingElicitation={hasPendingElicitation}
       hasPendingDecision={hasPendingDecision}
       hasDeltaContext={hasDeltaContext}
       isStreaming={isStreaming}
@@ -616,6 +620,7 @@ export const RunTurn = memo(function RunTurn({
   mountEventsByRunId,
   decisionsByRun,
   pendingPermissionsByRunId,
+  pendingElicitationsByRunId,
   primaryPendingDecisionId,
   agentById,
   agentNameById,
@@ -665,6 +670,7 @@ export const RunTurn = memo(function RunTurn({
   mountEventsByRunId: Map<string, VaelEvent[]>;
   decisionsByRun: Map<string, DecisionRecord[]>;
   pendingPermissionsByRunId: ReadonlyMap<string, PendingPermissionRequest[]>;
+  pendingElicitationsByRunId: ReadonlyMap<string, PendingElicitationRequest[]>;
   primaryPendingDecisionId: string | null;
   agentById: Map<string, AgentCatalogEntry>;
   agentNameById: Map<string, string>;
@@ -810,6 +816,7 @@ export const RunTurn = memo(function RunTurn({
   const isStreaming =
     run.status === "queued" || run.status === "running" || run.status === "starting";
   const hasPendingPermission = (pendingPermissionsByRunId.get(run.id)?.length ?? 0) > 0;
+  const hasPendingElicitation = (pendingElicitationsByRunId.get(run.id)?.length ?? 0) > 0;
   const hasPendingDecision = decisions.some((d) => d.status === "pending");
   const activeSubagentCount = useMemo(
     () =>
@@ -830,6 +837,7 @@ export const RunTurn = memo(function RunTurn({
         mountEventCount: runMountEvents.length,
         activeSubagentCount,
         hasPendingPermission,
+        hasPendingElicitation,
         hasPendingDecision,
         hasDeltaContext,
         t,
@@ -840,6 +848,7 @@ export const RunTurn = memo(function RunTurn({
       runMountEvents.length,
       activeSubagentCount,
       hasPendingPermission,
+      hasPendingElicitation,
       hasPendingDecision,
       hasDeltaContext,
       t,
@@ -848,11 +857,15 @@ export const RunTurn = memo(function RunTurn({
   const showLiveClock =
     isStreaming ||
     hasPendingPermission ||
+    hasPendingElicitation ||
     hasPendingDecision ||
     run.status === "waiting_decision" ||
     run.status === "waiting_children";
   const clockPaused =
-    hasPendingPermission || hasPendingDecision || run.status === "waiting_decision";
+    hasPendingPermission ||
+    hasPendingElicitation ||
+    hasPendingDecision ||
+    run.status === "waiting_decision";
   const assistantTextForCopy = useMemo(
     () =>
       blocks
@@ -925,6 +938,7 @@ export const RunTurn = memo(function RunTurn({
             mountEventsByRunId={mountEventsByRunId}
             decisionsByRun={decisionsByRun}
             pendingPermissionsByRunId={pendingPermissionsByRunId}
+            pendingElicitationsByRunId={pendingElicitationsByRunId}
             primaryPendingDecisionId={primaryPendingDecisionId}
             agentById={agentById}
             agentNameById={agentNameById}
@@ -970,6 +984,7 @@ export const RunTurn = memo(function RunTurn({
           blocks={blocks}
           runMountEvents={runMountEvents}
           hasPendingPermission={hasPendingPermission}
+          hasPendingElicitation={hasPendingElicitation}
           hasPendingDecision={hasPendingDecision}
           hasDeltaContext={hasDeltaContext}
           isStreaming={isStreaming}
@@ -1130,6 +1145,7 @@ export const RunTurn = memo(function RunTurn({
             }
             activeSubagentCount={activeSubagentCount}
             hasPendingPermission={hasPendingPermission}
+            hasPendingElicitation={hasPendingElicitation}
             hasPendingDecision={hasPendingDecision}
             hasDeltaContext={hasDeltaContext}
             isStreaming={isStreaming}
@@ -1606,6 +1622,7 @@ export const RunTurn = memo(function RunTurn({
           suppressStoppedNote={isEditingThisTurn}
           activeSubagentCount={activeSubagentCount}
           hasPendingPermission={hasPendingPermission}
+          hasPendingElicitation={hasPendingElicitation}
           hasPendingDecision={hasPendingDecision}
           hasDeltaContext={hasDeltaContext}
           isStreaming={isStreaming}

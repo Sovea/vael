@@ -119,6 +119,7 @@ export function DraftTaskView({
       runs: [optimisticRun],
       decisions: [],
       pendingPermissions: [],
+      pendingElicitations: [],
       artifacts: [],
       rewinds: [],
       reviews: [],

@@ -14,8 +14,10 @@ import {
   reconcileOptimisticTask,
   removeOptimisticRun,
   removeOptimisticTask,
+  removeTaskElicitation,
   removeTaskPermission,
   replaceRun,
+  upsertTaskElicitation,
   upsertTaskPermission,
 } from "./event-snapshots.js";
 import { useVaelStore } from "./vael-store.js";
@@ -35,6 +37,7 @@ function task(patch: Partial<TaskDetail> = {}): TaskDetail {
     runs: [],
     decisions: [],
     pendingPermissions: [],
+    pendingElicitations: [],
     artifacts: [],
     rewinds: [],
     totalRuns: 0,
@@ -797,5 +800,35 @@ describe("optimistic task launch and reconciliation", () => {
     expect(updatedBg?.pendingPermissions).toEqual([perm]);
     expect(applied.loadedTaskDetails.tsk_2).toBe("stale");
     expect(applied.loadedTaskDetails.tsk_3).toBeUndefined();
+  });
+
+  it("keeps embedded task pendingElicitations synchronized across upsert, remove, and delta sync", () => {
+    const elicit = {
+      requestId: "elc_1",
+      taskId: "tsk_1",
+      runId: "run_1",
+      nodeId: "node_local",
+      mode: "form" as const,
+      title: "Select target",
+      message: "Pick a target",
+      fields: [],
+      createdAt: 1000,
+    };
+    const initial = [task({ id: "tsk_1" }), task({ id: "tsk_2" })];
+    const afterUpsert = upsertTaskElicitation(initial, elicit);
+    expect(afterUpsert[0]?.pendingElicitations).toEqual([elicit]);
+    expect(afterUpsert[1]?.pendingElicitations).toEqual([]);
+
+    const afterRemove = removeTaskElicitation(afterUpsert, "elc_1", "tsk_1");
+    expect(afterRemove[0]?.pendingElicitations).toEqual([]);
+
+    const applied = applyClientSyncDelta({
+      tasks: afterRemove,
+      loadedTaskDetails: { tsk_1: true },
+      selectedTaskId: "tsk_1",
+      pendingPermissions: [],
+      pendingElicitations: [elicit],
+    });
+    expect(applied.tasks[0]?.pendingElicitations).toEqual([elicit]);
   });
 });

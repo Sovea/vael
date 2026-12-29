@@ -10,6 +10,7 @@ import {
   getTranscriptBlocks,
   isSideRunTrigger,
   type MountMode,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
   type PermissionMode,
   type QueuedMessageRecord,
@@ -133,6 +134,7 @@ function ActiveRunFrontierPill({
   activeEvents,
   mountEventCount,
   hasPendingPermission,
+  hasPendingElicitation,
   hasPendingDecision,
   onJumpToLive,
 }: {
@@ -140,6 +142,7 @@ function ActiveRunFrontierPill({
   activeEvents: VaelEvent[];
   mountEventCount: number;
   hasPendingPermission: boolean;
+  hasPendingElicitation: boolean;
   hasPendingDecision: boolean;
   onJumpToLive: () => void;
 }) {
@@ -158,6 +161,7 @@ function ActiveRunFrontierPill({
       blocks: activeBlocks,
       mountEventCount,
       hasPendingPermission,
+      hasPendingElicitation,
       hasPendingDecision,
       hasDeltaContext: startedEvent?.payload.hasDeltaContext === true,
       t,
@@ -168,6 +172,7 @@ function ActiveRunFrontierPill({
     liveTranscript,
     mountEventCount,
     hasPendingPermission,
+    hasPendingElicitation,
     hasPendingDecision,
     t,
   ]);
@@ -186,6 +191,7 @@ function ActiveRunFrontierPill({
 }
 
 import { DecisionCard } from "./task/DecisionCard.js";
+import { ElicitationCard } from "./task/ElicitationCard.js";
 import { MountedRepoActions, MountedRepoChip } from "./task/MountedRepoActions.js";
 import { PermissionApprovalCard } from "./task/PermissionApprovalCard.js";
 import {
@@ -832,6 +838,19 @@ export function TaskDetailView({
     }
     return map;
   }, [taskPermissions]);
+
+  const taskElicitations = task.pendingElicitations ?? [];
+  const pendingElicitationsByRunId = useMemo(() => {
+    const map = new Map<string, PendingElicitationRequest[]>();
+    for (const elicit of taskElicitations) {
+      const list = map.get(elicit.runId);
+      if (list) list.push(elicit);
+      else map.set(elicit.runId, [elicit]);
+    }
+    return map;
+  }, [taskElicitations]);
+  const primaryPendingElicitationId =
+    primaryPendingDecisionId === null ? (taskElicitations[0]?.requestId ?? null) : null;
 
   const loadedRunsById = useMemo(() => {
     const map = new Map<string, RunRecord>();
@@ -1829,10 +1848,13 @@ export function TaskDetailView({
     const appendedNewRun =
       !isInitialHydrated && latestRunId !== null && latestRunId !== prevLastRunIdRef.current;
     const appendedNewDecision =
-      !isInitialHydrated && task.decisions.length > prevDecisionCountRef.current;
+      !isInitialHydrated &&
+      task.decisions.length + taskElicitations.length + taskPermissions.length >
+        prevDecisionCountRef.current;
 
     prevLastRunIdRef.current = latestRunId;
-    prevDecisionCountRef.current = task.decisions.length;
+    prevDecisionCountRef.current =
+      task.decisions.length + taskElicitations.length + taskPermissions.length;
 
     if ((appendedNewRun || appendedNewDecision) && !isPrependRender) {
       notifyNewContentAppended();
@@ -1842,6 +1864,8 @@ export function TaskDetailView({
     detailLoaded,
     task.runs,
     task.decisions.length,
+    taskElicitations.length,
+    taskPermissions.length,
     isPrependRender,
     notifyNewContentAppended,
     scheduleSyncVisibleRunIds,
@@ -2011,6 +2035,7 @@ export function TaskDetailView({
             mountEventsByRunId={mountEventsByRunId}
             decisionsByRun={decisionsByRun}
             pendingPermissionsByRunId={pendingPermissionsByRunId}
+            pendingElicitationsByRunId={pendingElicitationsByRunId}
             primaryPendingDecisionId={primaryPendingDecisionId}
             agentById={agentById}
             agentNameById={agentNameById}
@@ -2125,6 +2150,7 @@ export function TaskDetailView({
       mountEventsByRunId,
       decisionsByRun,
       pendingPermissionsByRunId,
+      pendingElicitationsByRunId,
       primaryPendingDecisionId,
       agentById,
       agentNameById,
@@ -3727,6 +3753,14 @@ export function TaskDetailView({
                     />
                   ))}
 
+                  {taskElicitations.map((elicit) => (
+                    <ElicitationCard
+                      key={elicit.requestId}
+                      request={elicit}
+                      isPrimaryPending={elicit.requestId === primaryPendingElicitationId}
+                    />
+                  ))}
+
                   {taskPermissions.map((perm) => {
                     const owningRun = task.runs.find((r) => r.id === perm.runId);
                     return (
@@ -3814,6 +3848,9 @@ export function TaskDetailView({
                     mountEventCount={(mountEventsByRunId.get(activeRun.id) ?? EMPTY_EVENTS).length}
                     hasPendingPermission={
                       (pendingPermissionsByRunId.get(activeRun.id)?.length ?? 0) > 0
+                    }
+                    hasPendingElicitation={
+                      (pendingElicitationsByRunId.get(activeRun.id)?.length ?? 0) > 0
                     }
                     hasPendingDecision={(decisionsByRun.get(activeRun.id) ?? EMPTY_DECISIONS).some(
                       (d) => d.status === "pending",

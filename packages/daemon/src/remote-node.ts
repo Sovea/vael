@@ -59,12 +59,14 @@ import {
   type NodeTerminalOutputEvent,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
   type PermissionMode,
   type RelayAuthCallbackResult,
   type RepoRefsResult,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
+  type RespondRunElicitationInput,
   type TaskRepoDiff,
   type TerminalSessionRecord,
   VaelError,
@@ -97,6 +99,10 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
   private readonly permissionListeners = new Map<
     string,
     (request: PendingPermissionRequest) => void | Promise<void>
+  >();
+  private readonly elicitationListeners = new Map<
+    string,
+    (request: PendingElicitationRequest) => void | Promise<void>
   >();
   private readonly agentProgressListeners = new Map<
     string,
@@ -132,6 +138,10 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     return this.permissionListeners.has(runId);
   }
 
+  hasElicitationListener(runId: string): boolean {
+    return this.elicitationListeners.has(runId);
+  }
+
   async handleRunEventNotification(runId: string, event: NormalizedRunEvent): Promise<void> {
     const listener = this.runEventListeners.get(runId);
     if (listener) {
@@ -144,6 +154,16 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     request: PendingPermissionRequest,
   ): Promise<void> {
     const listener = this.permissionListeners.get(runId);
+    if (listener) {
+      await listener(request);
+    }
+  }
+
+  async handleElicitationRequestNotification(
+    runId: string,
+    request: PendingElicitationRequest,
+  ): Promise<void> {
+    const listener = this.elicitationListeners.get(runId);
     if (listener) {
       await listener(request);
     }
@@ -545,16 +565,21 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     input: NodeExecuteRunRequest,
     onEvent: (event: NormalizedRunEvent) => void | Promise<void>,
     onPermissionRequest?: (request: PendingPermissionRequest) => void | Promise<void>,
+    onElicitationRequest?: (request: PendingElicitationRequest) => void | Promise<void>,
   ): Promise<void> {
     this.runEventListeners.set(input.runId, onEvent);
     if (onPermissionRequest) {
       this.permissionListeners.set(input.runId, onPermissionRequest);
+    }
+    if (onElicitationRequest) {
+      this.elicitationListeners.set(input.runId, onElicitationRequest);
     }
     try {
       await this.call("node.executeRun", input, 3_600_000);
     } finally {
       this.runEventListeners.delete(input.runId);
       this.permissionListeners.delete(input.runId);
+      this.elicitationListeners.delete(input.runId);
     }
   }
 
@@ -564,6 +589,14 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     response: RespondPermissionInput,
   ): Promise<void> {
     await this.call("node.respondRunPermission", { runId, requestId, response }, 30_000);
+  }
+
+  async respondRunElicitation(
+    runId: string,
+    requestId: string,
+    response: RespondRunElicitationInput,
+  ): Promise<void> {
+    await this.call("node.respondRunElicitation", { runId, requestId, response }, 30_000);
   }
 
   async updateRunPermissionMode(

@@ -32,6 +32,7 @@ function makeTask(id = "tsk_1"): TaskDetail {
     runs: [],
     decisions: [],
     pendingPermissions: [],
+    pendingElicitations: [],
     artifacts: [],
     rewinds: [],
     reviews: [],
