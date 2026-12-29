@@ -4,7 +4,7 @@ import {
   Check,
   FolderPlus,
   GitBranch,
-  Globe,
+  Link2Off,
   Network,
   Pencil,
   Plus,
@@ -22,10 +22,28 @@ import {
 } from "../lib/machines.js";
 import { useVaelStore } from "../store/vael-store.js";
 import layout from "../styles/layout.module.css";
+import styles from "../styles/repos.module.css";
 import ui from "../styles/ui.module.css";
 import ws from "../styles/workspace-strip.module.css";
 import { AddRepoDialog } from "./AddRepoDialog.js";
 import { RepoTopologyCanvas } from "./RepoTopologyCanvas.js";
+
+function formatCompactRemoteOrigin(rawUrl: string): string {
+  const trimmed = rawUrl
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\.git$/i, "");
+  const scpMatch = /^[^@]+@([^:]+):(.+)$/.exec(trimmed);
+  if (scpMatch?.[1] && scpMatch[2]) {
+    return `${scpMatch[1]}/${scpMatch[2].replace(/^\/+/, "")}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return `${parsed.host}${parsed.pathname}`;
+  } catch {
+    return trimmed;
+  }
+}
 
 type ReposSubTab = "repos" | "map";
 
@@ -40,6 +58,7 @@ export function ReposView() {
   const [selectedMachineId, setSelectedMachineId] = useState<string | null>(null);
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [linkTargetRepo, setLinkTargetRepo] = useState<RepoWithLocations | null>(null);
+  const [linkDefaultNodeId, setLinkDefaultNodeId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -130,6 +149,27 @@ export function ReposView() {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function handleUnlinkLocation(repo: RepoWithLocations, nodeId: string) {
+    setBusy(true);
+    setStatusMsg(null);
+    try {
+      await vaelApi.removeRepoLocation(repo.id, nodeId);
+      await refreshRepos();
+      const machineName = nodeById.get(nodeId)?.name ?? nodeId;
+      setStatusMsg(t("fleet.repos.unlinkedLocation", { slug: repo.slug, machine: machineName }));
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function openLinkForRepo(repo: RepoWithLocations, preferredNodeId?: string | null) {
+    setLinkTargetRepo(repo);
+    setLinkDefaultNodeId(preferredNodeId ?? selectedMachineId ?? null);
+    setAddDialogOpen(true);
   }
 
   return (
@@ -313,12 +353,16 @@ export function ReposView() {
         open={addDialogOpen}
         onOpenChange={(nextOpen) => {
           setAddDialogOpen(nextOpen);
-          if (!nextOpen) setLinkTargetRepo(null);
+          if (!nextOpen) {
+            setLinkTargetRepo(null);
+            setLinkDefaultNodeId(null);
+          }
         }}
-        defaultNodeId={selectedMachineId}
+        defaultNodeId={linkDefaultNodeId ?? selectedMachineId}
         linkRepo={linkTargetRepo}
         onAdded={(_repo, message) => {
           setLinkTargetRepo(null);
+          setLinkDefaultNodeId(null);
           setStatusMsg(message);
         }}
       />
@@ -327,65 +371,53 @@ export function ReposView() {
 
   function renderRepoRow(r: RepoWithLocations, options?: { canLinkOnSelectedMachine?: boolean }) {
     const isEditing = editingId === r.id;
+    const compactOrigin = r.remoteUrl ? formatCompactRemoteOrigin(r.remoteUrl) : null;
+    const localNodeIds = new Set(
+      r.locations
+        .filter((loc) => loc.sourceMode === "local" && Boolean(loc.localPath))
+        .map((l) => l.nodeId),
+    );
+    const unlinkedOnlineNodes = hasMultipleMachines
+      ? sortedNodes.filter((n) => n.status === "online" && !localNodeIds.has(n.id))
+      : [];
+    const visibleLocations = selectedMachineId
+      ? r.locations.filter((loc) => loc.nodeId === selectedMachineId)
+      : r.locations;
+    const canLinkInline =
+      hasMultipleMachines &&
+      !isEditing &&
+      (selectedMachine
+        ? selectedMachine.status === "online" && !localNodeIds.has(selectedMachine.id)
+        : unlinkedOnlineNodes.length > 0);
+    const inlineLinkTarget = selectedMachine ?? unlinkedOnlineNodes[0] ?? null;
+
     return (
-      <div
-        key={r.id}
-        style={{
-          padding: "14px 0",
-          borderBottom: "1px solid var(--border-hairline)",
-          display: "flex",
-          flexDirection: "column",
-          gap: 6,
-        }}
-      >
-        <div className={ui.rowBetween}>
-          <div className={ui.row} style={{ gap: 8, flexWrap: "wrap" }}>
-            <strong
-              className={r.name.toLowerCase() === r.slug.toLowerCase() ? "mono" : undefined}
-              style={{ fontSize: 13.5 }}
+      <div key={r.id} className={styles.repoItem}>
+        <div className={styles.repoHeader}>
+          <div className={styles.repoIdentity}>
+            <span
+              className={`${styles.repoTitle} ${r.name.toLowerCase() === r.slug.toLowerCase() ? "mono" : ""}`}
             >
               {r.name.toLowerCase() === r.slug.toLowerCase() ? r.slug : r.name}
-            </strong>
+            </span>
             {r.name.toLowerCase() !== r.slug.toLowerCase() && (
-              <span
-                className="mono"
-                style={{
-                  fontSize: 11.5,
-                  color: "var(--text-muted)",
-                  padding: "1px 6px",
-                  borderRadius: "var(--radius-sm)",
-                  background: "var(--bg-surface-hover)",
-                }}
-              >
-                {r.slug}
-              </span>
+              <span className={`${styles.repoSlugTag} mono`}>{r.slug}</span>
             )}
-            <span
-              className="mono"
-              style={{
-                fontSize: 12,
-                color: "var(--text-muted)",
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-              }}
-            >
+            <span className={`${styles.repoMeta} mono`}>
               <GitBranch size={11} />
               {r.defaultBranch}
             </span>
-            {hasMultipleMachines && r.remoteUrl && (
+            {compactOrigin && (
               <span
-                className={ui.badge}
-                data-tone="closed"
-                title={t("fleet.repos.remoteCloneableTitle", { url: r.remoteUrl })}
-                style={{ fontSize: 11 }}
+                className={`${styles.repoOrigin} mono`}
+                title={t("fleet.repos.remoteCloneableTitle", { url: r.remoteUrl ?? "" })}
               >
-                <Globe size={10} /> {t("fleet.repos.remoteCloneableBadge")}
+                {compactOrigin}
               </span>
             )}
           </div>
 
-          <div className={ui.row} style={{ gap: 6 }}>
+          <div className={styles.repoActions}>
             {options?.canLinkOnSelectedMachine &&
               selectedMachine &&
               selectedMachine.status === "online" && (
@@ -394,10 +426,7 @@ export function ReposView() {
                   className={ui.btn}
                   style={{ padding: "4px 8px", fontSize: 12 }}
                   disabled={busy}
-                  onClick={() => {
-                    setLinkTargetRepo(r);
-                    setAddDialogOpen(true);
-                  }}
+                  onClick={() => openLinkForRepo(r, selectedMachine.id)}
                 >
                   <FolderPlus size={12} />
                   {t("fleet.repos.linkLocalFolder")}
@@ -489,55 +518,94 @@ export function ReposView() {
           </form>
         ) : (
           <>
-            {r.summary && (
-              <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>{r.summary}</div>
-            )}
-            <div
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: 4,
-                fontSize: 12,
-                color: "var(--text-muted)",
-              }}
-            >
-              {r.locations.map((loc) => {
-                const ownerNode = nodeById.get(loc.nodeId);
-                const isBareOnly = loc.sourceMode === "bare_pool" && !loc.localPath;
-                return (
-                  <div
-                    key={loc.id}
-                    className={ui.row}
-                    style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}
-                  >
-                    {hasMultipleMachines && (
-                      <span
-                        className={ui.badge}
-                        data-tone={ownerNode?.status === "online" ? "review" : "closed"}
-                        style={{ fontSize: 11, gap: 5 }}
-                      >
-                        <span
-                          className={layout.machineBeaconSm}
-                          data-state={getMachineBeaconState(ownerNode)}
-                        />
-                        <span>{ownerNode?.name ?? loc.nodeId}</span>
-                      </span>
-                    )}
-                    <span className="mono">
-                      {loc.localPath ?? loc.barePath ?? t("fleet.repos.remoteLocation")}
-                    </span>
-                    {isBareOnly && (
-                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {t("fleet.repos.bareCacheTag")}
-                      </span>
-                    )}
+            {r.summary && <div className={styles.repoSummary}>{r.summary}</div>}
+
+            {hasMultipleMachines ? (
+              <div className={styles.locationTree}>
+                {visibleLocations.length === 0 && r.remoteUrl && (
+                  <div className={styles.locationRow}>
+                    <span className={styles.locationPath}>{t("fleet.repos.pullOnDemand")}</span>
                   </div>
-                );
-              })}
-              {r.envCopyPatterns.length > 0 && (
-                <span className="mono">env: {r.envCopyPatterns.join(", ")}</span>
-              )}
-            </div>
+                )}
+                {visibleLocations.map((loc) => {
+                  const ownerNode = nodeById.get(loc.nodeId);
+                  const isBareOnly = loc.sourceMode === "bare_pool" && !loc.localPath;
+                  const canUnlink = r.locations.length > 1 || Boolean(r.remoteUrl);
+                  return (
+                    <div key={loc.id} className={styles.locationRow}>
+                      <div className={styles.locationMain}>
+                        <span className={styles.locationDevice}>
+                          <span
+                            className={layout.machineBeaconSm}
+                            data-state={getMachineBeaconState(ownerNode)}
+                          />
+                          <span className={styles.locationDeviceName}>
+                            {ownerNode?.name ?? loc.nodeId}
+                          </span>
+                        </span>
+                        <span className={`${styles.locationPath} mono`}>
+                          {loc.localPath ?? loc.barePath ?? t("fleet.repos.remoteLocation")}
+                        </span>
+                        {isBareOnly && (
+                          <span className={styles.locationHint}>
+                            {t("fleet.repos.bareCacheTag")}
+                          </span>
+                        )}
+                      </div>
+                      {canUnlink && (
+                        <button
+                          type="button"
+                          className={styles.locationUnlinkBtn}
+                          disabled={busy}
+                          title={t("fleet.repos.unlinkLocationTitle", {
+                            machine: ownerNode?.name ?? loc.nodeId,
+                          })}
+                          onClick={() => void handleUnlinkLocation(r, loc.nodeId)}
+                        >
+                          <Link2Off size={11} style={{ marginRight: 4, verticalAlign: "-1.5px" }} />
+                          {t("fleet.repos.unlinkLocation")}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                {canLinkInline && inlineLinkTarget && (
+                  <button
+                    type="button"
+                    className={styles.locationAddRow}
+                    disabled={busy}
+                    onClick={() => openLinkForRepo(r, inlineLinkTarget.id)}
+                  >
+                    <Plus size={11} />
+                    <span>
+                      {selectedMachine || unlinkedOnlineNodes.length === 1
+                        ? t("fleet.repos.linkOnDevice", { machine: inlineLinkTarget.name })
+                        : t("fleet.repos.linkOnAnotherDevice")}
+                    </span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                {r.locations.map((loc) => {
+                  const isBareOnly = loc.sourceMode === "bare_pool" && !loc.localPath;
+                  return (
+                    <div key={loc.id} className={styles.singlePathRow}>
+                      <span className="mono">
+                        {loc.localPath ?? loc.barePath ?? t("fleet.repos.remoteLocation")}
+                      </span>
+                      {isBareOnly && (
+                        <span className={styles.locationHint}>{t("fleet.repos.bareCacheTag")}</span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {r.envCopyPatterns.length > 0 && (
+              <div className={`${styles.envMeta} mono`}>env: {r.envCopyPatterns.join(", ")}</div>
+            )}
           </>
         )}
       </div>

@@ -91,6 +91,11 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
     return c.json(result);
   });
 
+  app.delete("/api/repos/:id/locations/:nodeId", (c) => {
+    const repo = ctx.controlPlane.removeRepoLocation(c.req.param("id"), c.req.param("nodeId"));
+    return c.json({ repo });
+  });
+
   app.get("/api/repo-edges", (c) => {
     const repo = c.req.query("repo");
     return c.json({ edges: ctx.controlPlane.listRepoEdges(repo) });

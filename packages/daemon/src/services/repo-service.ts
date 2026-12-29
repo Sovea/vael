@@ -492,6 +492,58 @@ export class RepoService extends ControlPlaneService {
     return { deleted: true, id: existing.id };
   }
 
+  removeRepoLocation(repoIdOrSlug: string, nodeId: string): RepoWithLocations {
+    const existing = this.getRepo(repoIdOrSlug);
+    const targetLoc = existing.locations.find((loc) => loc.nodeId === nodeId);
+    if (!targetLoc) {
+      throw new VaelError(
+        "NOT_FOUND",
+        `Repository '${existing.slug}' has no location registered on node '${nodeId}'.`,
+      );
+    }
+
+    const activeMounts = this.ctx.db
+      .select()
+      .from(taskRepos)
+      .where(
+        and(
+          eq(taskRepos.repoId, existing.id),
+          eq(taskRepos.nodeId, nodeId),
+          eq(taskRepos.status, "mounted"),
+        ),
+      )
+      .all();
+    if (activeMounts.length > 0) {
+      throw new VaelError(
+        "CONFLICT",
+        `Cannot unlink '${existing.slug}' on node '${nodeId}' while it is mounted on ${activeMounts.length} active task(s). Unmount or close those tasks first.`,
+      );
+    }
+
+    if (existing.locations.length <= 1 && !existing.remoteUrl) {
+      throw new VaelError(
+        "CONFLICT",
+        `Cannot unlink the only local checkout of '${existing.slug}' because it has no remote URL. Remove the repository instead.`,
+      );
+    }
+
+    const now = Date.now();
+    this.ctx.uow.run(() => {
+      this.ctx.db
+        .delete(nodeRepos)
+        .where(and(eq(nodeRepos.repoId, existing.id), eq(nodeRepos.nodeId, nodeId)))
+        .run();
+      this.ctx.db.update(repos).set({ updatedAt: now }).where(eq(repos.id, existing.id)).run();
+      this.ctx.insertEventInTx({
+        type: "repo.updated",
+        payload: { repoId: existing.id, slug: existing.slug, unlinkedNodeId: nodeId },
+        now,
+      });
+    });
+
+    return this.getRepo(existing.id);
+  }
+
   getRepo(repoIdOrSlug: string): RepoWithLocations {
     const row =
       this.ctx.db.select().from(repos).where(eq(repos.id, repoIdOrSlug)).get() ??

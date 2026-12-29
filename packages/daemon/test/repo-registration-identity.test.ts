@@ -207,5 +207,13 @@ describe("Repository registration identity & collision-free slug allocation", ()
       }),
     ).toThrow(/already linked to repository/);
     expect(cp.getRepo(other.id).locations[0]?.localPath).toBe("/Users/dev/other-app");
+
+    // Unlink a single device's directory without removing the logical repo or peer device binding
+    const afterUnlink = cp.removeRepoLocation(existing.id, "node_macbook");
+    expect(afterUnlink.locations).toHaveLength(1);
+    expect(afterUnlink.locations[0]?.nodeId).toBe(cp.localNodeId);
+
+    // Reject unlinking the only local location of a repo without a remoteUrl
+    expect(() => cp.removeRepoLocation(other.id, "node_macbook")).toThrow(/no remote URL/i);
   });
 });

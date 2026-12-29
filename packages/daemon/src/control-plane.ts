@@ -746,6 +746,10 @@ export class VaelControlPlane {
     return this.services.repos.deleteRepo(repoIdOrSlug);
   }
 
+  removeRepoLocation(repoIdOrSlug: string, nodeId: string): RepoWithLocations {
+    return this.services.repos.removeRepoLocation(repoIdOrSlug, nodeId);
+  }
+
   getRepo(repoIdOrSlug: string): RepoWithLocations {
     return this.services.repos.getRepo(repoIdOrSlug);
   }

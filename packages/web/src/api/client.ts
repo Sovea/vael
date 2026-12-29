@@ -1173,6 +1173,11 @@ export const vaelApi = {
       "DELETE",
       `/api/repos/${encodeURIComponent(repoId)}`,
     ),
+  removeRepoLocation: (repoId: string, nodeId: string) =>
+    apiFetch<{ repo: RepoWithLocations }>(
+      "DELETE",
+      `/api/repos/${encodeURIComponent(repoId)}/locations/${encodeURIComponent(nodeId)}`,
+    ),
   listRepoRefs: (
     repoIdOrSlug: string,
     options?: { fetch?: boolean; nodeId?: string; excludeTaskId?: string },
