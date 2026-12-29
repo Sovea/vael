@@ -600,6 +600,43 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
       expect(trace?.prompt).toContain("Referenced Machines");
       expect(trace?.prompt).toContain('nodeId: "node_worker_gpu"');
       expect(trace?.prompt).toContain("@gpu-4090");
+
+      // Plain-text fallback ignores mentions inside inline code, fenced code blocks, and scoped packages.
+      const codeOnlyRun = await refCp.startRun(task.id, {
+        agentId: "mock",
+        model: "default",
+        cwdScope: ".",
+        reuseSession: true,
+        prompt:
+          "Inspect `@gpu-4090` and @gpu-4090/sdk plus:\n```ts\nconst host = '@gpu-4090';\n```",
+      });
+      await refCp.waitForRun(codeOnlyRun.id);
+      expect(localMock.traces.at(-1)?.prompt).not.toContain("Referenced Machines");
+
+      // Structured editor payload (`references: []`) suppresses plain-text @machine guessing completely.
+      const explicitEmptyRun = await refCp.startRun(task.id, {
+        agentId: "mock",
+        model: "default",
+        cwdScope: ".",
+        reuseSession: true,
+        prompt: "Talking about plain text @gpu-4090 without selecting a chip.",
+        references: [],
+      });
+      await refCp.waitForRun(explicitEmptyRun.id);
+      expect(localMock.traces.at(-1)?.prompt).not.toContain("Referenced Machines");
+
+      // Explicit machine reference resolves by durable nodeId even without a regex-parseable @name.
+      const explicitMachineRun = await refCp.startRun(task.id, {
+        agentId: "mock",
+        model: "default",
+        cwdScope: ".",
+        reuseSession: true,
+        prompt: "Delegate benchmark to the selected GPU node.",
+        references: [{ kind: "machine", nodeId: "node_worker_gpu" }],
+      });
+      await refCp.waitForRun(explicitMachineRun.id);
+      expect(localMock.traces.at(-1)?.prompt).toContain("Referenced Machines");
+      expect(localMock.traces.at(-1)?.prompt).toContain('nodeId: "node_worker_gpu"');
     } finally {
       await remoteClient.disconnect();
       await refServer.stop();

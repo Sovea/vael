@@ -104,10 +104,12 @@ import {
   resolveRepoMountPolicy,
 } from "../lib/mount-policy.js";
 import {
+  buildPromptReferenceInputs,
   type ComposerInlineReference,
   extractCitedAttachmentIds,
   extractCitedAttachmentIdsFromReferences,
   type PromptReferenceCatalog,
+  type PromptReferenceInput,
   type PromptReferenceKind,
   rewriteInlineAttachmentToken,
   tokenizePromptReferences,
@@ -661,6 +663,7 @@ export interface ChatComposerSubmitPayload {
   prompt: string;
   attachmentIds: string[];
   attachments: AttachmentRecord[];
+  references?: PromptReferenceInput[];
   profileId?: string;
   agentId: string;
   model: string;
@@ -2867,6 +2870,7 @@ export function ChatComposer({
         raw: `@${p.id}`,
         sigil: "@",
         name: p.name,
+        entityId: p.id,
         tooltip: p.description
           ? t("composer.trigger.presetTooltipWithDesc", {
               name: p.name,
@@ -2891,6 +2895,7 @@ export function ChatComposer({
         raw: `@${n.name}`,
         sigil: "@",
         name: n.name,
+        entityId: n.id,
         tooltip: t("composer.trigger.machineTooltip", {
           name: n.name,
           platform: `${n.os} ${n.arch}`,
@@ -2919,6 +2924,7 @@ export function ChatComposer({
       raw: candidate.token,
       sigil,
       name,
+      entityId: refKind === "task" || refKind === "skill" ? candidate.token.slice(1) : undefined,
       tooltip:
         candidate.kind === "task"
           ? `${candidate.title} (${candidate.token.slice(1)})`
@@ -3009,6 +3015,8 @@ export function ChatComposer({
       prompt: trimmed,
       attachmentIds: readyAttachmentIds,
       attachments: readyAttachments,
+      references:
+        editorReferences !== null ? buildPromptReferenceInputs(editorReferences) : undefined,
       agentId: activeProvider.id,
       model: selectedModel || "default",
       permissionMode: readOnlyMode ? "ask" : permissionMode,

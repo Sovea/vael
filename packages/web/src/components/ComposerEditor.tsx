@@ -72,6 +72,7 @@ export interface ComposerReferencePayload {
   raw: string;
   sigil: "$" | "@" | "/";
   name: string;
+  entityId?: string;
   tooltip?: string;
   attachmentKind?: "image" | "file";
   attachmentMimeType?: string;
@@ -104,6 +105,7 @@ type SerializedReferenceNode = Spread<
     raw: string;
     sigil: "$" | "@" | "/";
     name: string;
+    entityId?: string;
     tooltip: string;
     attachmentKind?: "image" | "file";
     attachmentMimeType?: string;
@@ -151,6 +153,7 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
   __raw: string;
   __sigil: "$" | "@" | "/";
   __name: string;
+  __entityId?: string;
   __tooltip: string;
   __attachmentKind?: "image" | "file";
   __attachmentMimeType?: string;
@@ -169,6 +172,7 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
       node.__attachmentKind,
       node.__attachmentMimeType,
       node.__key,
+      node.__entityId,
     );
   }
 
@@ -181,6 +185,8 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
       serialized.tooltip,
       serialized.attachmentKind,
       serialized.attachmentMimeType,
+      undefined,
+      serialized.entityId,
     );
   }
 
@@ -193,12 +199,14 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
     attachmentKind?: "image" | "file",
     attachmentMimeType?: string,
     key?: NodeKey,
+    entityId?: string,
   ) {
     super(key);
     this.__refKind = refKind;
     this.__raw = raw;
     this.__sigil = sigil;
     this.__name = name;
+    this.__entityId = entityId;
     this.__tooltip = tooltip;
     this.__attachmentKind = attachmentKind;
     this.__attachmentMimeType = attachmentMimeType;
@@ -212,6 +220,7 @@ export class ReferenceNode extends DecoratorNode<ReactNode> {
       raw: this.__raw,
       sigil: this.__sigil,
       name: this.__name,
+      entityId: this.__entityId,
       tooltip: this.__tooltip,
       attachmentKind: this.__attachmentKind,
       attachmentMimeType: this.__attachmentMimeType,
@@ -263,6 +272,8 @@ function $createReferenceNode(payload: ComposerReferencePayload): ReferenceNode 
     payload.tooltip ?? "",
     payload.attachmentKind,
     payload.attachmentMimeType,
+    undefined,
+    payload.entityId,
   );
 }
 
@@ -289,6 +300,7 @@ function readRootDocumentSnapshot(): {
           raw: child.__raw,
           sigil: child.__sigil,
           name: child.__name,
+          entityId: child.__entityId,
         });
       } else {
         const chunk = child.getTextContent();
@@ -349,30 +361,42 @@ function hydrateRootFromPrompt(
 ): void {
   const root = $getRoot();
   root.clear();
-  const lines = text.split("\n");
-  for (const line of lines) {
-    const p = $createParagraphNode();
-    const segments = tokenizePromptReferences(line, catalog);
-    for (const seg of segments) {
-      if (seg.kind === "text") {
-        if (seg.raw.length > 0) {
-          p.append($createTextNode(seg.raw));
+  // Tokenize full multiline text first so fenced code blocks suppress false chip hydration.
+  const segments = tokenizePromptReferences(text, catalog);
+  let currentParagraph = $createParagraphNode();
+  root.append(currentParagraph);
+
+  for (const seg of segments) {
+    if (seg.kind === "text") {
+      const parts = seg.raw.split("\n");
+      for (let idx = 0; idx < parts.length; idx += 1) {
+        if (idx > 0) {
+          currentParagraph = $createParagraphNode();
+          root.append(currentParagraph);
         }
-      } else {
-        p.append(
-          $createReferenceNode({
-            kind: seg.kind,
-            raw: seg.raw,
-            sigil: seg.sigil,
-            name: seg.name,
-            tooltip: seg.tooltip,
-            attachmentKind: seg.attachmentKind,
-            attachmentMimeType: seg.attachmentMimeType,
-          }),
-        );
+        const chunk = parts[idx];
+        if (chunk && chunk.length > 0) {
+          currentParagraph.append($createTextNode(chunk));
+        }
       }
+    } else {
+      currentParagraph.append(
+        $createReferenceNode({
+          kind: seg.kind,
+          raw: seg.raw,
+          sigil: seg.sigil,
+          name: seg.name,
+          entityId:
+            seg.nodeId ??
+            seg.presetId ??
+            seg.taskId ??
+            (seg.kind === "skill" ? seg.name : undefined),
+          tooltip: seg.tooltip,
+          attachmentKind: seg.attachmentKind,
+          attachmentMimeType: seg.attachmentMimeType,
+        }),
+      );
     }
-    root.append(p);
   }
   if (options?.selectEnd !== false) {
     root.selectEnd();
@@ -516,6 +540,7 @@ function parseComposerClipboardPayload(raw: string): ComposerClipboardPayload | 
             raw: item.raw,
             sigil: item.sigil,
             name: item.name,
+            entityId: typeof item.entityId === "string" ? item.entityId : undefined,
             tooltip: typeof item.tooltip === "string" ? item.tooltip : "",
             attachmentKind:
               item.attachmentKind === "image" || item.attachmentKind === "file"

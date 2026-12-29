@@ -49,6 +49,7 @@ import type {
   PendingElicitationRequest,
   PendingPermissionRequest,
   ProbeNodeEndpointsResponse,
+  PromptReferenceInput,
   PushStatus,
   PushSubscribeInput,
   PushSubscriptionSummary,
@@ -1333,6 +1334,7 @@ export const vaelApi = {
     providerOptions?: Record<string, string>;
     initialRepos?: InitialRepoMountSpec[];
     attachmentIds?: string[];
+    references?: PromptReferenceInput[];
     autoStart?: boolean;
     asyncStart?: boolean;
     cwdScope?: string;
@@ -1400,6 +1402,7 @@ export const vaelApi = {
     input: {
       prompt: string;
       attachmentIds?: string[];
+      references?: PromptReferenceInput[];
       profileId?: string;
       agentId?: string;
       model?: string;

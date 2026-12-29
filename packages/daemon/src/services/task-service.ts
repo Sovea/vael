@@ -258,6 +258,7 @@ export class TaskService extends ControlPlaneService {
           cwdScope: effectiveCwdScope,
           prompt: launchPrompt,
           attachmentIds: input.attachmentIds,
+          references: input.references,
           permissionMode: input.permissionMode,
           readOnly: input.readOnly,
           providerOptions: input.providerOptions ?? {},

@@ -3,11 +3,24 @@ import {
   type AgentSlashCommand,
   BRAND,
   type DiscoveredSkill,
+  findMarkdownCodeRanges,
   type GlobalSkillRecord,
+  isOffsetInsideCodeRanges,
+  isValidReferenceLeftBoundary,
+  isValidReferenceRightBoundary,
   type NodeRecord,
+  type PromptReferenceInput,
+  type PromptSigil,
   type RepoWithLocations,
   type TaskRepoRecord,
 } from "@vael/shared";
+
+export {
+  isValidReferenceLeftBoundary,
+  isValidReferenceRightBoundary,
+  type PromptReferenceInput,
+  type PromptSigil,
+};
 
 export type PromptReferenceKind =
   | "skill"
@@ -18,69 +31,18 @@ export type PromptReferenceKind =
   | "machine"
   | "attachment";
 
-export type PromptSigil = "$" | "@" | "/";
-
 export interface ComposerInlineReference {
   readonly kind: PromptReferenceKind;
   readonly raw: string;
   readonly sigil: PromptSigil;
   readonly name: string;
+  /** Durable identifier for structured reference dispatch (nodeId, profileId, taskId, skill name). */
+  readonly entityId?: string;
 }
 
 export type SerializedPromptPart =
   | { readonly kind: "text"; readonly text: string }
   | { readonly kind: "reference"; readonly sigil: PromptSigil; readonly raw: string };
-
-/**
- * Characters that bind to `@` as part of an email address, handle, or escaped sequence.
- * Everything else (start of line, whitespace, CJK characters, CJK/Latin punctuation)
- * is a valid left boundary for `@` mentions and inline references.
- */
-const AT_BLOCKED_LEFT_RE = /[a-zA-Z0-9._%+-\\]/;
-
-/**
- * Characters that bind to `$` as part of an identifier, currency chain, or escaped sequence.
- */
-const DOLLAR_BLOCKED_LEFT_RE = /[a-zA-Z0-9_$\\]/;
-
-/**
- * Characters immediately following a reference body that indicate a compound path,
- * scoped npm package (e.g. `@vael/shared`), or chained handle rather than a standalone token.
- */
-const TOKEN_BLOCKED_RIGHT_RE = /[a-zA-Z0-9_/@-]/;
-
-/**
- * Single source of truth for whether a sigil (`@`, `$`, `/`) has a valid left boundary.
- */
-export function isValidReferenceLeftBoundary(
-  sigil: PromptSigil,
-  charBefore: string | undefined,
-  textBeforeOnLine?: string,
-): boolean {
-  if (sigil === "/") {
-    if (textBeforeOnLine !== undefined) {
-      return textBeforeOnLine.trim().length === 0;
-    }
-    return !charBefore || /\s/.test(charBefore);
-  }
-  if (!charBefore) return true;
-  if (sigil === "@") return !AT_BLOCKED_LEFT_RE.test(charBefore);
-  return !DOLLAR_BLOCKED_LEFT_RE.test(charBefore);
-}
-
-/**
- * Single source of truth for whether a reference token has a valid right boundary.
- */
-export function isValidReferenceRightBoundary(
-  sigil: PromptSigil,
-  charAfter: string | undefined,
-): boolean {
-  if (!charAfter) return true;
-  if (sigil === "/") {
-    return !/[a-zA-Z0-9_/-]/.test(charAfter);
-  }
-  return !TOKEN_BLOCKED_RIGHT_RE.test(charAfter);
-}
 
 /**
  * Serializes inline text and structured reference parts into a canonical prompt string,
@@ -270,7 +232,8 @@ export function tokenizePromptReferences(
     if (att.localId) attachmentMap.set(att.localId.toLowerCase(), att);
   }
 
-  // Match $, @, or / tokens and validate boundaries via the shared boundary primitives.
+  // Match $, @, or / tokens outside Markdown code spans and validate boundaries via shared primitives.
+  const codeRanges = findMarkdownCodeRanges(text);
   const regex = /([$@/])([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
   const segments: PromptSegment[] = [];
   let cursor = 0;
@@ -287,6 +250,9 @@ export function tokenizePromptReferences(
 
   for (const match of text.matchAll(regex)) {
     const startIdx = match.index ?? 0;
+    if (isOffsetInsideCodeRanges(startIdx, codeRanges)) {
+      continue;
+    }
     const sigil = match[1] as PromptSigil;
     const rawTokenBody = match[2] ?? "";
     const trimmedBody = rawTokenBody.replace(/[._-]+$/, "");
@@ -488,10 +454,12 @@ export function extractCitedAttachmentIds(
   if (!text || attachments.length === 0) return cited;
 
   const lookup = buildAttachmentIdLookup(attachments);
+  const codeRanges = findMarkdownCodeRanges(text);
 
   const regex = /@([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
   for (const match of text.matchAll(regex)) {
     const startIdx = match.index ?? 0;
+    if (isOffsetInsideCodeRanges(startIdx, codeRanges)) continue;
     const rawId = (match[1] ?? "").replace(/[._-]+$/, "");
     if (!rawId) continue;
     const endIdx = startIdx + 1 + rawId.length;
@@ -509,6 +477,56 @@ export function extractCitedAttachmentIds(
     }
   }
   return cited;
+}
+
+/**
+ * Converts explicit inline `ReferenceNode`s from the composer AST into deduplicated
+ * structured `PromptReferenceInput` entries sent alongside the prompt text so the daemon
+ * never has to guess whether plain `@word` text was intended as a machine or preset mention.
+ */
+export function buildPromptReferenceInputs(
+  references: ReadonlyArray<ComposerInlineReference>,
+): PromptReferenceInput[] {
+  const out: PromptReferenceInput[] = [];
+  const seen = new Set<string>();
+
+  for (const ref of references) {
+    if (ref.kind === "machine") {
+      const nodeId = ref.entityId?.trim();
+      if (!nodeId) continue;
+      const key = `machine:${nodeId.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ kind: "machine", nodeId });
+    } else if (ref.kind === "preset") {
+      const profileId = (
+        ref.entityId ?? (ref.raw.startsWith("@") ? ref.raw.slice(1) : ref.raw)
+      ).trim();
+      if (!profileId) continue;
+      const key = `preset:${profileId.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ kind: "preset", profileId });
+    } else if (ref.kind === "task") {
+      const taskId = (
+        ref.entityId ?? (ref.raw.startsWith("@") ? ref.raw.slice(1) : ref.raw)
+      ).trim();
+      if (!taskId) continue;
+      const key = `task:${taskId.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ kind: "task", taskId });
+    } else if (ref.kind === "skill") {
+      const name = (ref.entityId ?? (ref.raw.startsWith("$") ? ref.raw.slice(1) : ref.name)).trim();
+      if (!name) continue;
+      const key = `skill:${name.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ kind: "skill", name });
+    }
+  }
+
+  return out;
 }
 
 /**

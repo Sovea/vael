@@ -5,12 +5,16 @@ import type {
   DelegationPolicy,
   DiscoveredSkill,
   OrchestratorReadyAgent,
+  PromptReferenceInput,
 } from "@vael/shared";
 import {
   BRAND,
+  extractBareTaskIds,
   formatPresetRuntimeParts,
   mcpToolName,
   parseStoredTranscript,
+  resolvePlainTextAtReferences,
+  scanPromptSigilTokens,
   VaelError,
 } from "@vael/shared";
 import { and, asc, desc, eq, gt, inArray, isNull } from "drizzle-orm";
@@ -195,42 +199,75 @@ export class PromptComposer extends ControlPlaneService {
     return lines.join("\n");
   }
 
+  private listKnownRepoSlugsForTask(taskId?: string | null): string[] {
+    const slugs = new Set<string>();
+    const repoRows = this.ctx.db.select({ slug: repos.slug }).from(repos).all();
+    for (const r of repoRows) slugs.add(r.slug);
+    if (taskId) {
+      const mountRows = this.ctx.db
+        .select({ mountSlug: taskRepos.mountSlug })
+        .from(taskRepos)
+        .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+        .all();
+      for (const m of mountRows) slugs.add(m.mountSlug);
+    }
+    return [...slugs];
+  }
+
   /**
    * Resolves explicit `@preset` mentions in a user message against live enabled presets so the
    * Lead delegates to those Orchestrator subagent presets without switching the main session.
+   * When `explicitReferences` is provided (from structured editors), only explicit preset chips
+   * are honored; otherwise falls back to the shared code-aware, priority-disambiguated parser.
    */
-  buildReferencedPresetsBlock(prompt: string): string | null {
-    if (!prompt.includes("@")) return null;
+  buildReferencedPresetsBlock(
+    prompt: string,
+    options?: {
+      taskId?: string | null;
+      currentNodeId?: string | null;
+      explicitReferences?: readonly PromptReferenceInput[];
+    },
+  ): string | null {
     const enabledPresets = this.services.agents.listProfiles({ enabledOnly: true });
     if (enabledPresets.length === 0) return null;
 
     const byId = new Map<string, AgentProfile>();
-    const byName = new Map<string, AgentProfile>();
     for (const p of enabledPresets) {
       byId.set(p.id.toLowerCase(), p);
-      byName.set(p.name.trim().toLowerCase(), p);
     }
 
-    const regex = /(?<![a-zA-Z0-9._%+-\\])@([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
-    const matched: AgentProfile[] = [];
-    const seenIds = new Set<string>();
-
-    for (const match of prompt.matchAll(regex)) {
-      const rawBody = (match[1] ?? "").replace(/[._-]+$/, "");
-      if (!rawBody) continue;
-      const lower = rawBody.toLowerCase();
-      const found = byId.get(lower) ?? byName.get(lower);
-      if (!found || seenIds.has(found.id)) continue;
-      seenIds.add(found.id);
-      matched.push(found);
+    let matchedIds: string[];
+    if (options?.explicitReferences !== undefined) {
+      const seen = new Set<string>();
+      matchedIds = [];
+      for (const ref of options.explicitReferences) {
+        if (ref.kind !== "preset") continue;
+        const found = byId.get(ref.profileId.toLowerCase());
+        if (!found || seen.has(found.id)) continue;
+        seen.add(found.id);
+        matchedIds.push(found.id);
+      }
+    } else {
+      if (!prompt.includes("@")) return null;
+      const allNodes = this.ctx.db.select({ id: nodes.id, name: nodes.name }).from(nodes).all();
+      const resolved = resolvePlainTextAtReferences(prompt, {
+        repoSlugs: this.listKnownRepoSlugsForTask(options?.taskId),
+        profiles: enabledPresets.map((p) => ({ id: p.id, name: p.name })),
+        nodes: allNodes,
+        currentNodeId: options?.currentNodeId,
+      });
+      matchedIds = resolved.profileIds;
     }
 
+    const matched = matchedIds
+      .map((id) => byId.get(id.toLowerCase()))
+      .filter((p): p is AgentProfile => Boolean(p));
     if (matched.length === 0) return null;
 
     const t = (suffix: string) => mcpToolName(suffix);
     const lines = [
       `[${BRAND.name} Referenced Presets]`,
-      `The user explicitly named the following Orchestrator preset(s). Keep this lead session intact and delegate the requested work with \`${t("spawn_run")}({ profileId, prompt })\` (then await results with \`${t("wait_runs")}\`):`,
+      `The user referenced the following Orchestrator preset(s). Keep this lead session intact and delegate any requested work for them with \`${t("spawn_run")}({ profileId, prompt })\` (then await results with \`${t("wait_runs")}\`):`,
     ];
     for (const p of matched) {
       const specParts = formatPresetRuntimeParts(p);
@@ -245,9 +282,17 @@ export class PromptComposer extends ControlPlaneService {
   /**
    * Resolves explicit `@machine` mentions in a user message against registered execution nodes
    * so Lead keeps its own warm session intact and delegates work to that machine as a resource.
+   * When `explicitReferences` is provided (from structured editors), only explicit machine chips
+   * are honored; otherwise falls back to the shared code-aware, priority-disambiguated parser.
    */
-  buildReferencedMachinesBlock(prompt: string, currentNodeId?: string | null): string | null {
-    if (!prompt.includes("@")) return null;
+  buildReferencedMachinesBlock(
+    prompt: string,
+    currentNodeId?: string | null,
+    options?: {
+      taskId?: string | null;
+      explicitReferences?: readonly PromptReferenceInput[];
+    },
+  ): string | null {
     const allNodes = this.ctx.db
       .select({
         id: nodes.id,
@@ -261,27 +306,37 @@ export class PromptComposer extends ControlPlaneService {
     if (allNodes.length < 2) return null;
 
     const byId = new Map<string, (typeof allNodes)[number]>();
-    const byName = new Map<string, (typeof allNodes)[number]>();
     for (const n of allNodes) {
       byId.set(n.id.toLowerCase(), n);
-      byName.set(n.name.trim().toLowerCase(), n);
     }
 
-    const regex = /(?<![a-zA-Z0-9._%+-\\])@([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
-    const matched: Array<(typeof allNodes)[number]> = [];
-    const seenIds = new Set<string>();
-
-    for (const match of prompt.matchAll(regex)) {
-      const rawBody = (match[1] ?? "").replace(/[._-]+$/, "");
-      if (!rawBody) continue;
-      const lower = rawBody.toLowerCase();
-      const found = byId.get(lower) ?? byName.get(lower);
-      if (!found || seenIds.has(found.id)) continue;
-      if (currentNodeId && found.id === currentNodeId) continue;
-      seenIds.add(found.id);
-      matched.push(found);
+    let matchedNodeIds: string[];
+    if (options?.explicitReferences !== undefined) {
+      const seen = new Set<string>();
+      matchedNodeIds = [];
+      for (const ref of options.explicitReferences) {
+        if (ref.kind !== "machine") continue;
+        const found = byId.get(ref.nodeId.toLowerCase());
+        if (!found || seen.has(found.id)) continue;
+        if (currentNodeId && found.id === currentNodeId) continue;
+        seen.add(found.id);
+        matchedNodeIds.push(found.id);
+      }
+    } else {
+      if (!prompt.includes("@")) return null;
+      const enabledPresets = this.services.agents.listProfiles({ enabledOnly: true });
+      const resolved = resolvePlainTextAtReferences(prompt, {
+        repoSlugs: this.listKnownRepoSlugsForTask(options?.taskId),
+        profiles: enabledPresets.map((p) => ({ id: p.id, name: p.name })),
+        nodes: allNodes.map((n) => ({ id: n.id, name: n.name })),
+        currentNodeId,
+      });
+      matchedNodeIds = resolved.nodeIds;
     }
 
+    const matched = matchedNodeIds
+      .map((id) => byId.get(id.toLowerCase()))
+      .filter((n): n is (typeof allNodes)[number] => Boolean(n));
     if (matched.length === 0) return null;
 
     const matchedIds = matched.map((n) => n.id);
@@ -323,7 +378,7 @@ export class PromptComposer extends ControlPlaneService {
     const t = (suffix: string) => mcpToolName(suffix);
     const lines = [
       `[${BRAND.name} Referenced Machines]`,
-      `The user explicitly named the following execution machine(s). Keep this lead session intact and delegate the requested work to the machine with \`${t("spawn_run")}({ nodeId, prompt })\` (mount any required repo onto that machine first with \`${t("mount_repo")}({ repoRef, nodeId })\`, then await results with \`${t("wait_runs")}\`):`,
+      `The user referenced the following execution machine(s). Keep this lead session intact and delegate any requested work for them with \`${t("spawn_run")}({ nodeId, prompt })\` (mount any required repo onto that machine first with \`${t("mount_repo")}({ repoRef, nodeId })\`, then await results with \`${t("wait_runs")}\`):`,
     ];
     for (const n of matched) {
       const providers = enabledAgentsByNode.get(n.id) ?? [];
@@ -681,12 +736,31 @@ export class PromptComposer extends ControlPlaneService {
    * in the user's prompt so the agent immediately knows their titles/statuses and how to
    * read them on demand via `vael_read_task_history(taskId=...)`.
    */
-  buildReferencedTasksBlock(currentTaskId: string, prompt: string): string | null {
-    if (!prompt.includes("tsk_")) return null;
-    const matches = prompt.match(/(?<![a-zA-Z0-9_])tsk_\d{8}_[a-z0-9]{6,16}\b/g);
-    if (!matches || matches.length === 0) return null;
+  buildReferencedTasksBlock(
+    currentTaskId: string,
+    prompt: string,
+    explicitReferences?: readonly PromptReferenceInput[],
+  ): string | null {
+    const candidateIds: string[] = [];
+    const seen = new Set<string>();
+    const addCandidate = (id: string) => {
+      if (!id || id === currentTaskId) return;
+      const key = id.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      candidateIds.push(id);
+    };
 
-    const uniqueIds = [...new Set(matches)].filter((id) => id !== currentTaskId).slice(0, 8);
+    if (explicitReferences) {
+      for (const ref of explicitReferences) {
+        if (ref.kind === "task") addCandidate(ref.taskId);
+      }
+    }
+    for (const id of extractBareTaskIds(prompt)) {
+      addCandidate(id);
+    }
+
+    const uniqueIds = candidateIds.slice(0, 8);
     if (uniqueIds.length === 0) return null;
 
     const rows = this.ctx.db.select().from(tasks).where(inArray(tasks.id, uniqueIds)).all();
@@ -718,20 +792,31 @@ export class PromptComposer extends ControlPlaneService {
     nodeId: string,
     cwdScope: string,
     prompt: string,
+    explicitReferences?: readonly PromptReferenceInput[],
   ): Promise<string | null> {
-    if (!prompt.includes("$")) return null;
-
-    const tokenRegex = /(?<![a-zA-Z0-9_\\])\$([a-zA-Z0-9][a-zA-Z0-9._-]*)/g;
     const referencedTokens: string[] = [];
     const seenTokens = new Set<string>();
-    for (const match of prompt.matchAll(tokenRegex)) {
-      const token = match[1];
-      if (!token) continue;
-      // Trim trailing punctuation like "." that may end a sentence ("Use $frontend-design.")
-      const cleaned = token.replace(/[._-]+$/, "");
-      if (!cleaned || seenTokens.has(cleaned)) continue;
-      seenTokens.add(cleaned);
+    const addSkillToken = (rawName: string) => {
+      const cleaned = rawName
+        .trim()
+        .replace(/^\$+/, "")
+        .replace(/[._-]+$/, "");
+      if (!cleaned) return;
+      const key = cleaned.toLowerCase();
+      if (seenTokens.has(key)) return;
+      seenTokens.add(key);
       referencedTokens.push(cleaned);
+    };
+
+    if (explicitReferences) {
+      for (const ref of explicitReferences) {
+        if (ref.kind === "skill") addSkillToken(ref.name);
+      }
+    }
+    if (prompt.includes("$")) {
+      for (const tok of scanPromptSigilTokens(prompt, { sigils: ["$"] })) {
+        addSkillToken(tok.body);
+      }
     }
     if (referencedTokens.length === 0) return null;
 

@@ -1,4 +1,4 @@
-import { type InitialRepoMountSpec, isVaelError } from "@vael/shared";
+import { type InitialRepoMountSpec, isVaelError, type PromptReferenceInput } from "@vael/shared";
 
 /**
  * Delivery policy for run lifecycle commands carried by the transactional outbox.
@@ -26,6 +26,8 @@ export interface StartRunCommandPayload {
   initialRepos?: InitialRepoMountSpec[];
   /** True when the caller already ensured the task workspace on `nodeId` right before dispatch. */
   workspaceReady?: boolean;
+  /** Structured inline references explicitly selected in a rich composer (empty array suppresses plain-text @guessing). */
+  references?: PromptReferenceInput[];
 }
 
 export interface CancelRunCommandPayload {

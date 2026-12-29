@@ -36,6 +36,7 @@ import {
   type TaskDetail,
   type TaskRepoDiff,
 } from "./domain.js";
+import { MAX_PROMPT_REFERENCES_PER_TURN, PromptReferenceInputSchema } from "./prompt-references.js";
 import {
   type NodeProxyConfig,
   NodeProxyConfigInputSchema,
@@ -228,6 +229,7 @@ export const CreateTaskInputSchema = z
     providerOptions: z.record(z.string(), z.string()).default({}),
     initialRepos: z.array(InitialRepoMountSpecSchema).default([]),
     attachmentIds: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN).optional(),
+    references: z.array(PromptReferenceInputSchema).max(MAX_PROMPT_REFERENCES_PER_TURN).optional(),
     autoStart: z.boolean().default(false),
     asyncStart: z.boolean().default(false),
     cwdScope: z.string().default("."),
@@ -358,6 +360,7 @@ export const StartRunInputSchema = z
     cwdScope: z.string().min(1).default("."),
     prompt: z.string().default(""),
     attachmentIds: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN).optional(),
+    references: z.array(PromptReferenceInputSchema).max(MAX_PROMPT_REFERENCES_PER_TURN).optional(),
     permissionMode: PermissionModeSchema.optional(),
     readOnly: z.boolean().optional(),
     providerOptions: z.record(z.string(), z.string()).default({}),
@@ -374,6 +377,7 @@ export const EnqueueMessageInputSchema = z
   .object({
     prompt: z.string().default(""),
     attachmentIds: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN).optional(),
+    references: z.array(PromptReferenceInputSchema).max(MAX_PROMPT_REFERENCES_PER_TURN).optional(),
     profileId: z.string().min(1).optional(),
     agentId: z.string().min(1).optional(),
     model: z.string().min(1).optional(),
@@ -1386,6 +1390,7 @@ export const RewindRunInputSchema = z
   .object({
     prompt: z.string().default(""),
     attachmentIds: z.array(z.string().min(1)).max(MAX_ATTACHMENTS_PER_TURN).optional(),
+    references: z.array(PromptReferenceInputSchema).max(MAX_PROMPT_REFERENCES_PER_TURN).optional(),
     restoreCode: z.boolean().default(true),
     profileId: z.string().min(1).max(64).optional(),
     agentId: z.string().min(1).optional(),

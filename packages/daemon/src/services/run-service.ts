@@ -1276,6 +1276,7 @@ export class RunService extends ControlPlaneService {
         ? { initialRepos: internalOptions.initialRepos }
         : {}),
       ...(internalOptions?.workspaceReady ? { workspaceReady: true } : {}),
+      ...(input.references !== undefined ? { references: input.references } : {}),
     };
     tx.enqueue({
       nodeId,
@@ -1412,6 +1413,7 @@ export class RunService extends ControlPlaneService {
       parentRunId: run.parentRunId ?? undefined,
       cwdScope: run.cwdScope,
       prompt: run.prompt,
+      references: payload.references,
     };
     const boundAttachments = this.ctx.db
       .select()
@@ -1679,6 +1681,7 @@ export class RunService extends ControlPlaneService {
       nodeId,
       input.cwdScope ?? ".",
       input.prompt,
+      input.references,
     );
     if (referencedSkillsBlock) {
       prefixBlocks.push(referencedSkillsBlock);
@@ -1686,14 +1689,18 @@ export class RunService extends ControlPlaneService {
 
     const referencedTasksBlock = isAdviser
       ? null
-      : this.services.prompts.buildReferencedTasksBlock(taskId, input.prompt);
+      : this.services.prompts.buildReferencedTasksBlock(taskId, input.prompt, input.references);
     if (referencedTasksBlock) {
       prefixBlocks.push(referencedTasksBlock);
     }
 
     const referencedPresetsBlock =
       !input.parentRunId && !isAdviser
-        ? this.services.prompts.buildReferencedPresetsBlock(input.prompt)
+        ? this.services.prompts.buildReferencedPresetsBlock(input.prompt, {
+            taskId,
+            currentNodeId: nodeId,
+            explicitReferences: input.references,
+          })
         : null;
     if (referencedPresetsBlock) {
       prefixBlocks.push(referencedPresetsBlock);
@@ -1701,7 +1708,10 @@ export class RunService extends ControlPlaneService {
 
     const referencedMachinesBlock =
       !input.parentRunId && !isAdviser
-        ? this.services.prompts.buildReferencedMachinesBlock(input.prompt, nodeId)
+        ? this.services.prompts.buildReferencedMachinesBlock(input.prompt, nodeId, {
+            taskId,
+            explicitReferences: input.references,
+          })
         : null;
     if (referencedMachinesBlock) {
       prefixBlocks.push(referencedMachinesBlock);

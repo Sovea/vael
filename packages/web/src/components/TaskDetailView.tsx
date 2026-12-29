@@ -1207,6 +1207,7 @@ export function TaskDetailView({
         await vaelApi.rewindFromRun(targetRun.id, {
           prompt: payload.prompt,
           attachmentIds: payload.attachmentIds.length > 0 ? payload.attachmentIds : undefined,
+          references: payload.references,
           restoreCode,
           profileId: payload.profileId,
           agentId: payload.agentId,
@@ -1351,6 +1352,7 @@ export function TaskDetailView({
       const { run } = await vaelApi.startRun(task.id, {
         prompt: payload.prompt,
         attachmentIds: payload.attachmentIds.length > 0 ? payload.attachmentIds : undefined,
+        references: payload.references,
         profileId: payload.profileId,
         agentId: payload.agentId,
         model: payload.model,
@@ -1410,6 +1412,7 @@ export function TaskDetailView({
     const res = await vaelApi.enqueueMessage(task.id, {
       prompt: payload.prompt,
       attachmentIds: payload.attachmentIds.length > 0 ? payload.attachmentIds : undefined,
+      references: payload.references,
       profileId: payload.profileId,
       agentId: payload.agentId,
       model: payload.model,
@@ -1474,6 +1477,7 @@ export function TaskDetailView({
       const { run } = await vaelApi.steerTask(task.id, {
         prompt: payload.prompt,
         attachmentIds: payload.attachmentIds.length > 0 ? payload.attachmentIds : undefined,
+        references: payload.references,
         profileId: payload.profileId,
         agentId: payload.agentId,
         model: payload.model,

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildPromptReferenceInputs,
   extractCitedAttachmentIds,
   extractCitedAttachmentIdsFromReferences,
   isValidReferenceLeftBoundary,
@@ -292,5 +293,75 @@ describe("prompt reference tokenization for cross-task mentions", () => {
     expect(cited.has("loc_1")).toBe(true);
     expect(cited.has("att_abc")).toBe(true);
     expect(cited.has("loc_2")).toBe(false);
+  });
+
+  it("ignores @machine and $skill tokens inside inline code and fenced code blocks", () => {
+    const nodeA = { id: "node_local", name: "dev", os: "linux", arch: "arm64" };
+    const nodeB = { id: "node_remote", name: "test", os: "darwin", arch: "arm64" };
+    const prompt = [
+      "Check `@test` and `$frontend-design` in docs:",
+      "```ts",
+      "@test",
+      "const skill = '$frontend-design';",
+      "```",
+      "Then delegate to @test.",
+    ].join("\n");
+
+    const segments = tokenizePromptReferences(prompt, {
+      nodes: [nodeA as never, nodeB as never],
+      globalSkills: [
+        {
+          name: "frontend-design",
+          description: "UI design",
+          rootLabel: "global",
+          skillFilePath: "/skills/frontend-design/SKILL.md",
+          source: "global" as const,
+        },
+      ],
+    });
+    const refs = segments.filter((s) => s.kind !== "text");
+    expect(refs).toHaveLength(1);
+    expect(refs[0]).toMatchObject({ kind: "machine", raw: "@test", nodeId: "node_remote" });
+  });
+
+  it("builds deduplicated structured PromptReferenceInput entries from explicit composer AST chips", () => {
+    const inputs = buildPromptReferenceInputs([
+      {
+        kind: "machine",
+        raw: "@小明的 MacBook",
+        sigil: "@",
+        name: "小明的 MacBook",
+        entityId: "node_mac",
+      },
+      {
+        kind: "machine",
+        raw: "@小明的 MacBook",
+        sigil: "@",
+        name: "小明的 MacBook",
+        entityId: "node_mac",
+      },
+      { kind: "preset", raw: "@reviewer", sigil: "@", name: "Reviewer", entityId: "reviewer" },
+      {
+        kind: "skill",
+        raw: "$frontend-design",
+        sigil: "$",
+        name: "frontend-design",
+        entityId: "frontend-design",
+      },
+      {
+        kind: "task",
+        raw: "@tsk_20261229_abc12345",
+        sigil: "@",
+        name: "Prior task",
+        entityId: "tsk_20261229_abc12345",
+      },
+      { kind: "repo", raw: "@vael", sigil: "@", name: "vael" },
+    ]);
+    expect(inputs).toEqual([
+      { kind: "machine", nodeId: "node_mac" },
+      { kind: "preset", profileId: "reviewer" },
+      { kind: "skill", name: "frontend-design" },
+      { kind: "task", taskId: "tsk_20261229_abc12345" },
+    ]);
   });
 });
