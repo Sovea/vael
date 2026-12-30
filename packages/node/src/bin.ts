@@ -277,9 +277,14 @@ async function runServeMode(
       { signal, nodeId: resolvedNodeId, activeRuns: server.getActiveRunCount() },
       `Shutting down ${BRAND.nodeBin} server`,
     );
+    const forceExitTimer = setTimeout(() => {
+      void removeNodePidFile(cli.dataDir, process.pid).finally(() => process.exit(0));
+    }, 5_000);
+    forceExitTimer.unref();
+    await server.stop().catch(() => {});
     await controlIpc?.close().catch(() => {});
-    await server.stop();
     await removeNodePidFile(cli.dataDir, process.pid);
+    clearTimeout(forceExitTimer);
     process.exit(0);
   };
 
@@ -423,9 +428,14 @@ async function main(): Promise<void> {
       { signal, nodeId: resolvedNodeId, activeRuns: client.getActiveRunCount() },
       `Shutting down ${BRAND.nodeBin}`,
     );
+    const forceExitTimer = setTimeout(() => {
+      void removeNodePidFile(cli.dataDir, process.pid).finally(() => process.exit(0));
+    }, 5_000);
+    forceExitTimer.unref();
+    await client.disconnect().catch(() => {});
     await controlIpc?.close().catch(() => {});
-    await client.disconnect();
     await removeNodePidFile(cli.dataDir, process.pid);
+    clearTimeout(forceExitTimer);
     process.exit(0);
   };
 

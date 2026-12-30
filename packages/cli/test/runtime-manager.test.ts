@@ -1711,4 +1711,446 @@ describe("CLI unified RuntimeManager (daemon & node)", () => {
     expect(statusAllRestricted.ownershipUnverified).toBe(true);
     expect(statusAllRestricted.unverifiedPid).toBe(4200);
   });
+
+  it("recovers restart by ending a Running Windows Scheduled Task when CIM and IPC are unavailable, while never force-killing an unverified survivor", async () => {
+    const dataDir = path.join(tmpRoot, "win-running-task-unverified-recovery");
+    await mkdir(dataDir, { recursive: true });
+
+    let trackedPid: number | null = 4200;
+    let taskRunning = true;
+    let pidAlive = true;
+    let nextPid = 9100;
+    let fakeNow = 0;
+    const terminated: number[] = [];
+    const schtasksCalls: string[][] = [];
+
+    const spec: ManagedServiceSpec = {
+      kind: "node",
+      description: "Vael Node",
+      systemdUnit: "vael-node.service",
+      launchdLabel: "io.vael.node",
+      windowsTaskName: "Vael-vael-node",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript: "C:\\pnpm\\vael@0.1.0-beta.9\\dist\\node.js",
+      logPath: path.join(dataDir, "vael-node.log"),
+      readPid: async () => trackedPid,
+      clearPid: async () => {
+        trackedPid = null;
+      },
+      platform: "win32",
+    };
+
+    await writeFile(
+      windowsTaskXmlFilePath(spec),
+      renderWindowsTaskXml({
+        description: spec.description,
+        launcherScript: windowsTaskLauncherFilePath(spec),
+        dataDir,
+        autostart: true,
+      }),
+      "utf8",
+    );
+
+    const execProcessQuery = async (cmd: string, args: string[]) => {
+      if (args.join(" ").includes("Get-CimInstance")) {
+        throw new Error("CIM timed out");
+      }
+      if (cmd === "tasklist.exe") {
+        const rows = ['"System","4","Services","0","120 K"'];
+        if (pidAlive) {
+          rows.push(`"node.exe","${trackedPid ?? 4200}","Console","1","45,000 K"`);
+        }
+        return { stdout: `${rows.join("\r\n")}\r\n`, stderr: "" };
+      }
+      throw new Error(`Unexpected query: ${cmd}`);
+    };
+
+    // Case 1: Ending our own Running task stops PID 4200 -> restart succeeds without taskkill
+    const res = await restartManagedProcess(spec, {
+      waitReady: async () => trackedPid === 9101,
+      windowsTaskDeps: {
+        execSchtasks: async (args) => {
+          schtasksCalls.push(args);
+          if (args[0] === "/Query") {
+            return {
+              stdout: taskRunning ? "Status: Running\r\n" : "Status: Ready\r\n",
+              stderr: "",
+            };
+          }
+          if (args[0] === "/End") {
+            taskRunning = false;
+            pidAlive = false;
+            return { stdout: "SUCCESS", stderr: "" };
+          }
+          if (args[0] === "/Run") {
+            nextPid += 1;
+            trackedPid = nextPid;
+            taskRunning = true;
+            pidAlive = true;
+            return { stdout: "SUCCESS", stderr: "" };
+          }
+          return { stdout: "SUCCESS", stderr: "" };
+        },
+        execProcessQuery,
+        probeLiveness: (pid) => (pidAlive && pid === trackedPid ? "alive" : "dead"),
+        probeControlStatus: async () => null,
+        sleep: async (ms) => {
+          fakeNow += ms;
+        },
+        now: () => fakeNow,
+        terminatePid: async (pid) => {
+          terminated.push(pid);
+        },
+      },
+    });
+
+    expect(res.ready).toBe(true);
+    expect(res.pid).toBe(9101);
+    expect(terminated).toEqual([]);
+    expect(schtasksCalls.some((a) => a[0] === "/End" && a[2] === "Vael-vael-node")).toBe(true);
+
+    // Case 2: Ending our Running task does NOT stop PID 4300 (unrelated/escaped node.exe) ->
+    // still refuses to terminate PID 4300 and throws conservative ownership error
+    trackedPid = 4300;
+    taskRunning = true;
+    pidAlive = true;
+    await expect(
+      restartManagedProcess(spec, {
+        windowsTaskDeps: {
+          execSchtasks: async (args) => {
+            if (args[0] === "/Query") {
+              return {
+                stdout: taskRunning ? "Status: Running\r\n" : "Status: Ready\r\n",
+                stderr: "",
+              };
+            }
+            if (args[0] === "/End") {
+              taskRunning = false;
+              // PID 4300 survives ending the task
+              return { stdout: "SUCCESS", stderr: "" };
+            }
+            return { stdout: "SUCCESS", stderr: "" };
+          },
+          execProcessQuery,
+          probeLiveness: () => "alive",
+          probeControlStatus: async () => null,
+          sleep: async (ms) => {
+            fakeNow += ms;
+          },
+          now: () => fakeNow,
+          terminatePid: async (pid) => {
+            terminated.push(pid);
+          },
+        },
+      }),
+    ).rejects.toThrow(/Unable to verify ownership of existing node process \(pid=4300\)/);
+    expect(terminated).toEqual([]);
+  });
+
+  it("verifies ownership via loopback HTTP health probe when CIM and IPC are unavailable, and surfaces elevation hint on EPERM", async () => {
+    const dataDir = path.join(tmpRoot, "win-health-and-elevation");
+    await mkdir(dataDir, { recursive: true });
+
+    let trackedPid: number | null = 4400;
+    let alivePids = new Set<number>([4400]);
+    const terminated: number[] = [];
+    let fakeNow = 0;
+
+    const spec: ManagedServiceSpec = {
+      kind: "node",
+      description: "Vael Node",
+      systemdUnit: "vael-node.service",
+      launchdLabel: "io.vael.node",
+      windowsTaskName: "Vael-vael-node",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript: "C:\\pnpm\\vael@0.1.0-beta.9\\dist\\node.js",
+      logPath: path.join(dataDir, "vael-node.log"),
+      readPid: async () => trackedPid,
+      clearPid: async () => {
+        trackedPid = null;
+      },
+      platform: "win32",
+    };
+
+    await writeFile(
+      windowsTaskXmlFilePath(spec),
+      renderWindowsTaskXml({
+        description: spec.description,
+        launcherScript: windowsTaskLauncherFilePath(spec),
+        dataDir,
+        autostart: true,
+      }),
+      "utf8",
+    );
+
+    // UTF-8 BOM-prefixed JSON from PowerShell is parsed cleanly
+    expect(
+      parseWindowsProcessListJsonStrict(
+        `\uFEFF${JSON.stringify([{ ProcessId: 4400, Name: "node.exe", CommandLine: null }])}`,
+      ),
+    ).toEqual([{ pid: 4400, name: "node.exe", commandLine: null }]);
+
+    // Case 1: CIM returns CommandLine=null and IPC is unreachable, but strict HTTP health confirms PID 4400
+    const res = await restartManagedProcess(spec, {
+      waitReady: async () => trackedPid === 9200,
+      windowsTaskDeps: {
+        execSchtasks: async (args) => {
+          if (args[0] === "/Query") return { stdout: "Status: Ready\r\n", stderr: "" };
+          if (args[0] === "/Run") {
+            trackedPid = 9200;
+            alivePids.add(9200);
+          }
+          return { stdout: "SUCCESS", stderr: "" };
+        },
+        execProcessQuery: async (_cmd, args) => {
+          expect(args.join(" ")).toContain("Get-WmiObject");
+          return {
+            stdout: JSON.stringify(
+              Array.from(alivePids).map((pid) => ({
+                ProcessId: pid,
+                Name: "node.exe",
+                CommandLine: null,
+              })),
+            ),
+            stderr: "",
+          };
+        },
+        probeLiveness: (pid) => (alivePids.has(pid) ? "alive" : "dead"),
+        probeControlStatus: async () => null,
+        probeHealthPid: async () =>
+          alivePids.has(4400) ? { pid: 4400, appVersion: "0.2.0", strictIdentity: true } : null,
+        stopGracefully: async () => false,
+        terminatePid: async (pid) => {
+          terminated.push(pid);
+          alivePids.delete(pid);
+        },
+        sleep: async (ms) => {
+          fakeNow += ms;
+        },
+        now: () => fakeNow,
+      },
+    });
+
+    expect(res.ready).toBe(true);
+    expect(res.pid).toBe(9200);
+    expect(terminated).toEqual([4400]);
+
+    // Case 2: Non-strict health PID mismatch is ignored, and EPERM + CommandLine=null surfaces Administrator hint
+    trackedPid = 4500;
+    alivePids = new Set([4500]);
+    await expect(
+      restartManagedProcess(spec, {
+        windowsTaskDeps: {
+          execSchtasks: async () => ({ stdout: "Status: Ready\r\n", stderr: "" }),
+          execProcessQuery: async () => ({
+            stdout: JSON.stringify([{ ProcessId: 4500, Name: "node.exe", CommandLine: null }]),
+            stderr: "",
+          }),
+          probeLiveness: () => "permission_denied",
+          probeControlStatus: async () => null,
+          probeHealthPid: async () => ({ pid: 9999, strictIdentity: false }),
+          stopGracefully: async () => false,
+          sleep: async (ms) => {
+            fakeNow += ms;
+          },
+          now: () => fakeNow,
+        },
+      }),
+    ).rejects.toThrow(
+      /Unable to verify ownership of existing node process \(pid=4500\)[\s\S]*Administrator/i,
+    );
+  });
+
+  it("restarts an elevated Windows process without admin privileges via authenticated loopback TCP IPC and falls back to detached when schtasks denies access", async () => {
+    const dataDir = path.join(tmpRoot, "win-zero-admin-tcp-fallback");
+    await mkdir(dataDir, { recursive: true });
+
+    let trackedPid: number | null = 4600;
+    let elevatedAlive = true;
+    let detachedSpawned = false;
+    const terminated: number[] = [];
+    let fakeNow = 0;
+
+    const spec: ManagedServiceSpec = {
+      kind: "node",
+      description: "Vael Node",
+      systemdUnit: "vael-node.service",
+      launchdLabel: "io.vael.node",
+      windowsTaskName: "Vael-vael-node",
+      defaultDataDir: dataDir,
+      dataDir,
+      entryScript: "C:\\pnpm\\vael@0.2.0\\dist\\node.js",
+      logPath: path.join(dataDir, "vael-node.log"),
+      readPid: async () => trackedPid,
+      clearPid: async () => {
+        trackedPid = null;
+      },
+      platform: "win32",
+    };
+
+    await writeFile(
+      windowsTaskXmlFilePath(spec),
+      renderWindowsTaskXml({
+        description: spec.description,
+        launcherScript: windowsTaskLauncherFilePath(spec),
+        dataDir,
+        autostart: true,
+      }),
+      "utf8",
+    );
+
+    const ipc = await startLocalControlServer({
+      kind: "node",
+      dataDir,
+      platform: "win32",
+      handlers: {
+        status: () => ({
+          kind: "node",
+          pid: 4600,
+          mode: "join",
+          appVersion: "0.1.9",
+        }),
+        shutdown: () => {
+          elevatedAlive = false;
+          void ipc.close();
+        },
+      },
+    });
+
+    try {
+      // Simulate non-elevated shell talking to an elevated process + admin-owned scheduled task:
+      // - kill(0) returns EPERM while alive, ESRCH once it self-exits
+      // - CIM returns CommandLine: null
+      // - schtasks /Query, /End, /Create, /Run all fail with Access is denied
+      const res = await restartManagedProcess(spec, {
+        waitReady: async () => trackedPid === 9300,
+        windowsTaskDeps: {
+          execSchtasks: async () => {
+            throw new Error("ERROR: Access is denied.");
+          },
+          execProcessQuery: async () => ({
+            stdout: JSON.stringify(
+              elevatedAlive ? [{ ProcessId: 4600, Name: "node.exe", CommandLine: null }] : [],
+            ),
+            stderr: "",
+          }),
+          probeLiveness: (pid) => {
+            if (pid === 4600) return elevatedAlive ? "permission_denied" : "dead";
+            if (pid === 9300) return "alive";
+            return "dead";
+          },
+          terminatePid: async (pid) => {
+            terminated.push(pid);
+          },
+          startDetachedFallback: async () => {
+            detachedSpawned = true;
+            trackedPid = 9300;
+            return { pid: 9300 };
+          },
+          sleep: async (ms) => {
+            fakeNow += ms;
+          },
+          now: () => fakeNow,
+        },
+      });
+
+      expect(res.ready).toBe(true);
+      expect(res.pid).toBe(9300);
+      expect(res.autostart).toBe(false);
+      expect(res.lingerWarning).toMatch(/detached background process/i);
+      expect(elevatedAlive).toBe(false);
+      expect(detachedSpawned).toBe(true);
+      expect(terminated).toEqual([]);
+    } finally {
+      await ipc.close();
+    }
+
+    // Subcase 2: schtasks /Create is denied on an existing admin-owned task, but /Run succeeds
+    // and launches the updated launcher.js without needing detached fallback
+    let ranExistingTask = false;
+    trackedPid = null;
+    const resExistingRun = await startManagedProcess(spec, {
+      autostart: true,
+      waitReady: async () => trackedPid === 9301,
+      windowsTaskDeps: {
+        execSchtasks: async (args) => {
+          if (args[0] === "/Create") throw new Error("ERROR: Access is denied.");
+          if (args[0] === "/Run") {
+            ranExistingTask = true;
+            trackedPid = 9301;
+            return { stdout: "SUCCESS", stderr: "" };
+          }
+          if (args[0] === "/Query") return { stdout: "Status: Ready\r\n", stderr: "" };
+          return { stdout: "", stderr: "" };
+        },
+        execProcessQuery: async () => ({ stdout: "[]", stderr: "" }),
+        probeLiveness: (pid) => (pid === 9301 ? "alive" : "dead"),
+        probeControlStatus: async () => null,
+        startDetachedFallback: async () => {
+          throw new Error("Should not fall back to detached when /Run succeeded");
+        },
+        sleep: async (ms) => {
+          fakeNow += ms;
+        },
+        now: () => fakeNow,
+      },
+    });
+
+    expect(ranExistingTask).toBe(true);
+    expect(resExistingRun.ready).toBe(true);
+    expect(resExistingRun.pid).toBe(9301);
+    expect(resExistingRun.lingerWarning).toMatch(/launched the existing task/i);
+  });
+
+  it("stopDetachedProcess falls back to Local Control IPC when PID file is missing", async () => {
+    const dataDir = path.join(tmpRoot, "detached-missing-pid-ipc");
+    await mkdir(dataDir, { recursive: true });
+
+    let shutdownCalled = false;
+    let clearPidCalled = false;
+    const ipc = await startLocalControlServer({
+      kind: "node",
+      dataDir,
+      platform: "win32",
+      handlers: {
+        status: () => ({
+          kind: "node",
+          pid: 999_999,
+          mode: "join",
+        }),
+        shutdown: () => {
+          shutdownCalled = true;
+          void ipc.close();
+        },
+      },
+    });
+
+    try {
+      const spec: ManagedServiceSpec = {
+        kind: "node",
+        description: "Vael Node",
+        systemdUnit: "vael-node.service",
+        launchdLabel: "io.vael.node",
+        defaultDataDir: path.join(tmpRoot, "other-default"),
+        dataDir,
+        entryScript: "C:\\pnpm\\vael\\dist\\node.js",
+        logPath: path.join(dataDir, "vael-node.log"),
+        readPid: async () => null,
+        clearPid: async () => {
+          clearPidCalled = true;
+        },
+        platform: "win32",
+      };
+
+      const res = await stopManagedProcess(spec);
+      expect(res.stopped).toBe(true);
+      expect(res.backend).toBe("detached");
+      expect(shutdownCalled).toBe(true);
+      expect(clearPidCalled).toBe(true);
+    } finally {
+      await ipc.close();
+    }
+  });
 });

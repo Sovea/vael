@@ -21,6 +21,7 @@ import {
   type WindowsProcessSnapshot,
   type WindowsTaskDeps,
 } from "../types.js";
+import { spawnDetachedManagedService } from "./detached.js";
 
 function escapeXml(value: string): string {
   return value
@@ -210,8 +211,21 @@ export function renderWindowsTaskXml(options: {
   ].join("\r\n");
 }
 
+function resolveWindowsSystemBin(
+  relativePath: string,
+  fallback: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const systemRoot = env.SystemRoot?.trim() || env.WINDIR?.trim() || "C:\\Windows";
+  const candidate = `${systemRoot.replace(/[\\/]+$/, "")}\\${relativePath}`;
+  return existsSync(candidate) ? candidate : fallback;
+}
+
 function defaultExecSchtasks(args: string[]): Promise<{ stdout: string; stderr: string }> {
-  return execManaged("schtasks.exe", args, { platform: "win32", timeout: 15_000 });
+  return execManaged(resolveWindowsSystemBin("System32\\schtasks.exe", "schtasks.exe"), args, {
+    platform: "win32",
+    timeout: 15_000,
+  });
 }
 
 async function readTaskXmlAutostart(xmlPath: string): Promise<boolean> {
@@ -248,13 +262,24 @@ export function parseWindowsTaskStateOutput(stdout: string): WindowsTaskQuerySta
   return "unknown";
 }
 
+function resolveDefaultProcessQueryCommand(command: string): string {
+  const lower = command.trim().toLowerCase();
+  if (lower === "powershell.exe") {
+    return resolveWindowsSystemBin("System32\\WindowsPowerShell\\v1.0\\powershell.exe", command);
+  }
+  if (lower === "tasklist.exe") {
+    return resolveWindowsSystemBin("System32\\tasklist.exe", command);
+  }
+  return command;
+}
+
 function defaultExecProcessQuery(
   command: string,
   args: string[],
 ): Promise<{ stdout: string; stderr: string }> {
-  return execManaged(command, args, {
+  return execManaged(resolveDefaultProcessQueryCommand(command), args, {
     platform: "win32",
-    timeout: 5_000,
+    timeout: 15_000,
     maxBuffer: 2 * 1024 * 1024,
   });
 }
@@ -397,7 +422,7 @@ function extractDataDirArg(commandLine: string): string | null {
  * Skips PID 0 (Windows System Idle Process) without invalidating the snapshot.
  */
 export function parseWindowsProcessListJsonStrict(stdout: string): WindowsProcessInfo[] | null {
-  const trimmed = stdout.trim();
+  const trimmed = stdout.replace(/^\uFEFF/, "").trim();
   if (!trimmed) return [];
   let parsed: unknown;
   try {
@@ -526,7 +551,11 @@ export async function listWindowsProcesses(
     new Set(pidsOfInterest.filter((pid) => Number.isInteger(pid) && pid > 0)),
   ).map((pid) => `ProcessId=${pid}`);
   const filter = ["Name='node.exe'", "Name='wscript.exe'", ...extraPidFilters].join(" OR ");
-  const cimScript = `$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; $procs = @(Get-CimInstance Win32_Process -Filter "${filter}" -ErrorAction Stop | Select-Object ProcessId,Name,CommandLine); $procs | ConvertTo-Json -Compress`;
+  const cimScript =
+    `$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; ` +
+    `$procs = try { @(Get-CimInstance Win32_Process -Filter "${filter}" -ErrorAction Stop | Select-Object ProcessId,Name,CommandLine) } ` +
+    `catch { @(Get-WmiObject Win32_Process -Filter "${filter}" -ErrorAction Stop | Select-Object ProcessId,Name,CommandLine) }; ` +
+    `$procs | ConvertTo-Json -Compress`;
 
   // Tier 1: CIM (full CommandLine visibility for strict ownership matching)
   try {
@@ -588,7 +617,7 @@ async function defaultProbeControlStatus(
   spec: ManagedServiceSpec,
 ): Promise<{ pid: number; appVersion?: string | null } | null> {
   const res = await sendLocalControlCommand(spec.kind, spec.dataDir, "status", {
-    timeoutMs: 1_500,
+    timeoutMs: 2_500,
     platform: spec.platform ?? process.platform,
   });
   if (!res.reachable || !res.response.ok || !res.response.data) return null;
@@ -613,6 +642,8 @@ interface ReconciledWindowsPids {
   managedPids: number[];
   /** Live PID reported directly by `spec`'s own Local Control IPC pipe. */
   ipcPid: number | null;
+  /** Live PID verified via `spec`'s own loopback HTTP `/health` endpoint when IPC was unavailable. */
+  healthPid: number | null;
   /** Raw PID read from `<kind>.pid`, if any. */
   trackedPid: number | null;
   /** True when `<kind>.pid` exists but is confirmed dead, absent, or reused by another process. */
@@ -692,7 +723,29 @@ async function reconcileManagedWindowsPids(
     // Ignore IPC probe errors
   }
 
-  const pidsOfInterest = [trackedPid, ipcPid].filter(
+  let healthPid: number | null = null;
+  if (ipcPid === null) {
+    const probeHealth = deps?.probeHealthPid ?? spec.probeHealthPid;
+    if (probeHealth) {
+      try {
+        const healthStatus = await probeHealth();
+        if (
+          healthStatus &&
+          healthStatus.pid !== process.pid &&
+          probeLiveness(healthStatus.pid) !== "dead" &&
+          (healthStatus.strictIdentity === true ||
+            (trackedPid !== null && healthStatus.pid === trackedPid))
+        ) {
+          healthPid = healthStatus.pid;
+          managedSet.add(healthStatus.pid);
+        }
+      } catch {
+        // Ignore HTTP health probe errors
+      }
+    }
+  }
+
+  const pidsOfInterest = [trackedPid, ipcPid, healthPid].filter(
     (pid): pid is number => typeof pid === "number" && Number.isInteger(pid) && pid > 0,
   );
   const snapshot = await fetchProcessSnapshot(spec, pidsOfInterest, deps);
@@ -755,6 +808,7 @@ async function reconcileManagedWindowsPids(
   return {
     managedPids: Array.from(managedSet),
     ipcPid,
+    healthPid,
     trackedPid,
     staleTrackedPid,
     unverifiedExistingPids: Array.from(unverifiedExistingSet),
@@ -862,29 +916,71 @@ async function stopWindowsTaskProcess(
         now,
       }));
 
-  const initial = await reconcileManagedWindowsPids(spec, deps);
+  const probeLiveness = resolveLivenessProbe(deps);
+  let initial = await reconcileManagedWindowsPids(spec, deps);
+  let initialTaskState = await queryWindowsTaskState(taskName, deps);
+
+  // If the tracked PID matches a managed executable name (node.exe / wscript.exe) or returned EPERM
+  // while CIM/IPC/health verification was unavailable, check whether our own Windows Scheduled Task
+  // is currently Running. Ending our named task via `schtasks /End` only terminates processes owned
+  // by that task (never unrelated processes); if the tracked PID exits as a result, it was ours and
+  // is now cleanly stopped.
+  let endedUnverifiedTask = false;
+  if (
+    initial.managedPids.length === 0 &&
+    (initial.unverifiedExistingPids.length > 0 ||
+      initial.unverifiedPermissionDeniedPids.length > 0) &&
+    initialTaskState.exists &&
+    initialTaskState.running
+  ) {
+    try {
+      await execSchtasks(["/End", "/TN", taskName]);
+      endedUnverifiedTask = true;
+      const unverifiedPids = [
+        ...initial.unverifiedExistingPids,
+        ...initial.unverifiedPermissionDeniedPids,
+      ];
+      const endDeadline = now() + 2_500;
+      while (now() < endDeadline) {
+        const postEndTask = await queryWindowsTaskState(taskName, deps);
+        const allDead = unverifiedPids.every((pid) => probeLiveness(pid) === "dead");
+        if (!postEndTask.running && allDead) break;
+        await sleep(100);
+      }
+      initial = await reconcileManagedWindowsPids(spec, deps);
+      initialTaskState = await queryWindowsTaskState(taskName, deps);
+    } catch {
+      // Failed to end task (e.g. access denied / elevated task) — fall through to conservative error
+    }
+  }
+
   if (initial.unverifiedExistingPids.length > 0 && initial.managedPids.length === 0) {
+    const anyPermissionDenied = initial.unverifiedExistingPids.some(
+      (pid) => probeLiveness(pid) === "permission_denied",
+    );
+    const remediation = anyPermissionDenied
+      ? "Access was denied inspecting the process — it may be running with elevated (Administrator) privileges. Re-run from an elevated terminal (Run as Administrator) or stop the process manually and retry."
+      : "Verify or stop the process manually and retry.";
     throw new Error(
-      `Unable to verify ownership of existing ${spec.kind} process (pid=${initial.unverifiedExistingPids.join(", ")}): process exists with a matching executable name, but command-line inspection (CIM) and Local Control IPC verification are unavailable. Verify or stop the process manually and retry.`,
+      `Unable to verify ownership of existing ${spec.kind} process (pid=${initial.unverifiedExistingPids.join(", ")}): process exists with a matching executable name, but command-line inspection (CIM) and Local Control IPC verification are unavailable. ${remediation}`,
     );
   }
   if (initial.unverifiedPermissionDeniedPids.length > 0 && initial.managedPids.length === 0) {
     throw new Error(
-      `Unable to verify whether existing ${spec.kind} process (pid=${initial.unverifiedPermissionDeniedPids.join(", ")}) is still running (received EPERM and process identity could not be confirmed because Windows process enumeration via CIM, tasklist.exe, and .NET System.Diagnostics.Process was unavailable). Verify the process manually or remove the stale PID file and retry.`,
+      `Unable to verify whether existing ${spec.kind} process (pid=${initial.unverifiedPermissionDeniedPids.join(", ")}) is still running (received EPERM and process identity could not be confirmed because Windows process enumeration via CIM, tasklist.exe, and .NET System.Diagnostics.Process was unavailable). The process may be running with elevated (Administrator) privileges — re-run from an elevated terminal, verify the process manually, or remove the stale PID file and retry.`,
     );
   }
 
   const trackedPids = new Set<number>(initial.managedPids);
-  let stopped = false;
+  let stopped = endedUnverifiedTask;
 
   // If the PID file was confirmed stale (absent or reused) and no managed process or task is live,
   // clean up the stale PID file immediately without attempting to kill unrelated PIDs.
-  const initialTaskState = await queryWindowsTaskState(taskName, deps);
   if (trackedPids.size === 0 && !initialTaskState.running) {
-    if (initial.staleTrackedPid || initial.trackedPid !== null) {
+    if (stopped || initial.staleTrackedPid || initial.trackedPid !== null) {
       await spec.clearPid();
     }
-    return false;
+    return stopped;
   }
 
   // 1. Prefer graceful shutdown over Local Control IPC so the process exits cleanly with code 0
@@ -945,7 +1041,7 @@ async function stopWindowsTaskProcess(
   }
   if (waitRes.unverifiedPermissionDenied.length > 0) {
     throw new Error(
-      `Unable to confirm termination of ${spec.kind} process (pid=${waitRes.unverifiedPermissionDenied.join(", ")}) due to EPERM without process-table verification. Verify the process manually and retry.`,
+      `Unable to confirm termination of ${spec.kind} process (pid=${waitRes.unverifiedPermissionDenied.join(", ")}) due to EPERM without process-table verification (the process may be running with elevated Administrator privileges). Re-run from an elevated terminal or verify the process manually and retry.`,
     );
   }
 
@@ -1015,38 +1111,80 @@ export const windowsTaskBackend: ServiceBackend = {
       await writeFile(xmlPath, encodeWindowsTaskXml(xmlContent));
     };
 
+    const startDetached =
+      wdeps?.startDetachedFallback ??
+      (async (targetSpec: ManagedServiceSpec) => ({
+        pid: await spawnDetachedManagedService(targetSpec),
+      }));
+
     await writeXml(effectiveAutostart);
+    let taskCreated = false;
     try {
       await execSchtasks(["/Create", "/TN", taskName, "/XML", xmlPath, "/F"]);
-    } catch (firstErr) {
-      if (!effectiveAutostart) {
-        throw firstErr;
-      }
-      // On some Windows 10/11 non-elevated shells, Task Scheduler blocks LogonTrigger
-      // creation with "Access is denied" (often localized in OEM code page). Retry as an
-      // on-demand scheduled task so the service still runs under Task Scheduler supervision.
-      await writeXml(false);
-      try {
-        await execSchtasks(["/Create", "/TN", taskName, "/XML", xmlPath, "/F"]);
-        effectiveAutostart = false;
-        lingerWarning =
-          "Windows Task Scheduler denied creating a logon trigger without administrator privileges; started without auto-start on logon. Re-run from an elevated terminal (Run as Administrator) to enable auto-start.";
-      } catch {
-        throw firstErr;
+      taskCreated = true;
+    } catch {
+      if (effectiveAutostart) {
+        // On Windows 10/11 non-elevated shells, Task Scheduler blocks LogonTrigger creation
+        // with "Access is denied" (often localized in OEM code page). Retry as an on-demand
+        // scheduled task so the service still runs under Task Scheduler supervision.
+        await writeXml(false);
+        try {
+          await execSchtasks(["/Create", "/TN", taskName, "/XML", xmlPath, "/F"]);
+          taskCreated = true;
+          effectiveAutostart = false;
+          lingerWarning =
+            "Windows Task Scheduler requires administrator privileges for logon auto-start; started without auto-start on logon (normal start/stop/restart/update work without elevation; only logon auto-start requires Run as Administrator).";
+        } catch {
+          taskCreated = false;
+        }
       }
     }
 
-    await execSchtasks(["/Run", "/TN", taskName]);
+    if (taskCreated) {
+      try {
+        await execSchtasks(["/Run", "/TN", taskName]);
+        const pid =
+          (await spec.readPid()) ??
+          (await (wdeps?.probeControlStatus ?? defaultProbeControlStatus)(spec))?.pid ??
+          null;
+        return {
+          pid,
+          autostart: effectiveAutostart,
+          serviceFilePath: xmlPath,
+          lingerWarning,
+        };
+      } catch {
+        // Fall through to detached hidden background process below
+      }
+    } else {
+      // Task registration was denied (e.g. overwriting an existing admin-owned task or GPO
+      // restriction). Because launcher.js was already updated on disk, try launching the
+      // existing task first before falling back to an unprivileged detached process.
+      try {
+        await execSchtasks(["/Run", "/TN", taskName]);
+        const pid =
+          (await spec.readPid()) ??
+          (await (wdeps?.probeControlStatus ?? defaultProbeControlStatus)(spec))?.pid ??
+          null;
+        return {
+          pid,
+          autostart: effectiveAutostart,
+          serviceFilePath: xmlPath,
+          lingerWarning:
+            "Windows Task Scheduler denied updating the scheduled task without administrator privileges; launched the existing task with the updated launcher script.",
+        };
+      } catch {
+        // Fall through to detached hidden background process below
+      }
+    }
 
-    const pid =
-      (await spec.readPid()) ??
-      (await (wdeps?.probeControlStatus ?? defaultProbeControlStatus)(spec))?.pid ??
-      null;
+    const detachedOutcome = await startDetached(spec);
     return {
-      pid,
-      autostart: effectiveAutostart,
-      serviceFilePath: xmlPath,
-      lingerWarning,
+      pid: detachedOutcome.pid,
+      autostart: false,
+      serviceFilePath: existsSync(xmlPath) ? xmlPath : null,
+      lingerWarning:
+        "Windows Task Scheduler denied access without administrator privileges; started as a hidden detached background process without auto-start on logon.",
     };
   },
 
@@ -1112,7 +1250,7 @@ export const windowsTaskBackend: ServiceBackend = {
 
     const unverifiedPid =
       reconciled.unverifiedExistingPids[0] ?? reconciled.unverifiedPermissionDeniedPids[0] ?? null;
-    const livePid = reconciled.ipcPid ?? reconciled.managedPids[0] ?? null;
+    const livePid = reconciled.ipcPid ?? reconciled.healthPid ?? reconciled.managedPids[0] ?? null;
     const running = livePid !== null || query.running;
     const effectivePid = livePid ?? (query.running ? unverifiedPid : null);
 

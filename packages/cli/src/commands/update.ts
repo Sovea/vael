@@ -471,12 +471,20 @@ export function registerUpdateCommands(program: Command, ctx: CliCommandContext)
             });
           }
           if (daemonSnap.running) {
-            await stopManagedProcess(daemonSpec).catch(() => {});
-            stoppedDaemonBeforeInstall = true;
+            try {
+              const res = await stopManagedProcess(daemonSpec);
+              stoppedDaemonBeforeInstall = res.stopped;
+            } catch {
+              // Best-effort pre-install stop; post-upgrade restart via newly installed CLI will retry
+            }
           }
           if (nodeSnap.running) {
-            await stopManagedProcess(nodeSpec).catch(() => {});
-            stoppedNodeBeforeInstall = true;
+            try {
+              const res = await stopManagedProcess(nodeSpec);
+              stoppedNodeBeforeInstall = res.stopped;
+            } catch {
+              // Best-effort pre-install stop; post-upgrade restart via newly installed CLI will retry
+            }
           }
         }
 

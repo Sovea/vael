@@ -189,9 +189,14 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info({ signal, exitCode }, `Shutting down ${BRAND.daemonBin}`);
+    const forceExitTimer = setTimeout(() => {
+      void removeDaemonPidFile(cli.dataDir, process.pid).finally(() => process.exit(exitCode));
+    }, 5_000);
+    forceExitTimer.unref();
+    await server.stop().catch(() => {});
     await controlIpc?.close().catch(() => {});
-    await server.stop();
     await removeDaemonPidFile(cli.dataDir, process.pid);
+    clearTimeout(forceExitTimer);
     process.exit(exitCode);
   };
 
