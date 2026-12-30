@@ -60,27 +60,29 @@ jobs:
           pnpm i18n:check
           pnpm lint
 
-      - name: Build and typecheck
-        run: |
-          pnpm build
-          if [ "${{ runner.os }}" = "Linux" ]; then pnpm typecheck; fi
-        shell: bash
+      - name: Build
+        run: pnpm build
 
-      - name: Run full test suite
-        shell: bash
-        run: |
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            pnpm vitest run --maxWorkers=3
-          else
-            pnpm test
-          fi
+      - name: Typecheck
+        if: runner.os == 'Linux'
+        run: pnpm typecheck
 
-      - name: Stage and verify npm package
-        shell: bash
+      - name: Run full test suite (Unix)
+        if: runner.os != 'Windows'
+        run: pnpm test
+
+      - name: Run full test suite (Windows)
+        if: runner.os == 'Windows'
+        run: pnpm vitest run --maxWorkers=3
+
+      - name: Stage and verify npm package (Linux E2E smoke)
+        if: runner.os == 'Linux'
         run: |
           pnpm pack:npm
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            node scripts/check-npm-package.mjs --smoke --expect-name "@sovea/vael"
-          else
-            node scripts/check-npm-package.mjs --expect-name "@sovea/vael"
-          fi
+          node scripts/check-npm-package.mjs --smoke --expect-name "@sovea/vael"
+
+      - name: Stage and verify npm package manifest
+        if: runner.os != 'Linux'
+        run: |
+          pnpm pack:npm
+          node scripts/check-npm-package.mjs --expect-name "@sovea/vael"
