@@ -392,7 +392,7 @@ export class VaelControlPlane {
     }
   }
 
-  stop(): void {
+  private clearBackgroundTimers(): void {
     if (this.outboxTimer) {
       clearInterval(this.outboxTimer);
       this.outboxTimer = null;
@@ -401,8 +401,25 @@ export class VaelControlPlane {
       clearInterval(this.dbMaintenanceTimer);
       this.dbMaintenanceTimer = null;
     }
+  }
+
+  stop(): void {
+    this.clearBackgroundTimers();
     this.services.titles.dispose();
-    this.services.nodes.dispose();
+    void this.services.nodes.dispose().catch(() => {});
+    this.services.runRecovery.dispose();
+    this.services.runs.dispose();
+    this.ctx.dbHandle.close();
+  }
+
+  /**
+   * Gracefully shuts down the control plane and waits for local/remote node executors
+   * (including warm ACP interactive & utility child process pools) to exit before closing SQLite.
+   */
+  async stopAsync(): Promise<void> {
+    this.clearBackgroundTimers();
+    this.services.titles.dispose();
+    await this.services.nodes.dispose();
     this.services.runRecovery.dispose();
     this.services.runs.dispose();
     this.ctx.dbHandle.close();

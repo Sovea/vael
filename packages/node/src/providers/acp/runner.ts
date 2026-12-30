@@ -655,7 +655,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
   private readonly activeAuthFlows = new Map<string, ActiveAuthFlow>();
   private readonly utilityPool = new Map<string, PooledUtilityConnection>();
   private readonly utilityLock = new KeyedAsyncLock();
+  private readonly activeUtilityCalls = new Set<Promise<unknown>>();
+  private readonly pendingUtilityDisposals = new Set<Promise<void>>();
   private readonly interactivePool = new Map<string, PooledInteractiveSession>();
+  private readonly pendingInteractiveDisposals = new Set<Promise<void>>();
   private readonly taskSessionGeneration = new Map<string, number>();
 
   constructor(registry: AcpRegistryManager, options?: AcpAgentAdapterOptions) {
@@ -748,7 +751,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     }
   }
 
-  private async disposeInteractiveEntry(entry: PooledInteractiveSession): Promise<void> {
+  private disposeInteractiveEntry(entry: PooledInteractiveSession): Promise<void> {
     if (entry.idleTimer) {
       clearTimeout(entry.idleTimer);
       entry.idleTimer = null;
@@ -756,7 +759,14 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     this.untrackParkedExit(entry);
     entry.turnSlot.current = null;
     this.removeDynamicTokenFile(entry.tokenFilePath);
-    await entry.acp.dispose(2_000).catch(() => {});
+    const disposal = entry.acp
+      .dispose(2_000)
+      .catch(() => {})
+      .finally(() => {
+        this.pendingInteractiveDisposals.delete(disposal);
+      });
+    this.pendingInteractiveDisposals.add(disposal);
+    return disposal;
   }
 
   private async evictInteractivePoolKey(poolKey: string): Promise<void> {
@@ -843,10 +853,13 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     await Promise.all(matchingKeys.map((key) => this.evictInteractivePoolKey(key)));
   }
 
-  /** Tears down all parked interactive warm ACP sessions. */
+  /** Tears down all parked interactive warm ACP sessions and awaits in-flight disposals. */
   async disposeInteractivePool(): Promise<void> {
     const keys = [...this.interactivePool.keys()];
     await Promise.all(keys.map((key) => this.evictInteractivePoolKey(key)));
+    if (this.pendingInteractiveDisposals.size > 0) {
+      await Promise.allSettled([...this.pendingInteractiveDisposals]);
+    }
   }
 
   /** Tears down all warm ACP pools (interactive + utility). Called on node drain or shutdown. */
@@ -2484,9 +2497,9 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     return hash.digest("hex");
   }
 
-  private async evictUtilityConnection(poolKey: string): Promise<void> {
+  private evictUtilityConnection(poolKey: string): Promise<void> {
     const entry = this.utilityPool.get(poolKey);
-    if (!entry) return;
+    if (!entry) return Promise.resolve();
     this.utilityPool.delete(poolKey);
     if (entry.idleTimer) {
       clearTimeout(entry.idleTimer);
@@ -2494,7 +2507,14 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     }
     entry.activeSessionId = null;
     entry.onUpdate = null;
-    await entry.acp.dispose(1_500).catch(() => {});
+    const disposal = entry.acp
+      .dispose(1_500)
+      .catch(() => {})
+      .finally(() => {
+        this.pendingUtilityDisposals.delete(disposal);
+      });
+    this.pendingUtilityDisposals.add(disposal);
+    return disposal;
   }
 
   private async closeUtilitySession(acp: AcpConnection, sessionId: string): Promise<void> {
@@ -2600,7 +2620,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     const maxOutputChars = Math.max(64, input.maxOutputChars ?? DEFAULT_UTILITY_MAX_OUTPUT_CHARS);
     const effectiveModel = input.model?.trim() || "default";
 
-    return this.utilityLock.withLock(poolKey, async () => {
+    const callPromise = this.utilityLock.withLock(poolKey, async () => {
       if (options?.signal?.aborted) {
         throw new VaelError("INTERNAL_ERROR", "Utility completion aborted");
       }
@@ -2774,11 +2794,39 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         }
       }
     });
+    const tracked = callPromise.then(
+      () => {
+        this.activeUtilityCalls.delete(tracked);
+      },
+      () => {
+        this.activeUtilityCalls.delete(tracked);
+      },
+    );
+    this.activeUtilityCalls.add(tracked);
+    return callPromise;
   }
 
-  /** Tears down all warm utility ACP child processes (called on node shutdown). */
+  /**
+   * Tears down all warm utility ACP child processes and waits for any in-flight utility calls
+   * or evictions to finish releasing process handles (critical for Windows temp dir cleanup).
+   */
   async disposeUtilityPool(): Promise<void> {
     const keys = [...this.utilityPool.keys()];
     await Promise.all(keys.map((key) => this.evictUtilityConnection(key)));
+    if (this.activeUtilityCalls.size > 0 || this.pendingUtilityDisposals.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        Promise.allSettled([...this.activeUtilityCalls, ...this.pendingUtilityDisposals]),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 3_000);
+          timer.unref();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+    if (this.utilityPool.size > 0) {
+      const remaining = [...this.utilityPool.keys()];
+      await Promise.all(remaining.map((key) => this.evictUtilityConnection(key)));
+    }
   }
 }

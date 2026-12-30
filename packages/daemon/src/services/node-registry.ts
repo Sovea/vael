@@ -102,14 +102,20 @@ export interface UnpairNodeResult {
 export class NodeRegistry extends ControlPlaneService {
   private readonly reattachGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-  /** Cancels pending reattach grace timers (hub shutdown). */
-  dispose(): void {
+  /** Cancels pending reattach grace timers and disposes all registered node executors (hub shutdown). */
+  async dispose(): Promise<void> {
     for (const timer of this.reattachGraceTimers.values()) {
       clearTimeout(timer);
     }
     this.reattachGraceTimers.clear();
+    const disposals: Promise<unknown>[] = [];
     for (const executor of this.ctx.executors.values()) {
-      void Promise.resolve(executor.dispose?.()).catch(() => {});
+      if (executor.dispose) {
+        disposals.push(Promise.resolve(executor.dispose()));
+      }
+    }
+    if (disposals.length > 0) {
+      await Promise.allSettled(disposals);
     }
   }
 
