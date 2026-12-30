@@ -65,7 +65,7 @@ export class LiveRunTracker {
   }
 
   /**
-   * Applies a snapshot or incremental ops payload delivered out-of-band (e.g. inside a protocol v3
+   * Applies a snapshot or incremental ops payload delivered out-of-band (e.g. inside a coalesced
    * `hello` delta response) without triggering an extra HTTP round-trip.
    */
   applySnapshot(snapshot: RunLiveSnapshot): void {

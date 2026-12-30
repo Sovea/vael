@@ -25,8 +25,8 @@ export interface HelloParams {
   replay?: boolean;
   /**
    * Catch-up strategy requested by the client:
-   * - `"delta"`: protocol v3 coalesced entity-level state diff + live pending permissions
-   * - `"replay"` (default): protocol v2 raw event replay
+   * - `"delta"`: coalesced entity-level state diff + live pending permissions/elicitations
+   * - `"replay"` (default): raw event replay
    */
   syncStrategy?: "delta" | "replay";
   /** Previously observed Hub sync epoch; mismatch forces `full_resync` on delta clients. */
@@ -87,7 +87,7 @@ export interface ClientEventSyncSource {
   countEventsSince?(sinceSeq: number): number;
   /** Optional persistent DB sync epoch for detecting DB resets / bundle imports. */
   getSyncEpoch?(): string;
-  /** Optional coalesced entity-level delta builder for protocol v3 clients. */
+  /** Optional coalesced entity-level delta builder for `syncStrategy: "delta"` clients. */
   buildSyncDelta?(input: {
     lastSeq: number;
     syncEpoch?: string | null;

@@ -13,7 +13,7 @@ Cross-platform Electron desktop shell for **Vael** (macOS & Windows), built on:
 ## Development
 
 ```bash
-# 1. Build core workspace packages at least once (for @vael/shared)
+# 1. Build core workspace packages at least once (for @vael/shared and @vael/i18n)
 pnpm build:core
 
 # 2. Install desktop dependencies (first time)

@@ -714,7 +714,7 @@ describe("optimistic task launch and reconciliation", () => {
     expect(fromEvent.tasks[0]?.runs[0]?.permissionMode).toBe("auto_edits");
   });
 
-  it("folds coalesced protocol v3 delta without dropping cached historical runs and reconciles pendingPermissions", () => {
+  it("folds coalesced hello delta without dropping cached historical runs and reconciles pendingPermissions", () => {
     const oldRun = run("run_1", {
       status: "completed",
       createdAt: 1,
