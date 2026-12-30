@@ -6,7 +6,7 @@ import {
   type HostNavigationEvent,
   type HostWindowChromeState,
 } from "@vael/shared";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getPwaEnvironment, getPwaInstallSnapshot, registerVaelServiceWorker } from "../lib/pwa.js";
 import { getHostBridge, installHostDocumentSync, resetHostBridgeForTesting } from "./index.js";
 
@@ -62,6 +62,10 @@ function installFakeDom(extraWindow: Record<string, unknown> = {}) {
 
   return { dataset, styleProps, fakeWindow };
 }
+
+beforeEach(() => {
+  resetHostBridgeForTesting();
+});
 
 afterEach(() => {
   resetHostBridgeForTesting();
