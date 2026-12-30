@@ -29,6 +29,7 @@ import {
   vaelApi,
 } from "../api/client.js";
 import { useHost } from "../host/index.js";
+import { copyTextToClipboard } from "../lib/clipboard.js";
 import { getParentDirectory, resolveRelativeFileReference } from "../lib/markdown-file-links.js";
 import { isLocalMachine } from "../lib/providers.js";
 import { type InspectorPreviewPayload, useVaelStore } from "../store/vael-store.js";
@@ -302,16 +303,13 @@ export function FilePreviewPane({
   );
 
   async function handleCopyText(text: string, label?: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      if (label) {
-        toast.success(label);
-      }
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Ignore clipboard failure
+    const copied = await copyTextToClipboard(text);
+    if (!copied) return;
+    setCopied(true);
+    if (label) {
+      toast.success(label);
     }
+    window.setTimeout(() => setCopied(false), 1600);
   }
 
   async function handleDownloadFile() {

@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
+import { copyTextToClipboard } from "../lib/clipboard.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/general.module.css";
 import settingsStyles from "../styles/settings-shell.module.css";
@@ -98,14 +99,14 @@ export function HubMigrationSection({
 
   const copyText = useCallback(
     async (key: string, value: string, label: string) => {
-      try {
-        await navigator.clipboard.writeText(value);
+      const copied = await copyTextToClipboard(value);
+      if (copied) {
         setCopiedKey(key);
         toast.success(t("settings.handoff.copiedToast", { label }));
         setTimeout(() => {
           setCopiedKey((prev) => (prev === key ? null : prev));
         }, 2000);
-      } catch {
+      } else {
         toast.error(t("settings.handoff.copyError"));
       }
     },

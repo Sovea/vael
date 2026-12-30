@@ -671,6 +671,7 @@ export const tasksEn = {
   "run.presetTooltip": "Preset: {name}",
   "run.preview.cancelled": "Run cancelled.",
   "run.preview.working": "Working…",
+  "run.rawMarkdownLabel": "Raw Markdown",
   "run.readOnly": "Read-only",
   "run.rewind.summary": "{count, plural, one {Rewound # turn} other {Rewound # turns}}",
   "run.rewind.summaryWithCode":
@@ -697,6 +698,7 @@ export const tasksEn = {
     "Could not fork the agent session · started fresh with a context handoff",
   "run.sessionFallback.resume":
     "Could not resume the agent session · started fresh with a context handoff",
+  "run.showRendered": "Show rendered view",
   "run.status.cancelled": "Cancelled",
   "run.status.completed": "Completed",
   "run.status.failed": "Failed",
@@ -713,6 +715,7 @@ export const tasksEn = {
   "run.stopAndEdit": "Stop and edit this message",
   "run.tokens": "{count} tok",
   "run.tokensK": "{count}k tok",
+  "run.viewRawMarkdown": "View raw Markdown",
   "scrubber.earlierAbove": "{count} earlier above",
   "scrubber.earlierAboveUnloaded": "{above} earlier above · {unloaded} unloaded",
   "scrubber.earlierHistory": "Earlier history",

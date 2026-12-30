@@ -66,6 +66,7 @@ import { SettingsSidebar } from "./components/SettingsSidebar.js";
 import { TaskDetailView } from "./components/TaskDetailView.js";
 import { ThemeMenuTrigger, VaelBrandMark } from "./components/ThemeControls.js";
 import { WorkspaceShell } from "./components/WorkspaceShell.js";
+import { copyTextToClipboard } from "./lib/clipboard.js";
 import {
   type ActionMenuItem,
   AlertDialog,
@@ -972,17 +973,20 @@ export function App() {
     (task: TaskDetail) => {
       setTaskContextMenu(null);
       const url = `${window.location.origin}/?task=${encodeURIComponent(task.id)}`;
-      if (!navigator.clipboard?.writeText) {
-        toast.error(
-          t("tasks.sidebar.toast.clipboardUnavailableTitle"),
-          t("tasks.sidebar.toast.clipboardUnavailableBody"),
-        );
-        return;
-      }
-      void navigator.clipboard.writeText(url).then(
-        () => toast.success(t("tasks.sidebar.toast.linkCopied")),
-        () => toast.error(t("tasks.sidebar.toast.copyLinkFailed")),
-      );
+      void copyTextToClipboard(url).then((copied) => {
+        if (copied) {
+          toast.success(t("tasks.sidebar.toast.linkCopied"));
+          return;
+        }
+        if (!navigator.clipboard?.writeText) {
+          toast.error(
+            t("tasks.sidebar.toast.clipboardUnavailableTitle"),
+            t("tasks.sidebar.toast.clipboardUnavailableBody"),
+          );
+          return;
+        }
+        toast.error(t("tasks.sidebar.toast.copyLinkFailed"));
+      });
     },
     [t],
   );

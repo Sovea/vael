@@ -28,6 +28,7 @@ import {
   useState,
 } from "react";
 import { downloadTaskFile, isPreviewableImagePath, vaelApi } from "../api/client.js";
+import { copyTextToClipboard } from "../lib/clipboard.js";
 import { useViewport } from "../lib/viewport.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/file-preview.module.css";
@@ -230,10 +231,10 @@ export function TaskFilesPane({
 
   const handleCopyPath = useCallback(
     async (targetPath: string) => {
-      try {
-        await navigator.clipboard.writeText(targetPath);
+      const copied = await copyTextToClipboard(targetPath);
+      if (copied) {
         toast.success(t("inspector.files.copiedPathToast", { path: targetPath }));
-      } catch {
+      } else {
         toast.error(t("inspector.files.copyPathFailed"));
       }
     },

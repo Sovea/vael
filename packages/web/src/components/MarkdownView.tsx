@@ -10,6 +10,7 @@ import {
   getCachedTaskImageDimensions,
   recordTaskImageDimensions,
 } from "../api/client.js";
+import { balanceNestedMarkdownFences } from "../lib/markdown-fences.js";
 import {
   isExternalHref,
   isVaelTaskId,
@@ -138,7 +139,11 @@ export function MarkdownView({
   const { text: renderedContent, isDraining } = useSmoothedStreamingState(content, isStreamingMode);
   const effectiveStreaming = isStreamingMode || isDraining;
   const effectiveMode: "static" | "streaming" = effectiveStreaming ? "streaming" : "static";
-  const hasMarkdownImage = canResolveLocalImages && renderedContent.includes("![");
+  const balancedContent = useMemo(
+    () => balanceNestedMarkdownFences(renderedContent, { streaming: effectiveStreaming }),
+    [renderedContent, effectiveStreaming],
+  );
+  const hasMarkdownImage = canResolveLocalImages && balancedContent.includes("![");
 
   const plugins = useMemo(
     () => ({
@@ -577,7 +582,7 @@ export function MarkdownView({
         controls={{ code: { copy: true, download: false } }}
         urlTransform={urlTransform}
       >
-        {renderedContent}
+        {balancedContent}
       </Markdown>
     </div>
   );

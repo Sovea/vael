@@ -27,6 +27,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Code2,
   Copy,
   CornerDownRight,
   History,
@@ -39,6 +40,7 @@ import {
   Undo2,
 } from "lucide-react";
 import { memo, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { copyTextToClipboard } from "../../lib/clipboard.js";
 import { skipTouchInitialFocus } from "../../lib/input-device.js";
 import { deriveRunLiveState, isUserStoppedRun } from "../../lib/live-activity.js";
 import { resolveRunScopedFileReference } from "../../lib/markdown-file-links.js";
@@ -360,13 +362,10 @@ function RunErrorCard({
   );
 
   async function handleCopy() {
-    try {
-      await navigator.clipboard.writeText(parsed.rawText);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Ignore clipboard permission errors
-    }
+    const ok = await copyTextToClipboard(parsed.rawText);
+    if (!ok) return;
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1800);
   }
 
   return (
@@ -514,6 +513,8 @@ export function RunTranscriptTimeline({
   onOpenInspectorTool,
   knownFileRefs,
   mountedSlugs,
+  rawMarkdown,
+  rawMarkdownText,
   skillPathByNamespacedName,
 }: {
   run: Pick<
@@ -555,6 +556,8 @@ export function RunTranscriptTimeline({
   onOpenInspectorTool: (tool: InspectorToolId) => void;
   knownFileRefs?: ReadonlySet<string>;
   mountedSlugs?: readonly string[];
+  rawMarkdown?: boolean;
+  rawMarkdownText?: string;
   skillPathByNamespacedName: Map<string, string>;
 }) {
   return (
@@ -589,6 +592,8 @@ export function RunTranscriptTimeline({
       onOpenToolOutput={onOpenToolOutput}
       knownFileRefs={knownFileRefs}
       mountedSlugs={mountedSlugs}
+      rawMarkdown={rawMarkdown}
+      rawMarkdownText={rawMarkdownText}
     />
   );
 }
@@ -713,6 +718,7 @@ export const RunTurn = memo(function RunTurn({
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [copiedRunLink, setCopiedRunLink] = useState(false);
   const [copiedAnswer, setCopiedAnswer] = useState(false);
+  const [rawMarkdownRunId, setRawMarkdownRunId] = useState<string | null>(null);
 
   useEffect(() => {
     setSelectedAttemptIdx(latestIndex);
@@ -729,17 +735,17 @@ export const RunTurn = memo(function RunTurn({
   );
 
   const handleCopyPrompt = useCallback(() => {
-    if (!navigator.clipboard) return;
-    void navigator.clipboard.writeText(run.prompt).then(() => {
+    void copyTextToClipboard(run.prompt).then((copied) => {
+      if (!copied) return;
       setCopiedPrompt(true);
       window.setTimeout(() => setCopiedPrompt(false), 1500);
     });
   }, [run.prompt]);
 
   const handleCopyRunLink = useCallback(() => {
-    if (!navigator.clipboard) return;
     const url = `${window.location.origin}/?task=${encodeURIComponent(run.taskId)}&run=${encodeURIComponent(run.id)}`;
-    void navigator.clipboard.writeText(url).then(() => {
+    void copyTextToClipboard(url).then((copied) => {
+      if (!copied) return;
       setCopiedRunLink(true);
       window.setTimeout(() => setCopiedRunLink(false), 1500);
     });
@@ -876,12 +882,15 @@ export const RunTurn = memo(function RunTurn({
     [blocks],
   );
   const handleCopyAnswer = useCallback(() => {
-    if (!navigator.clipboard || !assistantTextForCopy) return;
-    void navigator.clipboard.writeText(assistantTextForCopy).then(() => {
+    if (!assistantTextForCopy) return;
+    void copyTextToClipboard(assistantTextForCopy).then((copied) => {
+      if (!copied) return;
       setCopiedAnswer(true);
       window.setTimeout(() => setCopiedAnswer(false), 1500);
     });
   }, [assistantTextForCopy]);
+  const showRawMarkdown =
+    !isStreaming && assistantTextForCopy.length > 0 && rawMarkdownRunId === run.id;
   const isDelegatedChild = Boolean(run.parentRunId);
   const crossMachineName =
     taskPrimaryNodeId && run.nodeId && run.nodeId !== taskPrimaryNodeId
@@ -1634,6 +1643,8 @@ export const RunTurn = memo(function RunTurn({
           onOpenInspectorTool={onOpenInspectorTool}
           knownFileRefs={knownFileRefs}
           mountedSlugs={mountedSlugs}
+          rawMarkdown={showRawMarkdown}
+          rawMarkdownText={assistantTextForCopy}
           skillPathByNamespacedName={skillPathByNamespacedName}
         />
 
@@ -1660,7 +1671,11 @@ export const RunTurn = memo(function RunTurn({
           <div className={styles.agentTurnFooter}>
             <div
               className={styles.agentTurnActions}
-              data-visible={copiedAnswer || canSeekCounsel || seekingCounsel ? "true" : undefined}
+              data-visible={
+                copiedAnswer || showRawMarkdown || canSeekCounsel || seekingCounsel
+                  ? "true"
+                  : undefined
+              }
             >
               {canSeekCounsel && onToggleSeekCounsel && (
                 <button
@@ -1676,16 +1691,33 @@ export const RunTurn = memo(function RunTurn({
                 </button>
               )}
               {assistantTextForCopy.length > 0 && (
-                <button
-                  type="button"
-                  className={styles.userTurnIconBtn}
-                  data-copied={copiedAnswer ? "true" : undefined}
-                  title={copiedAnswer ? t("common.actions.copied") : t("tasks.run.copyResponse")}
-                  aria-label={t("tasks.run.copyResponse")}
-                  onClick={handleCopyAnswer}
-                >
-                  {copiedAnswer ? <Check size={13} /> : <Copy size={13} />}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className={styles.userTurnIconBtn}
+                    data-active={showRawMarkdown ? "true" : undefined}
+                    title={
+                      showRawMarkdown ? t("tasks.run.showRendered") : t("tasks.run.viewRawMarkdown")
+                    }
+                    aria-label={
+                      showRawMarkdown ? t("tasks.run.showRendered") : t("tasks.run.viewRawMarkdown")
+                    }
+                    aria-pressed={showRawMarkdown}
+                    onClick={() => setRawMarkdownRunId((curr) => (curr === run.id ? null : run.id))}
+                  >
+                    <Code2 size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.userTurnIconBtn}
+                    data-copied={copiedAnswer ? "true" : undefined}
+                    title={copiedAnswer ? t("common.actions.copied") : t("tasks.run.copyResponse")}
+                    aria-label={t("tasks.run.copyResponse")}
+                    onClick={handleCopyAnswer}
+                  >
+                    {copiedAnswer ? <Check size={13} /> : <Copy size={13} />}
+                  </button>
+                </>
               )}
             </div>
           </div>

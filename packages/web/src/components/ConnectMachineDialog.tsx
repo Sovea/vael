@@ -28,6 +28,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
+import { copyTextToClipboard } from "../lib/clipboard.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/machines.module.css";
 import ui from "../styles/ui.module.css";
@@ -249,15 +250,12 @@ export function ConnectMachineDialog({
   );
 
   async function copyText(key: string, text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      window.setTimeout(() => {
-        setCopiedKey((curr) => (curr === key ? null : curr));
-      }, 1800);
-    } catch {
-      // Ignore clipboard failure
-    }
+    const copied = await copyTextToClipboard(text);
+    if (!copied) return;
+    setCopiedKey(key);
+    window.setTimeout(() => {
+      setCopiedKey((curr) => (curr === key ? null : curr));
+    }, 1800);
   }
 
   const runCandidateProbe = useCallback((urls: string[]) => {

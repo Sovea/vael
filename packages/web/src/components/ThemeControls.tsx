@@ -4,6 +4,7 @@ import { RadioGroup } from "@base-ui/react/radio-group";
 import { useT } from "@vael/i18n/react";
 import { Check, Copy, Download, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
 import { useState } from "react";
+import { copyTextToClipboard } from "../lib/clipboard.js";
 import {
   CURATED_PALETTE_PRESETS,
   contrastRatio,
@@ -270,13 +271,10 @@ export function PalettePicker({
 
   async function handleCopyJson() {
     const recipe = serializeCustomPaletteRecipe(preference.custom);
-    try {
-      await navigator.clipboard.writeText(recipe);
-      setCopiedJson(true);
-      window.setTimeout(() => setCopiedJson(false), 1800);
-    } catch {
-      // Clipboard unavailable in insecure context
-    }
+    const copied = await copyTextToClipboard(recipe);
+    if (!copied) return;
+    setCopiedJson(true);
+    window.setTimeout(() => setCopiedJson(false), 1800);
   }
 
   function handleApplyImport() {
