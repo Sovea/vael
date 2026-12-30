@@ -3,7 +3,24 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".gitignore"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".gitignore"
+  workflow_dispatch:
+    inputs:
+      run_cross_platform:
+        description: "Run macOS and Windows verification matrix"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -17,11 +34,106 @@ env:
   NODE_VERSION: 24.24.0
 
 jobs:
-  check:
+  check-linux:
+    name: check (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      cross_platform: ${{ steps.scope.outputs.cross_platform }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect whether cross-platform matrix is required
+        id: scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          DISPATCH_CROSS_PLATFORM: ${{ inputs.run_cross_platform }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$DISPATCH_CROSS_PLATFORM" == "false" ]]; then
+              echo "cross_platform=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "cross_platform=true" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+
+          diff_range=""
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            diff_range="${PR_BASE_SHA}...HEAD"
+          elif [[ "$EVENT_NAME" == "push" && -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            diff_range="${PUSH_BEFORE_SHA}..HEAD"
+          fi
+
+          if [[ -z "$diff_range" ]]; then
+            echo "No base commit available for diff; enabling cross-platform matrix as fail-safe."
+            echo "cross_platform=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed_files="$(git diff --name-only "$diff_range")"
+          echo "Changed files (${diff_range}):"
+          printf '%s\n' "$changed_files"
+
+          # Run macOS + Windows checks only when OS-sensitive packages, tooling, or CI config changed.
+          # Pure frontend (`packages/web/**`) and locale (`packages/i18n/**`) changes are fully verified on Linux.
+          if printf '%s\n' "$changed_files" | grep -Eq '^(packages/(cli|daemon|mcp|node|shared)/|apps/desktop/|scripts/|\.github/workflows/ci\.yml$|package\.json$|pnpm-lock\.yaml$|pnpm-workspace\.yaml$|tsconfig(\..+)?\.json$|vitest\.config\.)'; then
+            echo "Runtime/tooling changes detected; enabling macOS and Windows matrix."
+            echo "cross_platform=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Only OS-agnostic changes detected; skipping macOS and Windows matrix."
+            echo "cross_platform=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify version synchronization, i18n, and lint
+        run: |
+          pnpm version:check
+          pnpm i18n:check
+          pnpm lint
+
+      - name: Build
+        run: pnpm build
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Run full test suite (Linux)
+        run: pnpm test
+
+      - name: Stage and verify npm package (Linux E2E smoke)
+        run: |
+          pnpm pack:npm
+          node scripts/check-npm-package.mjs --smoke --expect-name "@sovea/vael"
+
+  check-cross-platform:
+    name: check (${{ matrix.os }})
+    needs: [check-linux]
+    if: needs.check-linux.outputs.cross_platform == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -53,36 +165,18 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Verify version synchronization, i18n, and lint
-        if: runner.os == 'Linux'
-        run: |
-          pnpm version:check
-          pnpm i18n:check
-          pnpm lint
-
       - name: Build
         run: pnpm build
 
-      - name: Typecheck
-        if: runner.os == 'Linux'
-        run: pnpm typecheck
-
-      - name: Run full test suite (Unix)
-        if: runner.os != 'Windows'
+      - name: Run full test suite (macOS)
+        if: runner.os == 'macOS'
         run: pnpm test
 
       - name: Run full test suite (Windows)
         if: runner.os == 'Windows'
         run: pnpm vitest run --maxWorkers=3
 
-      - name: Stage and verify npm package (Linux E2E smoke)
-        if: runner.os == 'Linux'
-        run: |
-          pnpm pack:npm
-          node scripts/check-npm-package.mjs --smoke --expect-name "@sovea/vael"
-
       - name: Stage and verify npm package manifest
-        if: runner.os != 'Linux'
         run: |
           pnpm pack:npm
           node scripts/check-npm-package.mjs --expect-name "@sovea/vael"
