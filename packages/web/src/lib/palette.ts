@@ -87,7 +87,7 @@ export const DEFAULT_CUSTOM_SEED: CustomPaletteSeed = {
 };
 
 export const DEFAULT_PALETTE_PREFERENCE: PalettePreference = {
-  id: "velvet",
+  id: "mono",
   custom: { ...DEFAULT_CUSTOM_SEED },
 };
 
@@ -107,7 +107,7 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
     id: "velvet",
     name: "Velvet",
     fullName: "Velvet Spectrum",
-    subtitle: "Default · Indigo & Lavender",
+    subtitle: "Indigo & Lavender",
     seed: { hue: 268, harmony: "analogous", chroma: "balanced", tint: "subtle" },
     dark: {
       bgCanvas: "#0E0F14",
@@ -375,7 +375,7 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
     id: "mono",
     name: "Mono",
     fullName: "Pure Monochrome",
-    subtitle: "Paper & Ink Only",
+    subtitle: "Default · Paper & Ink Only",
     seed: { hue: 268, harmony: "monochrome", chroma: "muted", tint: "neutral" },
     dark: {
       bgCanvas: "#101011",
@@ -441,11 +441,11 @@ export const CURATED_PALETTE_PRESETS: Record<PalettePresetId, CuratedPalettePres
 };
 
 export const PALETTE_PRESET_ORDER: readonly PalettePresetId[] = [
+  "mono",
   "velvet",
   "prism",
   "atelier",
   "jade",
-  "mono",
 ];
 
 // ============================================================================

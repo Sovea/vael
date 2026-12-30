@@ -74,8 +74,8 @@ describe("state machine enforcement in the control plane", () => {
   });
 
   afterEach(async () => {
-    cp.stop();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await cp.stopAsync();
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("refuses to reopen a closed task and rolls back the whole mutation", async () => {

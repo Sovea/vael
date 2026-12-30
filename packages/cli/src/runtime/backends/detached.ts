@@ -33,16 +33,36 @@ async function waitForPidExit(pid: number, timeoutMs = 5_000): Promise<boolean> 
  * 2. Falls back to `terminateProcessTree` if the process is unreachable or does not exit in time.
  */
 export async function stopDetachedProcess(spec: ManagedServiceSpec): Promise<boolean> {
-  const pid = await spec.readPid();
-  const alive = pid ? isProcessAlive(pid) : false;
-  if (!pid || !alive) {
+  const platform = spec.platform ?? process.platform;
+  const trackedPid = await spec.readPid();
+  let pid = trackedPid && isProcessAlive(trackedPid) ? trackedPid : null;
+
+  if (!pid) {
+    // Fall back to Local Control IPC when the PID file is missing or stale.
+    const status = await sendLocalControlCommand(spec.kind, spec.dataDir, "status", {
+      timeoutMs: 1_500,
+      platform,
+    });
+    if (
+      status.reachable &&
+      status.response.ok &&
+      typeof status.response.data?.pid === "number" &&
+      Number.isInteger(status.response.data.pid) &&
+      status.response.data.pid > 0 &&
+      status.response.data.pid !== process.pid
+    ) {
+      pid = status.response.data.pid;
+    }
+  }
+
+  if (!pid) {
     await spec.clearPid();
     return false;
   }
 
   const ipc = await sendLocalControlCommand(spec.kind, spec.dataDir, "shutdown", {
     timeoutMs: 1_500,
-    platform: spec.platform ?? process.platform,
+    platform,
   });
   if (ipc.reachable && ipc.response.ok) {
     const exited = await waitForPidExit(pid, 5_000);
@@ -52,9 +72,28 @@ export async function stopDetachedProcess(spec: ManagedServiceSpec): Promise<boo
     }
   }
 
-  await terminateProcessTree(pid, 5_000, { platform: spec.platform ?? process.platform });
+  await terminateProcessTree(pid, 5_000, { platform });
   await spec.clearPid();
   return true;
+}
+
+export async function spawnDetachedManagedService(spec: ManagedServiceSpec): Promise<number> {
+  const resolvedDir = path.resolve(spec.dataDir);
+  await mkdir(resolvedDir, { recursive: true });
+
+  const outFd = openSync(spec.logPath, "a");
+  const child = spawnManaged(process.execPath, [spec.entryScript, "--data-dir", resolvedDir], {
+    detached: true,
+    windowsHide: true,
+    stdio: ["ignore", outFd, outFd],
+    env: process.env,
+  });
+  closeSync(outFd);
+  child.unref();
+  if (!child.pid) {
+    throw new Error(`Failed to spawn background ${spec.kind} process.`);
+  }
+  return child.pid;
 }
 
 export const detachedBackend: ServiceBackend = {
@@ -73,20 +112,9 @@ export const detachedBackend: ServiceBackend = {
     await mkdir(resolvedDir, { recursive: true });
     await stopDetachedProcess(spec);
 
-    const outFd = openSync(spec.logPath, "a");
-    const child = spawnManaged(process.execPath, [spec.entryScript, "--data-dir", resolvedDir], {
-      detached: true,
-      windowsHide: true,
-      stdio: ["ignore", outFd, outFd],
-      env: process.env,
-    });
-    closeSync(outFd);
-    child.unref();
-    if (!child.pid) {
-      throw new Error(`Failed to spawn background ${spec.kind} process.`);
-    }
+    const pid = await spawnDetachedManagedService(spec);
     return {
-      pid: child.pid,
+      pid,
       autostart: false,
       serviceFilePath: null,
       lingerWarning: null,

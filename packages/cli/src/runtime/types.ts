@@ -18,6 +18,17 @@ export interface WindowsProcessSnapshot {
   source?: "cim" | "tasklist" | "dotnet" | "none";
 }
 
+export interface HealthPidProbeResult {
+  pid: number;
+  appVersion?: string | null;
+  /**
+   * When true, HTTP health proved unique identity for this dataDir (e.g. matching `nodeId`
+   * from `node.json`), so ownership holds even if the PID file is stale or missing.
+   * When false, the PID is only accepted when it matches the tracked PID from `<kind>.pid`.
+   */
+  strictIdentity?: boolean;
+}
+
 export interface ManagedServiceSpec {
   kind: "daemon" | "node";
   description: string;
@@ -31,6 +42,8 @@ export interface ManagedServiceSpec {
   logPath: string;
   readPid: () => Promise<number | null>;
   clearPid: () => Promise<void>;
+  /** Optional loopback HTTP `/health` identity probe used as fallback when IPC and CIM are unavailable. */
+  probeHealthPid?: () => Promise<HealthPidProbeResult | null>;
   /** Optional home directory override for isolated unit tests. */
   homeDir?: string;
   /** Optional platform override for isolated unit tests. */
@@ -106,6 +119,8 @@ export interface WindowsTaskDeps {
   probeControlStatus?: (
     spec: ManagedServiceSpec,
   ) => Promise<{ pid: number; appVersion?: string | null } | null>;
+  /** Optional override for loopback HTTP `/health` identity verification. */
+  probeHealthPid?: () => Promise<HealthPidProbeResult | null>;
   /** Lists Windows processes (including any queried PIDs) for existence & identity verification. */
   listProcesses?: (
     spec: ManagedServiceSpec,
@@ -120,6 +135,11 @@ export interface WindowsTaskDeps {
   findOrphanPids?: (spec: ManagedServiceSpec) => Promise<number[]>;
   /** Terminates a surviving process tree (defaults to `terminateProcessTree`). */
   terminatePid?: (pid: number, timeoutMs: number) => Promise<void>;
+  /**
+   * Optional detached-spawn fallback when Task Scheduler denies `/Create` or `/Run`
+   * without administrator privileges.
+   */
+  startDetachedFallback?: (spec: ManagedServiceSpec) => Promise<{ pid: number | null }>;
 }
 
 export interface SystemdDeps {

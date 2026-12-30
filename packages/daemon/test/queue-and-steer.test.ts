@@ -57,8 +57,8 @@ describe("Queue & Steer mode", () => {
   });
 
   afterEach(async () => {
-    cp.stop();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await cp.stopAsync();
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("starts immediately when enqueueMessage is called on an idle task", async () => {

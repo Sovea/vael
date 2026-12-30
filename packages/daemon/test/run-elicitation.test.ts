@@ -28,7 +28,7 @@ afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
     }
   }
 });
@@ -203,7 +203,7 @@ rl.on("line", (line) => {
       expect(req?.title).toBe("Choose database");
       expect(req?.fields[0]?.options?.map((o) => o.value)).toEqual(["sqlite", "postgres"]);
 
-      // Task summary, full detail, inbox, and protocol v3 sync delta all include pendingElicitations
+      // Task summary, full detail, inbox, and coalesced sync delta all include pendingElicitations
       const summaryTask = cp.getTask(task.id, { summary: true });
       expect(summaryTask.pendingElicitations).toHaveLength(1);
       expect(cp.getTask(task.id).pendingElicitations).toHaveLength(1);

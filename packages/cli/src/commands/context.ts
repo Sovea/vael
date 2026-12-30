@@ -3,7 +3,12 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { daemonLogFilePath, readDaemonPidFile, removeDaemonPidFile } from "@vael/daemon";
+import {
+  daemonLogFilePath,
+  readDaemonConfig,
+  readDaemonPidFile,
+  removeDaemonPidFile,
+} from "@vael/daemon";
 import {
   type RuntimeLocale,
   resolveNodeLocale,
@@ -14,6 +19,7 @@ import { createSyncTranslator } from "@vael/i18n/sync";
 import {
   type IssuedNodePairingCode,
   nodeLogFilePath,
+  readNodeConfig,
   readNodePidFile,
   readRuntimePackageMetadata,
   removeNodePidFile,
@@ -21,6 +27,7 @@ import {
 import type { ExchangeHubPairingCodeResult, NodeRecord } from "@vael/shared";
 import {
   BRAND,
+  DEFAULT_NODE_LISTEN_PORT,
   daemonLaunchdLabel,
   daemonServiceName,
   daemonWindowsTaskName,
@@ -33,6 +40,7 @@ import { VaelHttpClient } from "../client.js";
 import { requestJsonWithLoopbackHttps } from "../runtime/loopback-https.js";
 import {
   evaluateNodeServerReadiness,
+  fetchDaemonHealth,
   fetchNodeServerHealth,
   type ManagedServiceSpec,
 } from "../runtime-manager.js";
@@ -99,6 +107,30 @@ export function createCliCommandContext(
       logPath: daemonLogFilePath(resolved),
       readPid: async () => (await readDaemonPidFile(resolved))?.pid ?? null,
       clearPid: () => removeDaemonPidFile(resolved),
+      probeHealthPid: async () => {
+        const cfg = await readDaemonConfig(resolved);
+        if (!cfg) return null;
+        const probeBase = daemonProbeUrl(
+          cfg.host,
+          cfg.port,
+          Boolean(cfg.tlsCertPath && cfg.tlsKeyPath),
+        );
+        const health = await fetchDaemonHealth(probeBase, { timeoutMs: 1_500 });
+        if (
+          !health?.ok ||
+          typeof health.pid !== "number" ||
+          !Number.isInteger(health.pid) ||
+          health.pid <= 0 ||
+          (health.mode !== "embedded" && health.mode !== "hub-only")
+        ) {
+          return null;
+        }
+        return {
+          pid: health.pid,
+          appVersion: health.appVersion ?? null,
+          strictIdentity: false,
+        };
+      },
     };
   };
 
@@ -116,6 +148,28 @@ export function createCliCommandContext(
       logPath: nodeLogFilePath(resolved),
       readPid: async () => (await readNodePidFile(resolved))?.pid ?? null,
       clearPid: () => removeNodePidFile(resolved),
+      probeHealthPid: async () => {
+        const cfg = await readNodeConfig(resolved);
+        if (cfg?.mode !== "serve") return null;
+        const port = cfg.listenPort ?? DEFAULT_NODE_LISTEN_PORT;
+        const health = await fetchNodeServerHealth(port, { timeoutMs: 1_500 });
+        if (
+          !health?.ok ||
+          health.mode !== "node_server" ||
+          typeof health.pid !== "number" ||
+          !Number.isInteger(health.pid) ||
+          health.pid <= 0 ||
+          !cfg.nodeId ||
+          health.nodeId !== cfg.nodeId
+        ) {
+          return null;
+        }
+        return {
+          pid: health.pid,
+          appVersion: health.appVersion ?? null,
+          strictIdentity: true,
+        };
+      },
     };
   };
 

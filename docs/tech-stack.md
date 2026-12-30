@@ -9,7 +9,7 @@ This document records the foundational technology decisions for **Vael v1**, ser
 - **Decision**: **Node.js 24 LTS + TypeScript (`strict: true`) + Pure ESM (`"type": "module"`) + pnpm Workspace + Biome + Vitest**.
 - **Rationale**:
   - Vael relies heavily on OS process groups (`PGID`), native addons (`better-sqlite3`, `node-pty`), `@modelcontextprotocol/sdk`, and `@agentclientprotocol/sdk`—all first-class citizens on Node.js LTS.
-  - `pnpm` enforces strict dependency isolation and hard-links packages cleanly across a 6-package monorepo.
+  - `pnpm` enforces strict dependency isolation and hard-links packages cleanly across the eight workspace packages (plus the standalone `apps/desktop` shell).
   - **Biome** replaces ESLint + Prettier with a single zero-conflict, sub-100ms check/format toolchain.
   - **Vitest** natively runs TypeScript ESM unit and real Git/SQLite/WebSocket integration tests.
 
@@ -17,7 +17,7 @@ This document records the foundational technology decisions for **Vael v1**, ser
 
 ## ADR-002: Persistence & Transactional Guarantees
 
-- **Decision**: **SQLite (`better-sqlite3` in WAL mode) + Drizzle ORM + explicit numbered SQL migrations** on the Control Plane (`vaeld`). Execution nodes (`vael-node`) do not depend on SQLite. A standalone bot gateway uses its own private SQLite file for routing and message delivery. It accesses all control-plane state through HTTP.
+- **Decision**: **SQLite (`better-sqlite3` in WAL mode) + Drizzle ORM + timestamp-prefixed immutable SQL migrations** on the Control Plane (`vaeld`). Execution nodes (`vael-node`) do not depend on SQLite. A standalone bot gateway uses its own private SQLite file for routing and message delivery. It accesses control-plane state through HTTP.
 - **Invariants**:
   1. Always enable `PRAGMA journal_mode = WAL;`, `PRAGMA foreign_keys = ON;`, and `PRAGMA busy_timeout = 5000;`.
   2. Business state mutations, `events(seq)` insertions, and `outbox_commands` dispatches MUST commit inside the same synchronous SQLite transaction.
@@ -31,7 +31,7 @@ This document records the foundational technology decisions for **Vael v1**, ser
   - **HTTP (Hono)**: Same-origin static Web UI hosting, artifact streaming, health checks, and run-scoped `/api/mcp/*` bridge endpoints.
   - **WebSocket Signaling (`/ws/client` & `/ws/node`)**: Bidirectional JSON-RPC 2.0 with `protocolVersion` negotiation, heartbeats, idempotent `clientRequestId` writes, and single-socket multiplexing—aligned with ACP and MCP.
   - **State Sync**: Global monotonic `seq` cursor allows reconnect replay (`hello({ lastSeq })`) without gaps or duplicate UI updates.
-  - **Binary Bypass**: Interactive PTY sessions use dedicated raw binary WebSocket frames (`/ws/pty/:id`, M3) so terminal output never blocks JSON-RPC control traffic.
+  - **Binary Bypass**: Interactive PTY sessions use dedicated raw binary WebSocket frames (`/ws/terminal`) so terminal output never blocks JSON-RPC control traffic.
   - **Polyglot Headroom**: Shared Zod schemas in `packages/shared` export clean JSON Schema, leaving the door open for future Rust/Go `vael-node` binaries or native clients without protocol changes.
 
 ---

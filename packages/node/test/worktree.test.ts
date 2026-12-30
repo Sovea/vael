@@ -40,7 +40,8 @@ describe("WorktreeManager", () => {
         // Already exited
       }
     }
-    await rm(tmpRoot, { recursive: true, force: true });
+    await manager.trashReaper.dispose();
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("ensures task workspace directories, .env.task, spec.md, and projected context", async () => {

@@ -3,7 +3,24 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".gitignore"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".gitignore"
+  workflow_dispatch:
+    inputs:
+      run_cross_platform:
+        description: "Run macOS and Windows verification matrix"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -14,21 +31,68 @@ concurrency:
 
 env:
   CI: true
-  NODE_VERSION: 24.15.0
+  NODE_VERSION: 24.24.0
 
 jobs:
-  check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  check-linux:
+    name: check (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      cross_platform: ${{ steps.scope.outputs.cross_platform }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Detect whether cross-platform matrix is required
+        id: scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          DISPATCH_CROSS_PLATFORM: ${{ inputs.run_cross_platform }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$DISPATCH_CROSS_PLATFORM" == "false" ]]; then
+              echo "cross_platform=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "cross_platform=true" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+
+          diff_range=""
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            diff_range="${PR_BASE_SHA}...HEAD"
+          elif [[ "$EVENT_NAME" == "push" && -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            diff_range="${PUSH_BEFORE_SHA}..HEAD"
+          fi
+
+          if [[ -z "$diff_range" ]]; then
+            echo "No base commit available for diff; enabling cross-platform matrix as fail-safe."
+            echo "cross_platform=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed_files="$(git diff --name-only "$diff_range")"
+          echo "Changed files (${diff_range}):"
+          printf '%s\n' "$changed_files"
+
+          # Run macOS + Windows checks only when OS-sensitive packages, tooling, or CI config changed.
+          # Pure frontend (`packages/web/**`) and locale (`packages/i18n/**`) changes are fully verified on Linux.
+          if printf '%s\n' "$changed_files" | grep -Eq '^(packages/(cli|daemon|mcp|node|shared)/|apps/desktop/|scripts/|\.github/workflows/ci\.yml$|package\.json$|pnpm-lock\.yaml$|pnpm-workspace\.yaml$|tsconfig(\..+)?\.json$|vitest\.config\.)'; then
+            echo "Runtime/tooling changes detected; enabling macOS and Windows matrix."
+            echo "cross_platform=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Only OS-agnostic changes detected; skipping macOS and Windows matrix."
+            echo "cross_platform=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -48,26 +112,46 @@ jobs:
           pnpm i18n:check
           pnpm lint
 
-      - name: Build, typecheck, and test
-        run: |
-          pnpm build
-          pnpm typecheck
-          pnpm test
+      - name: Build
+        run: pnpm build
 
-      - name: Stage and verify npm package manifest
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Run full test suite (Linux)
+        run: pnpm test
+
+      - name: Stage and verify npm package (Linux E2E smoke)
         run: |
           pnpm pack:npm
-          node scripts/check-npm-package.mjs --expect-name "@sovea/vael"
+          node scripts/check-npm-package.mjs --smoke --expect-name "@sovea/vael"
 
-  package-smoke:
-    needs: check
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  check-cross-platform:
+    name: check (${{ matrix.os }})
+    needs: [check-linux]
+    if: needs.check-linux.outputs.cross_platform == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+
+      - name: Exclude workspace and toolchains from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:TEMP", "$env:RUNNER_TEMP", "$env:LOCALAPPDATA\pnpm"
+            Add-MpPreference -ExclusionProcess "node.exe", "git.exe"
+          } catch {
+            Write-Warning "Could not update Defender exclusions: $_"
+          }
 
       - name: Install pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -81,8 +165,18 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Run isolated tarball E2E smoke test
+      - name: Build
+        run: pnpm build
+
+      - name: Run full test suite (macOS)
+        if: runner.os == 'macOS'
+        run: pnpm test
+
+      - name: Run full test suite (Windows)
+        if: runner.os == 'Windows'
+        run: pnpm vitest run --maxWorkers=3
+
+      - name: Stage and verify npm package manifest
         run: |
-          pnpm build
           pnpm pack:npm
-          node scripts/check-npm-package.mjs --smoke --expect-name "@sovea/vael"
+          node scripts/check-npm-package.mjs --expect-name "@sovea/vael"

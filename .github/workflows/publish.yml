@@ -12,7 +12,7 @@ concurrency:
 
 env:
   CI: true
-  NODE_VERSION: 24.15.0
+  NODE_VERSION: 24.24.0
   NPM_VERSION: 11.18.0
 
 jobs:

@@ -66,6 +66,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { ApiError, vaelApi } from "../api/client.js";
+import { copyTextToClipboard } from "../lib/clipboard.js";
 import {
   deleteComposerDraft,
   getComposerDraft,
@@ -1940,9 +1941,9 @@ export function TaskDetailView({
   ]);
 
   const handleCopyTaskLink = useCallback(() => {
-    if (!navigator.clipboard) return;
     const url = `${window.location.origin}/?task=${encodeURIComponent(task.id)}`;
-    void navigator.clipboard.writeText(url).then(() => {
+    void copyTextToClipboard(url).then((copied) => {
+      if (!copied) return;
       setCopiedTaskLink(true);
       window.setTimeout(() => setCopiedTaskLink(false), 1500);
     });

@@ -85,9 +85,9 @@ describe("Live run stream + run journal", () => {
   });
 
   afterEach(async () => {
-    for (const plane of extraPlanes.splice(0)) plane.stop();
-    cp.stop();
-    await rm(tmpRoot, { recursive: true, force: true });
+    for (const plane of extraPlanes.splice(0)) await plane.stopAsync();
+    await cp.stopAsync();
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("streams coalesced ops instead of persisting delta events, and snapshots stay consistent", async () => {

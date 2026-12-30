@@ -160,7 +160,7 @@ describe("LiveRunTracker", () => {
     expect(tracker.getTrackedCursors()).toEqual({ run_1: 100 });
     expect(published.run_1?.assistantText).toBe("hello");
 
-    // Apply incremental ops delivered inside a protocol v3 hello delta (0 extra HTTP calls).
+    // Apply incremental ops delivered inside a coalesced hello delta (0 extra HTTP calls).
     tracker.applySnapshot({
       runId: "run_1",
       live: true,

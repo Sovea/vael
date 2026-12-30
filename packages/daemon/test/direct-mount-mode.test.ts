@@ -49,8 +49,8 @@ describe("Direct local checkout mount mode with automatic worktree fallback", ()
   });
 
   afterEach(async () => {
-    cp.stop();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await cp.stopAsync();
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("defaults to direct local mode, auto-falls back to worktree on conflict, and rejects explicit direct conflicts", async () => {

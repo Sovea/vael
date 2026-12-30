@@ -88,8 +88,8 @@ describe("Scoped integration HTTP API", () => {
     expect(await res.text()).not.toContain(grant.tokenHash);
   });
   afterEach(async () => {
-    cp.stop();
-    await rm(dataDir, { recursive: true, force: true });
+    await cp.stopAsync();
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("separates credentials, requires Hub auth, rejects extra fields and checks revocation", async () => {
@@ -112,7 +112,7 @@ describe("Scoped integration HTTP API", () => {
   });
 
   it("selects a ready provider once and preserves it through unrelated preference updates", async () => {
-    cp.stop();
+    await cp.stopAsync();
     await start(false);
     const patch = (value: unknown) => request("/api/settings", hub, value, "PUT");
     expect((await patch({ counselEnabled: true })).status).toBe(200);
@@ -142,7 +142,7 @@ describe("Scoped integration HTTP API", () => {
       defaultLeadModel: "default",
       fetchRemoteOnMount: false,
     });
-    cp.stop();
+    await cp.stopAsync();
     await start(false);
     await patch({ leadOnboarding: { state: "pending" } });
     await cp.probeAgent("mock");
@@ -164,7 +164,7 @@ describe("Scoped integration HTTP API", () => {
   });
 
   it("leaves legacy Hubs without saved defaults alone even after a successful probe", async () => {
-    cp.stop();
+    await cp.stopAsync();
     const db = new Database(path.join(dataDir, `${BRAND.cli}.db`));
     db.exec("DELETE FROM vael_settings WHERE key='global'");
     db.close();
@@ -200,7 +200,7 @@ describe("Scoped integration HTTP API", () => {
   });
 
   it("rejects a missing default lead before allocating a task and picks up a saved default without reconnecting", async () => {
-    cp.stop();
+    await cp.stopAsync();
     await start(false);
     const workspace = vi.spyOn(node, "ensureTaskWorkspace");
     const res = await command(submit);
@@ -251,7 +251,7 @@ describe("Scoped integration HTTP API", () => {
       `${INTEGRATION_API}/events?deleted=1&live=1&watch=&after=${page.cursor}`,
     );
     expect(await watched.json()).not.toHaveProperty("deletedTaskIds");
-    cp.stop();
+    await cp.stopAsync();
     await start();
     expect((await command(submit)).status).toBe(404);
     expect(cp.listTasks()).toEqual([]);
@@ -333,7 +333,7 @@ describe("Scoped integration HTTP API", () => {
     expect(failure.status).toBe(500);
     expect(await failure.text()).not.toContain("interrupted");
     expect(cp.listTasks()).toHaveLength(1);
-    cp.stop();
+    await cp.stopAsync();
     await start();
     const [first, second] = await Promise.all([accepted(submit), accepted(submit)]);
     expect(first).toEqual(second);
@@ -341,7 +341,7 @@ describe("Scoped integration HTTP API", () => {
     expect(cp.listTasks()).toHaveLength(1);
     expect(cp.listRuns(first.taskId)).toHaveLength(1);
     expect((await command({ ...submit, prompt: "changed" })).status).toBe(409);
-    cp.stop();
+    await cp.stopAsync();
     await start();
     expect(await accepted(submit)).toEqual(first);
     expect(
@@ -361,7 +361,7 @@ describe("Scoped integration HTTP API", () => {
   });
 
   it("pins registered repo, node and profile while overriding automatic permissions", async () => {
-    cp.stop();
+    await cp.stopAsync();
     await start(false);
     const localPath = path.join(dataDir, "source");
     await mkdir(localPath);

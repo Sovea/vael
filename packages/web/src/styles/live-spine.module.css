@@ -1248,6 +1248,39 @@ button.frontierTarget:hover {
   position: relative;
 }
 
+.rawMarkdownSurface {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-code);
+  overflow: hidden;
+}
+
+.rawMarkdownBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border-hairline);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.rawMarkdownPre {
+  margin: 0;
+  padding: 12px 14px;
+  font-family: var(--font-mono);
+  font-size: 12.25px;
+  line-height: 1.64;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+  user-select: text;
+}
+
 /* =====================================================================
    FLOATING LIVE FRONTIER PILL (Viewport Scroll-Away Telemetry)
    ===================================================================== */

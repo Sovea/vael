@@ -70,7 +70,7 @@ describe("Vael M8 Multi-Repo Topology & Compounding Memory", () => {
   });
 
   afterEach(async () => {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("registers local repos via pure git inspection, and compounds co-change weights across completed tasks", async () => {
@@ -167,7 +167,7 @@ describe("Vael M8 Multi-Repo Topology & Compounding Memory", () => {
       ]);
     } finally {
       await server.stop();
-      await cp.stop();
+      await cp.stopAsync();
     }
   });
 });

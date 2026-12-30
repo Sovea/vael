@@ -3062,7 +3062,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     };
 
     /**
-     * Full-state fallback resync triggered ONLY when protocol v3 `hello` returns
+     * Full-state fallback resync triggered ONLY when `hello` returns
      * `syncMode: "full_resync"` (e.g. DB epoch change, >100 changed tasks, cold cursor)
      * or when a liveness `pong` detects a per-socket sequence gap.
      */
@@ -3223,7 +3223,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         const liveRunCursors = wasReconnect ? liveRuns.getTrackedCursors() : {};
         const hasLiveCursors = Object.keys(liveRunCursors).length > 0;
 
-        // Always handshake with protocol v3 coalesced delta strategy: the hub holds live events
+        // Always handshake with the coalesced delta strategy: the hub holds live events
         // back until the delta response is written, then flushes strictly newer live events.
         currentSocket.send(
           JSON.stringify({
@@ -3449,7 +3449,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             if (hello?.syncMode === "full_resync" || hello?.resyncRequired) {
               void runResync({ force: true });
             } else {
-              // Legacy protocol v2 daemon without `syncMode`: re-sync live runs incrementally.
+              // Fallback for replay-only daemons without `syncMode`: re-sync live runs incrementally.
               if (!inFlightResync) {
                 void liveRuns.resyncAll({ incremental: true });
               }

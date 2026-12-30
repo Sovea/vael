@@ -48,12 +48,14 @@ import type { NodeSelfUpdateRequest, NodeSelfUpdateResult, UpdateStrategy } from
 
 export const PROTOCOL_VERSION = 1 as const;
 /**
- * Version of the `/ws/client` protocol (independent of the node protocol above).
- * 2: live run text arrives as `vael.runStream`; detail events are scoped by `subscribe`.
- * 3: coalesced state-diff delta catch-up in `hello` (`syncMode`, `syncEpoch`, entity-level
- *    delta + in-memory `pendingPermissions`) and incremental live-stream resume (`sinceStreamSeq`).
+ * Wire protocol version for `/ws/client` (independent of the node protocol above).
+ *
+ * Increment ONLY on irreversible breaking handshake or framing changes.
+ * Additive features (e.g. `vael.runStream`, `subscribe` task scoping, coalesced
+ * `syncStrategy: "delta"` / `syncMode` / `sinceStreamSeq`) evolve via capability
+ * negotiation and optional fields rather than bumping this integer.
  */
-export const CLIENT_PROTOCOL_VERSION = 3 as const;
+export const CLIENT_PROTOCOL_VERSION = 1 as const;
 
 export type ClientSyncMode = "up_to_date" | "delta" | "full_resync";
 

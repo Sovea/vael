@@ -541,6 +541,8 @@ export interface LiveWorkSpineProps {
   }) => void;
   knownFileRefs?: ReadonlySet<string>;
   mountedSlugs?: readonly string[];
+  rawMarkdown?: boolean;
+  rawMarkdownText?: string;
 }
 
 export function LiveWorkSpine({
@@ -565,6 +567,8 @@ export function LiveWorkSpine({
   onOpenToolOutput,
   knownFileRefs,
   mountedSlugs,
+  rawMarkdown = false,
+  rawMarkdownText,
 }: LiveWorkSpineProps) {
   const { t } = useT();
   // User expand preference for the settled Work Receipt; null follows lifecycle & live intent.
@@ -825,6 +829,8 @@ export function LiveWorkSpine({
   }, [spineCycleLayoutKey]);
 
   const replyText = isTurnActive ? trailingStreamingProse : finalText;
+  const showRawReply = !isTurnActive && rawMarkdown;
+  const rawReplyContent = showRawReply ? (rawMarkdownText ?? replyText ?? "") : "";
   const hasActiveProcessFlow =
     runMountEvents.length > 0 ||
     hasCollapsibleEarlierPhases ||
@@ -880,6 +886,7 @@ export function LiveWorkSpine({
     !hasProcessHistory &&
     !delegatedChildren &&
     !finalText &&
+    !rawReplyContent &&
     !live.isRedirected &&
     !showStoppedReceipt
   ) {
@@ -1280,19 +1287,32 @@ export function LiveWorkSpine({
 
       {delegatedChildren}
 
-      {replyText && (
+      {showRawReply && rawReplyContent ? (
         <div className={styles.streamingReplyWrap} data-scroll-anchor-block="true">
-          <MarkdownView
-            content={replyText}
-            mode={isTurnActive && isStreaming ? "streaming" : "static"}
-            showCaret={isTurnActive && isStreaming && live.phase === "streaming"}
-            taskId={taskId}
-            baseDir={baseDir}
-            onOpenFile={onOpenFile}
-            knownFileRefs={knownFileRefs}
-            mountedSlugs={mountedSlugs}
-          />
+          <div className={styles.rawMarkdownSurface}>
+            <div className={styles.rawMarkdownBar}>
+              <span>{t("tasks.run.rawMarkdownLabel")}</span>
+            </div>
+            <pre className={styles.rawMarkdownPre}>
+              <code>{rawReplyContent}</code>
+            </pre>
+          </div>
         </div>
+      ) : (
+        replyText && (
+          <div className={styles.streamingReplyWrap} data-scroll-anchor-block="true">
+            <MarkdownView
+              content={replyText}
+              mode={isTurnActive && isStreaming ? "streaming" : "static"}
+              showCaret={isTurnActive && isStreaming && live.phase === "streaming"}
+              taskId={taskId}
+              baseDir={baseDir}
+              onOpenFile={onOpenFile}
+              knownFileRefs={knownFileRefs}
+              mountedSlugs={mountedSlugs}
+            />
+          </div>
+        )
       )}
 
       {!isTurnActive && showStoppedAfterReply && (

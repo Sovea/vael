@@ -13,7 +13,7 @@
   <a href="#connect-a-remote-machine">Remote machines</a> &nbsp;/&nbsp;
   <a href="#what-vael-does">Capabilities</a> &nbsp;/&nbsp;
   <a href="#development--packaging">Development</a> &nbsp;/&nbsp;
-  <a href="#documentation">Docs</a>
+  <a href="#documentation--license">Docs</a>
 </p>
 
 <br />
@@ -70,15 +70,15 @@ vael node connect <vael-pair://...>
 
 ## What Vael does
 
-| Area                               | Capabilities                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| :--------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Task-first workspaces**          | Start tasks without picking a repo first. Mount one or multiple repositories on demand—defaulting to direct local checkouts with automatic Git worktree fallback, per-repo locks, and isolated port slots.                                                                                                                                                                                                                                   |
-| **Multi-repo context & skills**    | Discovers `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and repo skills automatically, projecting collision-free `<repo>--<skill>` symlinks while keeping deep repo work scoped to its own directory.                                                                                                                                                                                                                                               |
-| **ACP agents & routing**           | Integrates `claude-acp`, `codex-acp`, `antigravity-acp`, `gemini`, `opencode`, and other agents from the Official ACP Registry via `@agentclientprotocol/sdk`. Route work with `@preset` chips, live schedulability filtering, parallel fan-out, on-demand cross-family review, and session-preserving model handoffs.                                                                                                                       |
-| **Live run control**               | Follow streaming work through the Living Ledger and Active Frontier timeline. Queue follow-ups or steer active runs mid-flight, adjust run permissions live, resolve inline tool approvals, track commit-anchored evidence artifacts with staleness detection, and preview or download workspace files, diffs, images, and sandboxed HTML deliverables.                                                                                      |
-| **[Bot connections](docs/bot.md)** | Pair a DingTalk group or direct chat in **Settings → Bots → Channels** or with `vael bot connect dingtalk`. Configure [replies](docs/bot.md#behavior-and-replies) and review requests in **Bot conversations**. [Feishu](docs/bot.md#run-feishu-in-the-foreground) supports direct messages in the foreground gateway.                                                                                                                       |
-| **Browser-first PWA & Desktop**    | Installable React 19 + `@base-ui/react` Mission Control UI served same-origin by `vaeld` over HTTP or native HTTPS/WSS (with zero-downtime cert hot-reload), standalone desktop & mobile windows, browser badges, Web Push, curated or custom OKLCH themes, plus an optional Electron desktop shell (`apps/desktop`) with multi-Hub Launcher, sidecar supervisor, OS keychain, TOFU cert pinning, and authenticating reverse-proxy sessions. |
-| **Fault-tolerant & isolated**      | Synchronous SQLite WAL transactions with a Transactional Outbox, dispatch fencing, timestamped migrations with atomic pre-migration backups, Hub-to-Hub Handoff migration with split-brain locking, per-machine outbound proxies, WS-tunneled MCP/attachments, and ephemeral run-scoped tokens so credentials never enter the sandbox.                                                                                                       |
+| Area                               | Capabilities                                                                                                                                                                                                                                                       |
+| :--------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Task-first workspaces**          | Start tasks from plain intent without picking a repo first. Mount one or many repositories on demand with local-first checkouts, automatic Git worktree fallback, per-repo locks, and isolated port slots.                                                         |
+| **Multi-repo context & skills**    | Automatically discovers `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and repo skills, projecting collision-free `<repo>--<skill>` symlinks while keeping deep repo work scoped to its own directory.                                                                     |
+| **ACP agents & routing**           | Integrates `claude-acp`, `codex-acp`, `antigravity-acp`, `gemini`, `opencode`, and other Official ACP Registry agents. Route work with `@preset` chips, parallel fan-out, on-demand cross-family review, and session-preserving model handoffs.                    |
+| **Live run control**               | Stream runs in real time, queue follow-ups or steer active turns mid-flight, resolve inline tool approvals and decision cards, and inspect cross-repo diffs, workspace files, terminals, and commit-anchored evidence artifacts.                                   |
+| **[Bot connections](docs/bot.md)** | Pair DingTalk groups or direct chats in **Settings → Bots** or with `vael bot connect dingtalk`. Configure [replies](docs/bot.md#behavior-and-replies) and review access. The [Feishu gateway](docs/bot.md#run-feishu-in-the-foreground) supports direct messages. |
+| **Browser PWA & Desktop**          | Installable React 19 Mission Control PWA served same-origin by `vaeld` over HTTP or native HTTPS/WSS (with zero-downtime cert hot-reload, badges, and Web Push), plus an optional Electron desktop shell (`apps/desktop`) with multi-Hub management.               |
+| **Fault-tolerant & isolated**      | Atomic SQLite WAL transactions with a Transactional Outbox, dispatch fencing, pre-migration backups, Hub-to-Hub migration, per-machine outbound proxies, and ephemeral run-scoped tokens so credentials never enter the sandbox.                                   |
 
 > **Experimental:** Cross-family **Counsel** (querying independent model families side-by-side on a Lead answer) can be enabled in **Settings → Experimental**.
 
@@ -112,6 +112,7 @@ Run the full verification suite before submitting changes:
 
 ```bash
 pnpm version:check  # Verify all workspace manifests share one version
+pnpm i18n:check     # Validate i18n catalogs, ICU signatures, and dead keys
 pnpm format         # Biome format
 pnpm build          # Build core packages and Web UI
 pnpm typecheck      # Strict TypeScript check

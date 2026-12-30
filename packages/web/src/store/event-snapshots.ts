@@ -627,7 +627,7 @@ export interface ApplyClientSyncDeltaResult {
 }
 
 /**
- * Pure reducer that folds a protocol v3 coalesced `hello` delta (changed task summaries,
+ * Pure reducer that folds a coalesced `hello` delta (changed task summaries,
  * deleted task IDs, surgical selected-task run updates, and authoritative in-memory pending
  * permissions) into the client store with minimal allocations and zero redundant refetches.
  */

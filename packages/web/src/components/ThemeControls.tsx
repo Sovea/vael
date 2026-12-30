@@ -4,10 +4,12 @@ import { RadioGroup } from "@base-ui/react/radio-group";
 import { useT } from "@vael/i18n/react";
 import { Check, Copy, Download, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
 import { useState } from "react";
+import { copyTextToClipboard } from "../lib/clipboard.js";
 import {
   CURATED_PALETTE_PRESETS,
   contrastRatio,
   DEFAULT_CUSTOM_SEED,
+  DEFAULT_PALETTE_PREFERENCE,
   deriveCustomPaletteColors,
   hexToOklch,
   isPaletteId,
@@ -269,13 +271,10 @@ export function PalettePicker({
 
   async function handleCopyJson() {
     const recipe = serializeCustomPaletteRecipe(preference.custom);
-    try {
-      await navigator.clipboard.writeText(recipe);
-      setCopiedJson(true);
-      window.setTimeout(() => setCopiedJson(false), 1800);
-    } catch {
-      // Clipboard unavailable in insecure context
-    }
+    const copied = await copyTextToClipboard(recipe);
+    if (!copied) return;
+    setCopiedJson(true);
+    window.setTimeout(() => setCopiedJson(false), 1800);
   }
 
   function handleApplyImport() {
@@ -541,7 +540,10 @@ export function PalettePicker({
                 onClick={() => {
                   setHexDraft(null);
                   setInputClamped(false);
-                  onChange({ id: "velvet", custom: { ...DEFAULT_CUSTOM_SEED } });
+                  onChange({
+                    id: DEFAULT_PALETTE_PREFERENCE.id,
+                    custom: { ...DEFAULT_CUSTOM_SEED },
+                  });
                 }}
               >
                 <RotateCcw size={12} />

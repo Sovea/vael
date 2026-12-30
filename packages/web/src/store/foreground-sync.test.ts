@@ -1,4 +1,5 @@
 import {
+  CLIENT_PROTOCOL_VERSION,
   HOST_BRIDGE_GLOBAL_KEY,
   HOST_BRIDGE_PROTOCOL_VERSION,
   type HostBridge,
@@ -402,7 +403,7 @@ describe("foreground resume and silent zombie socket probe", () => {
 
       // 4) Zombie half-open socket: after idle pause, no pong arrives within 2.2s ->
       //    force-closes dead socket and opens a fresh socket.
-      //    With protocol v3 coalesced delta sync:
+      //    With coalesced delta sync:
       //    - `up_to_date` hello triggers ZERO listTasks/getTask HTTP requests while reconciling
       //      in-memory pendingPermissions!
       //    - `delta` hello folds changed tasks + surgical selectedTask runs with ZERO listTasks!
@@ -442,7 +443,7 @@ describe("foreground resume and silent zombie socket probe", () => {
             jsonrpc: "2.0",
             id: helloReq.id,
             result: {
-              protocolVersion: 3,
+              protocolVersion: CLIENT_PROTOCOL_VERSION,
               syncEpoch: "ep_1",
               syncMode: "up_to_date",
               latestSeq: 42,
@@ -489,7 +490,7 @@ describe("foreground resume and silent zombie socket probe", () => {
             jsonrpc: "2.0",
             id: 1,
             result: {
-              protocolVersion: 3,
+              protocolVersion: CLIENT_PROTOCOL_VERSION,
               syncEpoch: "ep_2",
               syncMode: "full_resync",
               latestSeq: 99,

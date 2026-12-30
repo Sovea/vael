@@ -17,7 +17,7 @@ import {
   type UpdateStrategy,
   VaelError,
 } from "@vael/shared";
-import { controlIpcEndpoint } from "./control-ipc.js";
+import { controlIpcDescriptorPath, controlIpcEndpoint } from "./control-ipc.js";
 import {
   type ExecManagedFn,
   execManaged,
@@ -530,6 +530,10 @@ export function buildDetachedUpdaterHelperScript(
   const stopRun = fmtInvocation(stopInvocation);
   const startRun = fmtInvocation(startInvocation);
   const primaryIpcEndpoint = controlIpcEndpoint(options.kind, resolvedDataDir, { platform });
+  const primaryIpcDescriptor =
+    platform === "win32"
+      ? controlIpcDescriptorPath(options.kind, resolvedDataDir, { platform })
+      : null;
 
   const resolvedCoLocatedNodeDir =
     options.kind === "daemon" && options.coLocatedNodeDataDir
@@ -539,6 +543,10 @@ export function buildDetachedUpdaterHelperScript(
     ? {
         dataDir: resolvedCoLocatedNodeDir,
         ipcEndpoint: controlIpcEndpoint("node", resolvedCoLocatedNodeDir, { platform }),
+        ipcDescriptor:
+          platform === "win32"
+            ? controlIpcDescriptorPath("node", resolvedCoLocatedNodeDir, { platform })
+            : null,
         restartRun: fmtInvocation(
           resolveSpawnInvocation(
             BRAND.cli,
@@ -579,7 +587,7 @@ export function buildDetachedUpdaterHelperScript(
         fs.appendFileSync(logPath, "[" + new Date().toISOString() + "] " + msg + "\\n");
       } catch {}
     };
-    const sendIpc = (endpoint, payload) => new Promise((resolve) => {
+    const sendIpcRaw = (target, payload) => new Promise((resolve) => {
       let settled = false;
       let buf = "";
       const finish = (val) => {
@@ -589,7 +597,7 @@ export function buildDetachedUpdaterHelperScript(
         try { sock.destroy(); } catch {}
         resolve(val);
       };
-      const sock = net.createConnection(endpoint);
+      const sock = typeof target === "string" ? net.createConnection(target) : net.createConnection(target.port, target.host);
       const timer = setTimeout(() => finish(null), 2000);
       sock.once("connect", () => {
         sock.write(JSON.stringify(payload) + "\\n", "utf8");
@@ -609,6 +617,18 @@ export function buildDetachedUpdaterHelperScript(
       });
       sock.once("error", () => finish(null));
     });
+    const sendIpc = async (endpoint, payload, descriptorPath) => {
+      if (descriptorPath) {
+        try {
+          const desc = JSON.parse(fs.readFileSync(descriptorPath, "utf8"));
+          if (desc && desc.transport === "tcp" && desc.host === "127.0.0.1" && Number.isInteger(desc.port) && desc.port > 0 && typeof desc.token === "string") {
+            const tcpRes = await sendIpcRaw({ host: "127.0.0.1", port: desc.port }, { ...payload, token: desc.token });
+            if (tcpRes) return tcpRes;
+          }
+        } catch {}
+      }
+      return await sendIpcRaw(endpoint, payload);
+    };
     const parseRestartJson = (label, rawOut) => {
       const trimmed = String(rawOut || "").trim();
       if (!trimmed) {
@@ -646,7 +666,7 @@ export function buildDetachedUpdaterHelperScript(
       let coLocatedRunning = false;
       try {
         if (coLocated) {
-          const st = await sendIpc(coLocated.ipcEndpoint, { action: "status" });
+          const st = await sendIpc(coLocated.ipcEndpoint, { action: "status" }, coLocated.ipcDescriptor);
           coLocatedRunning = Boolean(st && st.ok);
         }
         if (${JSON.stringify(stopBeforeInstall)}) {
@@ -681,7 +701,7 @@ export function buildDetachedUpdaterHelperScript(
             if (stoppedCoLocatedBeforeInstall) {
               try { run("recovery-start-node", coLocated.startRun); } catch {}
             } else {
-              await sendIpc(coLocated.ipcEndpoint, { action: "undrain" });
+              await sendIpc(coLocated.ipcEndpoint, { action: "undrain" }, coLocated.ipcDescriptor);
             }
           }
         }
@@ -696,7 +716,7 @@ export function buildDetachedUpdaterHelperScript(
             log("Recovery start failed: " + (recErr && recErr.message ? recErr.message : String(recErr)));
           }
         } else {
-          const undrainRes = await sendIpc(${JSON.stringify(primaryIpcEndpoint)}, { action: "undrain" });
+          const undrainRes = await sendIpc(${JSON.stringify(primaryIpcEndpoint)}, { action: "undrain" }, ${JSON.stringify(primaryIpcDescriptor)});
           if (undrainRes && undrainRes.ok) {
             log("Cleared draining state on existing process after update failure.");
           }

@@ -2,6 +2,7 @@ import { useT } from "@vael/i18n/react";
 import { BRAND, defaultHubUrl } from "@vael/shared";
 import { Check, ChevronRight, Copy, Eye, EyeOff, Loader2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { copyTextToClipboard } from "../lib/clipboard.js";
 import { isCoarsePointerDevice } from "../lib/input-device.js";
 import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/auth-gate.module.css";
@@ -54,13 +55,10 @@ export function HubAuthGate() {
   }
 
   async function copyCommand(which: "cat" | "cli", value: string) {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopiedCmd(which);
-      window.setTimeout(() => setCopiedCmd(null), 1800);
-    } catch {
-      // Ignore clipboard failure
-    }
+    const copied = await copyTextToClipboard(value);
+    if (!copied) return;
+    setCopiedCmd(which);
+    window.setTimeout(() => setCopiedCmd(null), 1800);
   }
 
   const tone = verified ? "verified" : isMismatch ? "mismatch" : "required";

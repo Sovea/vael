@@ -406,7 +406,10 @@ export class LocalInProcessNode implements NodeExecutor {
   }
 
   async dispose(): Promise<void> {
-    await this.acpAdapter.disposeWarmPools();
+    await Promise.all([
+      this.acpAdapter.disposeWarmPools(),
+      this.worktreeManager.trashReaper.dispose(),
+    ]);
   }
 
   ensureTaskWorkspace(input: {

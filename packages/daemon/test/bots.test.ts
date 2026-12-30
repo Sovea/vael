@@ -1,13 +1,6 @@
 import { randomUUID } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { LocalInProcessNode, MockProviderAdapter } from "@vael/node";
@@ -30,7 +23,7 @@ import {
 } from "@vael/shared";
 import { botActor, botInstallation } from "@vael/shared/bot-identity";
 import Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as processApi from "../src/bot-process.js";
 import { VaelControlPlane } from "../src/control-plane.js";
 import { VaelServer } from "../src/server.js";
@@ -93,11 +86,12 @@ describe("Managed bot connections", () => {
     });
     start();
   });
-  afterEach(() => {
+  afterAll(() => launch.mockRestore());
+  afterEach(async () => {
     vi.unstubAllEnvs();
     vi.useRealTimers();
-    cp.stop();
-    rmSync(root, { recursive: true, force: true });
+    await cp.stopAsync();
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   async function request(url = BOT_API as string, body?: unknown, token = admin) {
     return server.app.request(url, {
@@ -181,7 +175,7 @@ describe("Managed bot connections", () => {
       ALTER TABLE tasks DROP COLUMN bot_instructions;
       DELETE FROM _vael_migrations WHERE id = '202612240917_task_bot_instructions';
     `);
-    cp.stop();
+    await cp.stopAsync();
     start();
     const execute = vi.spyOn(registerMock().node, "executeRun");
     expect((await view()).preferences).toEqual(defaults);
@@ -213,7 +207,7 @@ describe("Managed bot connections", () => {
     expect(execute).toHaveBeenCalledTimes(3);
     for (const [input] of execute.mock.calls) expect(input).not.toHaveProperty("botInstructions");
 
-    cp.stop();
+    await cp.stopAsync();
     start();
     const bot = await view();
     expect(bot.cardStatus).toBeUndefined();
@@ -290,7 +284,7 @@ describe("Managed bot connections", () => {
     await submit("Inherit");
     expect(execute.mock.calls[1]?.[0].botInstructions).toContain(preferences.instructions);
     await act({ action: "preferences", preferences: {} });
-    cp.stop();
+    await cp.stopAsync();
     start();
     const resumed = vi.spyOn(registerMock().node, "executeRun");
     await submit("Follow up", taskId);
@@ -392,7 +386,7 @@ describe("Managed bot connections", () => {
     expect((await view()).chats).toEqual([]);
     expect(cp.getTask(taskId).botOrigin).toEqual(expected);
     await act({ action: "disconnect" });
-    cp.stop();
+    await cp.stopAsync();
     start();
     expect((await list()).connections).toEqual([]);
     expect(cp.getTask(taskId).botOrigin).toEqual(expected);
@@ -460,7 +454,7 @@ describe("Managed bot connections", () => {
       ALTER TABLE tasks DROP COLUMN bot_origin_json;
       DELETE FROM _vael_migrations WHERE id = '202612240754_task_bot_origin';
     `);
-    cp.stop();
+    await cp.stopAsync();
     start();
     expect((await view()).chats[0]).toMatchObject({
       paused: true,
@@ -504,7 +498,7 @@ describe("Managed bot connections", () => {
         '202612280530_add_run_transcripts_table', '202612281600_transcript_cold_storage'
       );
     `);
-    cp.stop();
+    await cp.stopAsync();
     start();
     expect(cp.sqlite.prepare("SELECT transcript_json FROM runs WHERE id = ?").get(run.id)).toEqual({
       transcript_json: null,
@@ -653,7 +647,7 @@ describe("Managed bot connections", () => {
   });
 
   it("reports the current default lead independently of channel status", async () => {
-    cp.stop();
+    await cp.stopAsync();
     start(origin, false);
     expect(await paired()).toMatchObject({ status: "online", defaultLeadAgentId: "" });
     cp.updateSettings({ defaultLeadAgentId: "test-provider" });
@@ -936,7 +930,7 @@ describe("Managed bot connections", () => {
       expect(stored).not.toContain(secret);
       expect(listed).not.toContain(secret);
     }
-    cp.stop();
+    await cp.stopAsync();
     start();
     expect((await view()).chats[0]?.health).toEqual(health);
     expect(config.active?.chats).toEqual([chat]);
@@ -1044,14 +1038,14 @@ describe("Managed bot connections", () => {
     expect((await act({ action: "pause" })).status).toBe(200);
     expect(stop).toHaveBeenCalledOnce();
     oldWorker({ type: "bind", owner, chat: dm, messageId: "stale" });
-    cp.stop();
+    await cp.stopAsync();
     const newPort = "http://127.0.0.1:10344";
     start(newPort);
     expect(launch).toHaveBeenCalledOnce();
     expect((await view()).status).toBe("paused");
     await act({ action: "resume" });
     expect(config.active).toEqual({ ...oldConfig, hubUrl: newPort });
-    cp.stop();
+    await cp.stopAsync();
     start(newPort);
     expect(launch).toHaveBeenCalledTimes(3);
     expect(config.active).toEqual({ ...oldConfig, hubUrl: newPort });
@@ -1149,7 +1143,7 @@ describe("Managed bot connections", () => {
     const path = `${BOT_API}/scan`;
     expect((await list()).scanAvailable).toBe(false);
     expect((await request(path, {})).status).toBe(501);
-    cp.stop();
+    await cp.stopAsync();
     vi.stubEnv(`${BRAND.envPrefix}DINGTALK_REGISTRATION_SOURCE`, "test-source");
     start();
     expect((await list()).scanAvailable).toBe(true);

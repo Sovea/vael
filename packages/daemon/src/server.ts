@@ -639,8 +639,7 @@ export class VaelServer {
               },
             );
         const onError = (err: Error) => {
-          this.controlPlane.stop();
-          reject(err);
+          void this.controlPlane.stopAsync().finally(() => reject(err));
         };
         (srv as HttpServer | https.Server | Http2SecureServer).once("error", onError);
       },
@@ -1805,7 +1804,7 @@ export class VaelServer {
       });
     }
 
-    this.controlPlane.stop();
+    await this.controlPlane.stopAsync();
   }
 }
 

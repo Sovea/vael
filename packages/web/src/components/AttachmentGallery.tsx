@@ -32,6 +32,7 @@ import {
   fetchAuthenticatedAttachmentUrl,
   getCachedOrDirectAttachmentUrl,
 } from "../api/client.js";
+import { copyTextToClipboard } from "../lib/clipboard.js";
 import styles from "../styles/attachments.module.css";
 import { Button, Checkbox, Dialog, Input, SegmentedControl } from "../ui/index.js";
 
@@ -586,7 +587,8 @@ export function AttachmentTextModal({
                 type="button"
                 className={styles.textModalActionBtn}
                 onClick={() => {
-                  void navigator.clipboard.writeText(text).then(() => {
+                  void copyTextToClipboard(text).then((copied) => {
+                    if (!copied) return;
                     setCopied(true);
                     window.setTimeout(() => setCopied(false), 1600);
                   });

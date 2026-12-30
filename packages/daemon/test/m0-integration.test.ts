@@ -59,8 +59,8 @@ describe("Vael M0 End-to-End Integration", () => {
   });
 
   afterEach(async () => {
-    cp.stop();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await cp.stopAsync();
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("supports repo-less task creation, port isolation, and clientRequestId idempotency", async () => {

@@ -68,8 +68,8 @@ export function applyResolvedTheme(theme: ResolvedTheme, customThemeColor?: stri
   if (host.setTitleBarTheme) {
     void host.setTitleBarTheme({
       theme,
-      backgroundColor: theme === "light" ? "#fdfdff" : "#0e0f14",
-      symbolColor: theme === "light" ? "#151422" : "#a2a0b8",
+      backgroundColor: theme === "light" ? "#fcfcfc" : "#101011",
+      symbolColor: theme === "light" ? "#151518" : "#a2a2ac",
       height: 44,
     });
   }

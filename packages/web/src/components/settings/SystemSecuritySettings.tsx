@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getSavedAuthToken, vaelApi } from "../../api/client.js";
+import { copyTextToClipboard } from "../../lib/clipboard.js";
 import { useVaelStore } from "../../store/vael-store.js";
 import generalStyles from "../../styles/general.module.css";
 import styles from "../../styles/settings-shell.module.css";
@@ -307,13 +308,10 @@ export function SystemSecuritySettings() {
   const tlsEnableCommand = `${BRAND.cli} daemon start --host 0.0.0.0 --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem`;
 
   async function handleCopyTlsCommand() {
-    try {
-      await navigator.clipboard.writeText(tlsEnableCommand);
-      setCopiedTlsCmd(true);
-      window.setTimeout(() => setCopiedTlsCmd(false), 1800);
-    } catch {
-      // Ignore clipboard permission errors
-    }
+    const copied = await copyTextToClipboard(tlsEnableCommand);
+    if (!copied) return;
+    setCopiedTlsCmd(true);
+    window.setTimeout(() => setCopiedTlsCmd(false), 1800);
   }
 
   async function handleSaveHubToken(e: React.FormEvent) {

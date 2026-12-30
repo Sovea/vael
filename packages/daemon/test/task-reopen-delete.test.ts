@@ -62,8 +62,8 @@ describe("Task Archive, Reopen, and Delete lifecycle", () => {
   });
 
   afterEach(async () => {
-    cp.stop();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await cp.stopAsync();
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("reopens an archived direct-mount task and falls back to worktree if local checkout is occupied", async () => {

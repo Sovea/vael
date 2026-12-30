@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { chatState, remainingTime } from "../../lib/bots.js";
+import { copyTextToClipboard } from "../../lib/clipboard.js";
 import styles from "../../styles/bots.module.css";
 import ui from "../../styles/ui.module.css";
 
@@ -121,12 +122,7 @@ export function Command({
     return () => window.clearTimeout(timer);
   }, [result]);
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(text);
-      setResult("copied");
-    } catch {
-      setResult("manual");
-    }
+    setResult((await copyTextToClipboard(text)) ? "copied" : "manual");
   }
   return (
     <div>

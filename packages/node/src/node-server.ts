@@ -369,12 +369,36 @@ export class VaelNodeServer {
   async stop(): Promise<void> {
     await this.session.dispose();
     if (this.wss) {
-      await new Promise<void>((resolve) => this.wss?.close(() => resolve()));
+      const wss = this.wss;
       this.wss = null;
+      for (const client of wss.clients) {
+        try {
+          client.terminate();
+        } catch {
+          // Ignore already-closed WebSocket clients during shutdown
+        }
+      }
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
     }
     if (this.httpServer) {
-      await new Promise<void>((resolve) => this.httpServer?.close(() => resolve()));
+      const srv = this.httpServer;
       this.httpServer = null;
+      if ("closeIdleConnections" in srv && typeof srv.closeIdleConnections === "function") {
+        srv.closeIdleConnections();
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          if ("closeAllConnections" in srv && typeof srv.closeAllConnections === "function") {
+            srv.closeAllConnections();
+          }
+          resolve();
+        }, 1_500);
+        timer.unref();
+        srv.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
     }
   }
 

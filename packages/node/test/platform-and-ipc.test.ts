@@ -1,12 +1,17 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  controlIpcDescriptorPath,
   controlIpcEndpoint,
+  readLocalControlDescriptor,
   sendLocalControlCommand,
   startLocalControlServer,
 } from "../src/control-ipc.js";
+import { VaelNodeServer } from "../src/node-server.js";
 import {
   decodeProcessOutput,
   detectDownloadedArtifactFormat,
@@ -549,5 +554,130 @@ describe("Layer 2: cross-platform Local Control IPC", () => {
 
     const afterClose = await sendLocalControlCommand("node", tmpRoot, "status");
     expect(afterClose.reachable).toBe(false);
+  });
+
+  it("VaelNodeServer.stop() resolves promptly even when an HTTP keep-alive socket is open", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "vael-node-stop-keepalive-"));
+
+    const server = new VaelNodeServer({
+      nodeId: "node_keepalive_test",
+      name: "keepalive-test",
+      dataDir: tmpRoot,
+      host: "127.0.0.1",
+      port: 0,
+      enableMockAgent: true,
+    });
+    const bound = await server.start();
+    const agent = new http.Agent({ keepAlive: true, keepAliveMsecs: 30_000 });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const req = http.get(`http://127.0.0.1:${bound.port}/health`, { agent }, (res) => {
+          res.resume();
+          res.once("end", () => resolve());
+        });
+        req.once("error", reject);
+      });
+
+      const startedAt = Date.now();
+      await server.stop();
+      const elapsedMs = Date.now() - startedAt;
+      expect(elapsedMs).toBeLessThan(2_000);
+    } finally {
+      agent.destroy();
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("uses authenticated loopback TCP + descriptor file on Windows and rejects unauthorized clients", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "vael-win-tcp-ipc-"));
+    let shutdownRequested = false;
+    try {
+      const handle = await startLocalControlServer({
+        kind: "node",
+        dataDir: tmpRoot,
+        platform: "win32",
+        handlers: {
+          status: () => ({
+            kind: "node",
+            pid: process.pid,
+            activeRuns: 1,
+            draining: false,
+            mode: "join",
+          }),
+          shutdown: () => {
+            shutdownRequested = true;
+          },
+        },
+      });
+
+      try {
+        expect(handle.endpoint).toMatch(/^tcp:\/\/127\.0\.0\.1:\d+$/);
+        expect(handle.descriptorPath).toBe(
+          controlIpcDescriptorPath("node", tmpRoot, { platform: process.platform }),
+        );
+
+        const desc = await readLocalControlDescriptor("node", tmpRoot, {
+          platform: process.platform,
+        });
+        expect(desc).not.toBeNull();
+        expect(desc?.host).toBe("127.0.0.1");
+        expect(desc?.token.length).toBe(64);
+
+        // Unauthenticated raw TCP client must be rejected
+        const unauthRes = await new Promise<string>((resolve, reject) => {
+          const sock = net.createConnection(desc?.port ?? 0, "127.0.0.1");
+          let buf = "";
+          sock.once("connect", () => {
+            sock.write(`${JSON.stringify({ action: "status", token: "0".repeat(64) })}\n`);
+          });
+          sock.on("data", (chunk) => {
+            buf += chunk.toString("utf8");
+          });
+          sock.once("end", () => resolve(buf.trim()));
+          sock.once("error", reject);
+        });
+        expect(JSON.parse(unauthRes)).toEqual({ ok: false, error: "Unauthorized" });
+
+        // Authenticated client via sendLocalControlCommand succeeds
+        const statusRes = await sendLocalControlCommand("node", tmpRoot, "status", {
+          platform: "win32",
+        });
+        expect(statusRes.reachable).toBe(true);
+        if (statusRes.reachable) {
+          expect(statusRes.response.ok).toBe(true);
+          expect(statusRes.response.data?.pid).toBe(process.pid);
+        }
+
+        const shutRes = await sendLocalControlCommand("node", tmpRoot, "shutdown", {
+          platform: "win32",
+        });
+        expect(shutRes.reachable).toBe(true);
+        await new Promise((r) => setTimeout(r, 20));
+        expect(shutdownRequested).toBe(true);
+
+        // Overwriting descriptor with a newer instance's token prevents old handle.close() from deleting it
+        const newerDesc = {
+          version: 1 as const,
+          transport: "tcp" as const,
+          host: "127.0.0.1" as const,
+          port: 49999,
+          token: "f".repeat(64),
+          pid: process.pid + 1,
+          startedAt: Date.now(),
+        };
+        if (handle.descriptorPath) {
+          await writeFile(handle.descriptorPath, JSON.stringify(newerDesc), "utf8");
+        }
+      } finally {
+        await handle.close();
+      }
+
+      const afterCloseDesc = await readLocalControlDescriptor("node", tmpRoot, {
+        platform: process.platform,
+      });
+      expect(afterCloseDesc?.token).toBe("f".repeat(64));
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

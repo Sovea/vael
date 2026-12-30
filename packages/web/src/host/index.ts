@@ -56,8 +56,8 @@ export function installHostDocumentSync(bridge: HostBridge = getHostBridge()): (
       document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
     void bridge.setTitleBarTheme({
       theme: currentTheme,
-      backgroundColor: currentTheme === "light" ? "#fdfdff" : "#0e0f14",
-      symbolColor: currentTheme === "light" ? "#151422" : "#a2a0b8",
+      backgroundColor: currentTheme === "light" ? "#fcfcfc" : "#101011",
+      symbolColor: currentTheme === "light" ? "#151518" : "#a2a2ac",
       height: 44,
     });
   }

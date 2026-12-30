@@ -405,7 +405,7 @@ describe("Protocol v3 coalesced delta sync & incremental live stream (daemon int
       ws4.close();
     } finally {
       await server.stop();
-      await rm(tmpRoot, { recursive: true, force: true });
+      await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 });

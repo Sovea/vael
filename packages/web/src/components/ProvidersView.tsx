@@ -37,6 +37,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
+import { copyTextToClipboard } from "../lib/clipboard.js";
 import { getMachineBeaconState, resolveDefaultOnlineNodeId } from "../lib/machines.js";
 import {
   getAgentsForNode,
@@ -400,13 +401,10 @@ function ActiveAuthSessionBox({
 
   async function copySshCommand() {
     if (!sshForwardCmd) return;
-    try {
-      await navigator.clipboard.writeText(sshForwardCmd);
-      setCopiedSsh(true);
-      setTimeout(() => setCopiedSsh(false), 1800);
-    } catch {
-      // Ignore clipboard failure
-    }
+    const copied = await copyTextToClipboard(sshForwardCmd);
+    if (!copied) return;
+    setCopiedSsh(true);
+    setTimeout(() => setCopiedSsh(false), 1800);
   }
 
   useEffect(() => {
@@ -421,13 +419,10 @@ function ActiveAuthSessionBox({
   }, [elicitation]);
 
   async function copyUrl(url: string) {
-    try {
-      await navigator.clipboard.writeText(url);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Ignore clipboard failure
-    }
+    const copied = await copyTextToClipboard(url);
+    if (!copied) return;
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
   }
 
   async function handleFormSubmit(e: React.FormEvent) {

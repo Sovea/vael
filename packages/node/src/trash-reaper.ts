@@ -49,6 +49,7 @@ export class TrashReaper {
   private readonly queue: string[] = [];
   private readonly queuedSet = new Set<string>();
   private activeWorkers = 0;
+  private disposed = false;
   private drainWaiters: Array<() => void> = [];
 
   constructor(dataDir: string, options: TrashReaperOptions = {}) {
@@ -144,8 +145,33 @@ export class TrashReaper {
     });
   }
 
+  /**
+   * Stops scheduling new background deletions and waits for any in-flight `rm` workers to finish
+   * (bounded by `timeoutMs`) so shutdown / teardown does not race with active `.trash/` handles
+   * on Windows. Unstarted queued entries stay safely in `.trash/` for the next `sweepStaleTrash()`.
+   */
+  async dispose(timeoutMs = 5_000): Promise<void> {
+    this.disposed = true;
+    for (const queuedPath of this.queue.splice(0)) {
+      this.queuedSet.delete(queuedPath);
+    }
+    if (this.activeWorkers === 0) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        this.drain(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(0, timeoutMs));
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   private enqueueReap(trashPath: string): boolean {
-    if (this.queuedSet.has(trashPath)) return false;
+    if (this.disposed || this.queuedSet.has(trashPath)) return false;
     this.queuedSet.add(trashPath);
     this.queue.push(trashPath);
     this.pump();
@@ -153,6 +179,7 @@ export class TrashReaper {
   }
 
   private pump(): void {
+    if (this.disposed) return;
     while (this.activeWorkers < this.concurrency && this.queue.length > 0) {
       const next = this.queue.shift();
       if (!next) break;
