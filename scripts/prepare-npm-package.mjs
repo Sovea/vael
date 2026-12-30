@@ -176,7 +176,7 @@ async function main() {
       encoding: "utf8",
       mode: 0o755,
     });
-    binManifest[binName] = `./bin/${binName}.js`;
+    binManifest[binName] = `bin/${binName}.js`;
   }
 
   // Stage README and rewrite image asset paths so packaged READMEs render cleanly on both
