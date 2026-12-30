@@ -25,7 +25,7 @@
     "daemon",
     "vael"
   ],
-  "packageManager": "pnpm@12.4.1",
+  "packageManager": "pnpm@12.31.0",
   "engines": {
     "node": ">=22.0.0"
   },

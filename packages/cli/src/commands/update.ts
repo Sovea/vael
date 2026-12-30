@@ -12,6 +12,7 @@ import {
   BRAND,
   DEFAULT_NODE_LISTEN_PORT,
   isNewerVersion,
+  isPrereleaseVersion,
   isValidUpdateVersionTarget,
   readBrandEnv,
   resolveEffectiveRegistry,
@@ -295,6 +296,7 @@ export function registerUpdateCommands(program: Command, ctx: CliCommandContext)
             packageName: meta.packageName,
             registryUrl,
             updateStrategy: meta.updateStrategy,
+            currentVersion: meta.currentVersion,
           }).catch(() => null);
           const updateAvailable = isNewerVersion(latestVersion, meta.currentVersion);
           const payload = {
@@ -312,7 +314,10 @@ export function registerUpdateCommands(program: Command, ctx: CliCommandContext)
             console.log(`Registry: ${registryUrl}`);
             console.log(`Strategy: ${meta.updateStrategy}`);
             if (updateAvailable && latestVersion) {
-              console.log(`Run '${BRAND.cli} update' to upgrade to v${latestVersion}.`);
+              const upgradeCmd = isPrereleaseVersion(latestVersion)
+                ? `${BRAND.cli} update next`
+                : `${BRAND.cli} update`;
+              console.log(`Run '${upgradeCmd}' to upgrade to v${latestVersion}.`);
             } else if (latestVersion) {
               console.log("Already up to date.");
             }

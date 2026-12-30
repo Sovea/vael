@@ -133,6 +133,39 @@ export function compareSemver(a: string, b: string): -1 | 0 | 1 {
   return 0;
 }
 
+export function isPrereleaseVersion(version: string | null | undefined): boolean {
+  if (!version) return false;
+  const match = SEMVER_CORE_RE.exec(version.trim());
+  return Boolean(match?.[4]);
+}
+
+/**
+ * Picks the target latest version from an npm package's `dist-tags` map:
+ * - Stable installations only track `dist-tags.latest`.
+ * - Prerelease installations (e.g. `0.1.0-alpha.0`) consider both `dist-tags.latest` and
+ *   `dist-tags.next`, selecting whichever is higher so alpha/beta users receive newer
+ *   prereleases and graduate automatically once a higher stable release is published.
+ */
+export function selectLatestVersionFromDistTags(
+  distTags: Record<string, unknown> | null | undefined,
+  options?: {
+    currentVersion?: string | null;
+    fallbackVersion?: unknown;
+  },
+): string | null {
+  const latestRaw = distTags?.latest ?? options?.fallbackVersion;
+  const latest = typeof latestRaw === "string" && latestRaw.trim() ? latestRaw.trim() : null;
+  if (!isPrereleaseVersion(options?.currentVersion)) {
+    return latest;
+  }
+
+  const nextRaw = distTags?.next;
+  const next = typeof nextRaw === "string" && nextRaw.trim() ? nextRaw.trim() : null;
+  if (!next) return latest;
+  if (!latest) return next;
+  return compareSemver(next, latest) > 0 ? next : latest;
+}
+
 export function isNewerVersion(
   candidate: string | null | undefined,
   current: string | null | undefined,

@@ -246,13 +246,14 @@ describe("Unified local update lifecycle (probe, drain plan, and wait-idle rollb
     await mkdir(customDataDir, { recursive: true });
 
     // 1. systemd unit round-trip with user-added Environment= lines and custom --data-dir
+    const escapedCustomDataDir = customDataDir.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
     const rawSystemdUnit = [
       "[Unit]",
       "Description=Vael Daemon",
       "",
       "[Service]",
       "Type=simple",
-      `ExecStart="/usr/bin/node" "/opt/vael-v1/dist/bin.js" "--data-dir" "${customDataDir}"`,
+      `ExecStart="/usr/bin/node" "/opt/vael-v1/dist/bin.js" "--data-dir" "${escapedCustomDataDir}"`,
       'Environment="PATH=/usr/local/bin:/usr/bin"',
       'Environment="HTTP_PROXY=http://127.0.0.1:7890"',
       "Environment=VAEL_LOG_LEVEL=debug",

@@ -35,7 +35,7 @@ Vael separates the durable task ledger (`vaeld`), interchangeable coding agents 
 Requires **Node.js `>= 22`** (tested on Node 24 LTS) and **git**. Runs on macOS, Linux, and Windows.
 
 ```bash
-npm install -g @sovea/vael
+npm install -g @sovea/vael        # stable releases (or @sovea/vael@next for prereleases)
 vael daemon start
 ```
 
@@ -88,6 +88,7 @@ vael node connect <vael-pair://...>
 ```text
 packages/
 ├── shared/   # Zod schemas, domain contracts, branding, pairing & JSON-RPC types
+├── i18n/     # Typed ICU MessageFormat catalogs and locale loaders (en, zh-CN)
 ├── node/     # Repo mounts & worktrees, workspace projection, ACP runner, node client/server
 ├── mcp/      # vael-mcp stdio bridge for agent orchestration tools
 ├── daemon/   # vaeld control plane (SQLite WAL + Drizzle, Outbox, Hono HTTP/HTTPS + WS/WSS)

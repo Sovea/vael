@@ -13,6 +13,7 @@ import {
   PROXY_ENV_KEYS,
   readBrandEnv,
   resolveEffectiveRegistry,
+  selectLatestVersionFromDistTags,
   type UpdateStrategy,
   VaelError,
 } from "@vael/shared";
@@ -266,6 +267,7 @@ function encodeRegistryPackageName(packageName: string): string {
 async function queryLatestVersionViaRegistryHttp(options: {
   packageName: string;
   registryUrl: string;
+  currentVersion?: string;
   timeoutMs: number;
   proxy?: NodeProxyConfig;
   fetchFn: RegistryFetchFn;
@@ -289,11 +291,13 @@ async function queryLatestVersionViaRegistryHttp(options: {
       "dist-tags"?: Record<string, unknown>;
       version?: unknown;
     };
-    const latest = payload["dist-tags"]?.latest ?? payload.version;
-    if (typeof latest === "string" && latest.trim()) {
-      return { ok: true, version: latest.trim() };
-    }
-    return { ok: true, version: null };
+    return {
+      ok: true,
+      version: selectLatestVersionFromDistTags(payload["dist-tags"], {
+        currentVersion: options.currentVersion,
+        fallbackVersion: payload.version,
+      }),
+    };
   } catch {
     return { ok: false, status: null };
   }
@@ -302,7 +306,7 @@ async function queryLatestVersionViaRegistryHttp(options: {
 /**
  * Queries the latest published version of a package from the configured npm registry:
  * 1. Primary (tool-agnostic, zero-subprocess): queries the npm registry HTTP API directly
- *    via `fetchWithProxy` (abbreviated packument `dist-tags.latest`), avoiding `spawn ENOENT`
+ *    via `fetchWithProxy` (abbreviated packument `dist-tags`), avoiding `spawn ENOENT`
  *    even in stripped service environments.
  * 2. Fallback: falls back to the local package manager CLI (`pnpm`/`npm`) when direct HTTP
  *    fails (e.g. private registry requiring `.npmrc` auth tokens or custom enterprise CAs).
@@ -311,6 +315,7 @@ export async function queryLatestPackageVersion(options: {
   packageName: string;
   registryUrl: string;
   updateStrategy: UpdateStrategy;
+  currentVersion?: string;
   timeoutMs?: number;
   proxy?: NodeProxyConfig;
   fetchFn?: RegistryFetchFn;
@@ -323,6 +328,7 @@ export async function queryLatestPackageVersion(options: {
     const httpRes = await queryLatestVersionViaRegistryHttp({
       packageName: options.packageName,
       registryUrl: options.registryUrl,
+      currentVersion: options.currentVersion,
       timeoutMs,
       proxy: options.proxy,
       fetchFn: options.fetchFn ?? fetchWithProxy,
@@ -359,10 +365,9 @@ export async function queryLatestPackageVersion(options: {
   const parsed = JSON.parse(trimmed) as unknown;
   if (typeof parsed === "string") return parsed.trim() || null;
   if (parsed && typeof parsed === "object") {
-    const rec = parsed as Record<string, unknown>;
-    if (typeof rec.latest === "string" && rec.latest.trim()) {
-      return rec.latest.trim();
-    }
+    return selectLatestVersionFromDistTags(parsed as Record<string, unknown>, {
+      currentVersion: options.currentVersion,
+    });
   }
   return null;
 }

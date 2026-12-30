@@ -42,6 +42,7 @@ export interface UpdateServiceOptions {
     packageName: string;
     registryUrl: string;
     updateStrategy: RuntimePackageMetadata["updateStrategy"];
+    currentVersion?: string;
     proxy?: NodeProxyConfig;
   }) => Promise<string | null>;
   spawnHubUpdaterFn?: (options: {
@@ -206,6 +207,7 @@ export class UpdateService {
         packageName: this.meta.packageName,
         registryUrl: this.meta.registryUrl,
         updateStrategy: this.meta.updateStrategy,
+        currentVersion: this.meta.currentVersion,
         ...(proxy ? { proxy } : {}),
       });
       this.latestVersion = latest;

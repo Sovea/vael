@@ -222,6 +222,23 @@ describe("Unified toolchain environment & registry update resolution", () => {
     });
     expect(execCalled).toBe(true);
     expect(fallbackLatest).toBe("1.2.3");
+
+    // Prerelease install tracks dist-tags.next when newer than dist-tags.latest
+    const prereleaseLatest = await queryLatestPackageVersion({
+      packageName: "@sovea/vael",
+      registryUrl: "https://registry.npmjs.org/",
+      updateStrategy: "npm",
+      currentVersion: "0.1.0-alpha.0",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({ "dist-tags": { latest: "0.0.1-stage.0", next: "0.1.0-alpha.1" } }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+    });
+    expect(prereleaseLatest).toBe("0.1.0-alpha.1");
   });
 
   it("validates structured JSON restart output and rejects silent empty exit-0 no-ops", () => {

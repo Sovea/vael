@@ -20,7 +20,7 @@
     "@vael/shared": "workspace:*",
     "better-sqlite3": "^13.2.0",
     "drizzle-orm": "^0.45.4",
-    "hono": "^4.13.23",
+    "hono": "^4.13.28",
     "pino": "^10.4.0",
     "web-push": "^4.0.0",
     "ws": "^8.23.1",

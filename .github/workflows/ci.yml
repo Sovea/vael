@@ -42,9 +42,10 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Verify version synchronization and lint
+      - name: Verify version synchronization, i18n, and lint
         run: |
           pnpm version:check
+          pnpm i18n:check
           pnpm lint
 
       - name: Build, typecheck, and test
