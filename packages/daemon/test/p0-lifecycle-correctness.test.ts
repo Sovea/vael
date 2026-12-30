@@ -40,8 +40,8 @@ describe("P0 lifecycle correctness (locks, outbox recovery, dispatch gaps, termi
   });
 
   afterEach(async () => {
-    cp.stop();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await cp.stopAsync();
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("serializes startRun admission behind closeTask so a closing task never admits a run", async () => {

@@ -49,7 +49,9 @@ describe("Storage compaction, cold transcripts, and safe branch pruning", () => 
 
   it("migrates legacy uncompressed run_transcripts into hot+cold gzipped blobs and prunes settled tool events via compactDatabase", async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), "vael-storage-compact-"));
-    cleanups.push(() => rm(tmpDir, { recursive: true, force: true }));
+    cleanups.push(() =>
+      rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }),
+    );
 
     const mockAdapter = new MockProviderAdapter();
     const localNode = new LocalInProcessNode({
@@ -63,7 +65,7 @@ describe("Storage compaction, cold transcripts, and safe branch pruning", () => 
       outboxPollIntervalMs: 60_000,
     });
     await cp.start();
-    cleanups.push(() => cp.stop());
+    cleanups.push(() => cp.stopAsync());
 
     const task = await cp.createTask({ title: "Legacy Migration", defaultAgentId: "mock" });
     const run = await cp.startRun(task.id, {
@@ -154,7 +156,9 @@ describe("Storage compaction, cold transcripts, and safe branch pruning", () => 
 
   it("prunes merged and squash-merged vael branches on archive while preserving unmerged branches", async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), "vael-branch-prune-"));
-    cleanups.push(() => rm(tmpDir, { recursive: true, force: true }));
+    cleanups.push(() =>
+      rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }),
+    );
 
     const repoDir = path.join(tmpDir, "demo-repo");
     await createSampleRepo(repoDir);
@@ -170,7 +174,7 @@ describe("Storage compaction, cold transcripts, and safe branch pruning", () => 
       outboxPollIntervalMs: 60_000,
     });
     await cp.start();
-    cleanups.push(() => cp.stop());
+    cleanups.push(() => cp.stopAsync());
 
     const repo = await cp.registerLocalOrRemoteRepo({ localPath: repoDir });
 
@@ -253,7 +257,9 @@ describe("Storage compaction, cold transcripts, and safe branch pruning", () => 
 
   it("exposes multi-node storage observability, DB compaction, and one-click merged branch pruning over HTTP", async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), "vael-storage-http-"));
-    cleanups.push(() => rm(tmpDir, { recursive: true, force: true }));
+    cleanups.push(() =>
+      rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }),
+    );
 
     const repoDir = path.join(tmpDir, "demo-repo");
     await createSampleRepo(repoDir);

@@ -79,7 +79,7 @@ describe("Vael M2b Multi-Device Outbound WS Node Scheduling", () => {
 
   afterEach(async () => {
     await server.stop();
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   async function connectRepo(mockAdapter = new MockProviderAdapter()) {

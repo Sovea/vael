@@ -13,7 +13,7 @@ describe("TrashReaper (O(1) rename + bounded async disposal)", () => {
   });
 
   afterEach(async () => {
-    await rm(tmpRoot, { recursive: true, force: true });
+    await rm(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("atomically moves a directory into .trash and removes it asynchronously", async () => {
@@ -58,5 +58,22 @@ describe("TrashReaper (O(1) rename + bounded async disposal)", () => {
     expect(count).toBe(1);
     await reaper.drain();
     expect(existsSync(staleEntry)).toBe(false);
+  });
+
+  it("drains active workers on dispose() and refuses to enqueue new background removals", async () => {
+    const reaper = new TrashReaper(tmpRoot);
+    const targetDir = path.join(tmpRoot, "tasks", "tsk_dispose");
+    await mkdir(targetDir, { recursive: true });
+    await writeFile(path.join(targetDir, "file.txt"), "data", "utf8");
+
+    const res = await reaper.moveToTrash(targetDir, "dispose-test");
+    expect(res.trashed).toBe(true);
+    await reaper.dispose();
+    expect(reaper.getPendingCount()).toBe(0);
+
+    const lateEntry = path.join(reaper.trashDir, "late-entry");
+    await mkdir(lateEntry, { recursive: true });
+    expect(await reaper.sweepStaleTrash()).toBe(0);
+    expect(existsSync(lateEntry)).toBe(true);
   });
 });
