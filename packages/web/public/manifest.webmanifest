@@ -10,8 +10,8 @@
     "client_mode": "focus-existing"
   },
   "orientation": "any",
-  "background_color": "#0E0F14",
-  "theme_color": "#0E0F14",
+  "background_color": "#101011",
+  "theme_color": "#101011",
   "icons": [
     {
       "src": "/icons/icon-192-v5.png",

@@ -1,10 +1,10 @@
 /*
- * Vael Design Token System — Default Palette: Velvet Spectrum
+ * Vael Design Token System — Default Palette: Pure Monochrome (Mono)
  * Three-tier parametric architecture:
- *   1. Tinted Neutral Base (~88%): Deep Ink Obsidian (dark) / Crisp Ice Paper (light)
- *   2. Primary Theme (~6%): Iris Indigo (#8287F7 / #4F46E5) — live frontier, active focus, hover cues
- *   3. Companion Accent (~3%): Soft Lavender (#B38CFA / #784BF2) — subagents, steer, human decisions
- *   4. Calibrated Semantics (<3%): Mint Emerald (online/pass), Rose Coral (errors/destructive)
+ *   1. Neutral Base (~88%): Deep Charcoal (#101011 dark) / Clean Paper (#FCFCFC light)
+ *   2. Primary Theme (~6%): Crisp Ink (#F3F3F6 / #151518) — live frontier, active focus, hover cues
+ *   3. Companion Accent (~3%): Slate Graphite (#B5B5C2 / #52525C) — subagents, steer, human decisions
+ *   4. Calibrated Semantics (<3%): Mint Emerald (online/pass), Amber (approvals), Rose Coral (errors)
  *
  * All tokens below are also dynamically overridden at runtime by `src/lib/palette.ts`
  * when the user switches curated presets or tunes a custom OKLCH palette.
@@ -16,44 +16,44 @@
   --host-inset-left: 0px;
   --host-inset-right: 0px;
   --host-inset-top: 0px;
-  --vael-parchment: #f3f2fc;
-  --vael-iron: #0e0f14;
+  --vael-parchment: #f3f3f6;
+  --vael-iron: #101011;
   --vael-moss: #4ec49c;
-  --vael-amber: #b38cfa;
+  --vael-amber: #b5b5c2;
 
-  --bg-canvas: #0e0f14;
-  --bg-rail: #14151c;
-  --bg-surface: #1a1b24;
-  --bg-surface-hover: #21222f;
-  --bg-surface-raised: #292a3a;
-  --bg-input: #12131a;
-  --bg-code: #12131a;
-  --bg-user-turn: #171822;
-  --bg-task-selected: #20212e;
+  --bg-canvas: #101011;
+  --bg-rail: #151517;
+  --bg-surface: #1b1b1e;
+  --bg-surface-hover: #222226;
+  --bg-surface-raised: #2a2a2f;
+  --bg-input: #131315;
+  --bg-code: #131315;
+  --bg-user-turn: #18181b;
+  --bg-task-selected: #222226;
 
-  --border-hairline: rgba(242, 240, 255, 0.065);
-  --border-subtle: rgba(242, 240, 255, 0.105);
-  --border-strong: rgba(242, 240, 255, 0.19);
+  --border-hairline: rgba(244, 244, 248, 0.065);
+  --border-subtle: rgba(244, 244, 248, 0.105);
+  --border-strong: rgba(244, 244, 248, 0.19);
 
-  --text-primary: #f3f2fc;
-  --text-secondary: #a2a0b8;
-  --text-muted: #6d6b85;
+  --text-primary: #f3f3f6;
+  --text-secondary: #a2a2ac;
+  --text-muted: #6e6e78;
 
   /* Crisp inverted ink primary CTA */
-  --accent: #f3f2fc;
+  --accent: #f3f3f6;
   --accent-hover: #ffffff;
-  --accent-soft: rgba(242, 240, 255, 0.075);
-  --accent-fg: #0e0f14;
-  --accent-disabled-bg: #21222f;
-  --accent-disabled-fg: #6d6b85;
+  --accent-soft: rgba(244, 244, 248, 0.075);
+  --accent-fg: #101011;
+  --accent-disabled-bg: #222226;
+  --accent-disabled-fg: #6e6e78;
 
   /* Primary Theme & Companion Accent */
-  --accent-theme: #8287f7;
-  --accent-theme-soft: rgba(130, 135, 247, 0.14);
-  --accent-theme-border: rgba(130, 135, 247, 0.42);
-  --accent-companion: #b38cfa;
-  --accent-companion-soft: rgba(179, 140, 250, 0.14);
-  --accent-companion-border: rgba(179, 140, 250, 0.38);
+  --accent-theme: #f3f3f6;
+  --accent-theme-soft: rgba(243, 243, 246, 0.14);
+  --accent-theme-border: rgba(243, 243, 246, 0.42);
+  --accent-companion: #b5b5c2;
+  --accent-companion-soft: rgba(181, 181, 194, 0.14);
+  --accent-companion-border: rgba(181, 181, 194, 0.38);
 
   /* Interactive & focal aliases */
   --accent-interactive: var(--accent-theme);
@@ -71,17 +71,17 @@
   --status-review-bg: rgba(78, 196, 156, 0.13);
   --status-failed: #eb6b7d;
   --status-failed-bg: rgba(235, 107, 125, 0.13);
-  --status-closed: #76748c;
-  --status-closed-bg: rgba(118, 116, 140, 0.12);
+  --status-closed: #767680;
+  --status-closed-bg: rgba(118, 118, 128, 0.12);
 
   /* Live response frontier (Living Ledger & Active Frontier) */
   --frontier-live: var(--accent-theme);
   --frontier-live-end: var(--accent-companion);
-  --frontier-live-soft: rgba(130, 135, 247, 0.15);
+  --frontier-live-soft: rgba(243, 243, 246, 0.15);
   --frontier-spine: var(--border-subtle);
   --frontier-done-node: var(--border-strong);
-  --frontier-shimmer-base: #aaa8c2;
-  --frontier-shimmer-peak: #f7f6ff;
+  --frontier-shimmer-base: #aaaab4;
+  --frontier-shimmer-peak: #ffffff;
 
   /* Inline reference tokens (quiet ink + subtle semantic prefix) */
   --ref-skill-fg: var(--text-primary);
@@ -146,42 +146,42 @@
 
 [data-theme="light"] {
   color-scheme: light;
-  --vael-parchment: #fdfdff;
-  --vael-iron: #151422;
+  --vael-parchment: #fcfcfc;
+  --vael-iron: #151518;
   --vael-moss: #177f5d;
-  --vael-amber: #784bf2;
+  --vael-amber: #52525c;
 
-  --bg-canvas: #fdfdff;
-  --bg-rail: #f4f4fa;
+  --bg-canvas: #fcfcfc;
+  --bg-rail: #f3f3f4;
   --bg-surface: #ffffff;
-  --bg-surface-hover: #eae8f6;
-  --bg-surface-raised: #dfdcf0;
+  --bg-surface-hover: #eaeaef;
+  --bg-surface-raised: #dfdfe6;
   --bg-input: #ffffff;
-  --bg-code: #f7f6fc;
-  --bg-user-turn: #f3f2fa;
+  --bg-code: #f5f5f6;
+  --bg-user-turn: #f2f2f3;
   --bg-task-selected: #ffffff;
 
-  --border-hairline: rgba(22, 18, 42, 0.065);
-  --border-subtle: rgba(22, 18, 42, 0.1);
-  --border-strong: rgba(22, 18, 42, 0.19);
+  --border-hairline: rgba(20, 20, 24, 0.065);
+  --border-subtle: rgba(20, 20, 24, 0.1);
+  --border-strong: rgba(20, 20, 24, 0.19);
 
-  --text-primary: #151422;
-  --text-secondary: #585572;
-  --text-muted: #8a86a3;
+  --text-primary: #151518;
+  --text-secondary: #5a5a63;
+  --text-muted: #8b8b94;
 
-  --accent: #151422;
-  --accent-hover: #29263e;
-  --accent-soft: rgba(22, 18, 42, 0.055);
+  --accent: #151518;
+  --accent-hover: #2b2b30;
+  --accent-soft: rgba(20, 20, 24, 0.055);
   --accent-fg: #ffffff;
-  --accent-disabled-bg: #efeff5;
-  --accent-disabled-fg: #9f9cb2;
+  --accent-disabled-bg: #efeff1;
+  --accent-disabled-fg: #a0a0a8;
 
-  --accent-theme: #4f46e5;
-  --accent-theme-soft: rgba(79, 70, 229, 0.09);
-  --accent-theme-border: rgba(79, 70, 229, 0.34);
-  --accent-companion: #784bf2;
-  --accent-companion-soft: rgba(120, 75, 242, 0.09);
-  --accent-companion-border: rgba(120, 75, 242, 0.32);
+  --accent-theme: #151518;
+  --accent-theme-soft: rgba(21, 21, 24, 0.09);
+  --accent-theme-border: rgba(21, 21, 24, 0.34);
+  --accent-companion: #52525c;
+  --accent-companion-soft: rgba(82, 82, 92, 0.09);
+  --accent-companion-border: rgba(82, 82, 92, 0.32);
 
   --accent-interactive: var(--accent-theme);
   --accent-interactive-soft: var(--accent-theme-soft);
@@ -197,16 +197,16 @@
   --status-review-bg: rgba(23, 127, 93, 0.09);
   --status-failed: #c9384d;
   --status-failed-bg: rgba(201, 56, 77, 0.09);
-  --status-closed: #706d85;
-  --status-closed-bg: rgba(112, 109, 133, 0.09);
+  --status-closed: #6f6f78;
+  --status-closed-bg: rgba(111, 111, 120, 0.09);
 
   --frontier-live: var(--accent-theme);
   --frontier-live-end: var(--accent-companion);
-  --frontier-live-soft: rgba(79, 70, 229, 0.1);
+  --frontier-live-soft: rgba(21, 21, 24, 0.1);
   --frontier-spine: var(--border-subtle);
   --frontier-done-node: var(--border-strong);
-  --frontier-shimmer-base: #585572;
-  --frontier-shimmer-peak: #151422;
+  --frontier-shimmer-base: #5a5a63;
+  --frontier-shimmer-peak: #151518;
 
   --ref-skill-fg: var(--text-primary);
   --ref-skill-prefix: var(--accent-companion);

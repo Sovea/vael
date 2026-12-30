@@ -134,7 +134,7 @@ describe("parametric OKLCH palette engine", () => {
       },
     };
 
-    expect(loadPalettePreference(storage).id).toBe("velvet");
+    expect(loadPalettePreference(storage).id).toBe("mono");
 
     savePalettePreference(
       {

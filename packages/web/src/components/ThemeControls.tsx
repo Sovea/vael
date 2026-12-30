@@ -8,6 +8,7 @@ import {
   CURATED_PALETTE_PRESETS,
   contrastRatio,
   DEFAULT_CUSTOM_SEED,
+  DEFAULT_PALETTE_PREFERENCE,
   deriveCustomPaletteColors,
   hexToOklch,
   isPaletteId,
@@ -541,7 +542,10 @@ export function PalettePicker({
                 onClick={() => {
                   setHexDraft(null);
                   setInputClamped(false);
-                  onChange({ id: "velvet", custom: { ...DEFAULT_CUSTOM_SEED } });
+                  onChange({
+                    id: DEFAULT_PALETTE_PREFERENCE.id,
+                    custom: { ...DEFAULT_CUSTOM_SEED },
+                  });
                 }}
               >
                 <RotateCcw size={12} />
