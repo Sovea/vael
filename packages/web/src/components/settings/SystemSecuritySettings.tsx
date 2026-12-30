@@ -1,4 +1,11 @@
-import { BRAND, defaultHubUrl, type HubTlsStatus, isNewerVersion } from "@vael/shared";
+import { useT } from "@vael/i18n/react";
+import {
+  BRAND,
+  defaultHubUrl,
+  type HubDrainStatus,
+  type HubTlsStatus,
+  isNewerVersion,
+} from "@vael/shared";
 import {
   ArrowRight,
   ArrowUpCircle,
@@ -12,8 +19,10 @@ import {
   Lock,
   LockOpen,
   LogOut,
+  Power,
   RefreshCw,
   Server,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getSavedAuthToken, vaelApi } from "../../api/client.js";
@@ -21,7 +30,7 @@ import { useVaelStore } from "../../store/vael-store.js";
 import generalStyles from "../../styles/general.module.css";
 import styles from "../../styles/settings-shell.module.css";
 import ui from "../../styles/ui.module.css";
-import { Button } from "../../ui/index.js";
+import { AlertDialog, Button } from "../../ui/index.js";
 import {
   SettingsPage,
   SettingsRowStack,
@@ -30,25 +39,30 @@ import {
   useSettingHighlight,
 } from "./SettingsLayout.js";
 
-function strategyLabel(strategy: "npm" | "pnpm" | "manual"): string {
-  if (strategy === "npm") return "npm global";
-  if (strategy === "pnpm") return "pnpm global";
-  return "Source / manual";
+function strategyLabel(
+  strategy: "npm" | "pnpm" | "manual",
+  t: ReturnType<typeof useT>["t"],
+): string {
+  if (strategy === "npm") return t("settings.system.updates.strategy.npm");
+  if (strategy === "pnpm") return t("settings.system.updates.strategy.pnpm");
+  return t("settings.system.updates.strategy.manual");
 }
 
-function formatCheckedAt(ts: number | null): string {
-  if (!ts) return "Not checked yet";
+function formatCheckedAt(
+  ts: number | null,
+  t: ReturnType<typeof useT>["t"],
+  format: ReturnType<typeof useT>["format"],
+): string {
+  if (!ts) return t("settings.system.updates.notCheckedYet");
   const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
-  if (diffSec < 45) return "Just now";
+  if (diffSec < 45) return t("settings.system.updates.justNow");
   if (diffSec < 3600) {
-    const mins = Math.round(diffSec / 60);
-    return `${mins} min${mins === 1 ? "" : "s"} ago`;
+    return t("settings.system.updates.minsAgo", { count: Math.round(diffSec / 60) });
   }
   if (diffSec < 86400) {
-    const hrs = Math.round(diffSec / 3600);
-    return `${hrs} hr${hrs === 1 ? "" : "s"} ago`;
+    return t("settings.system.updates.hrsAgo", { count: Math.round(diffSec / 3600) });
   }
-  return new Date(ts).toLocaleString();
+  return format.dateTime(ts, "short");
 }
 
 function isLoopbackHost(): boolean {
@@ -58,6 +72,7 @@ function isLoopbackHost(): boolean {
 }
 
 export function SystemSecuritySettings() {
+  const { t, rich, format } = useT();
   const nodes = useVaelStore((s) => s.nodes);
   const openSettings = useVaelStore((s) => s.openSettings);
   const systemUpdate = useVaelStore((s) => s.systemUpdate);
@@ -72,6 +87,9 @@ export function SystemSecuritySettings() {
   // Server & Updates state
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updatingServer, setUpdatingServer] = useState(false);
+  const [drainStatus, setDrainStatus] = useState<HubDrainStatus | null>(null);
+  const [drainBusy, setDrainBusy] = useState(false);
+  const [confirmRestartOpen, setConfirmRestartOpen] = useState(false);
   const [updateNotice, setUpdateNotice] = useState<{
     kind: "ok" | "error" | "info";
     text: string;
@@ -102,12 +120,30 @@ export function SystemSecuritySettings() {
     }
   }, []);
 
+  const loadDrainStatus = useCallback(async () => {
+    try {
+      const { drain } = await vaelApi.getSystemDrain();
+      setDrainStatus(drain);
+    } catch {
+      // Ignore on older hubs
+    }
+  }, []);
+
   useEffect(() => {
     void loadTlsStatus();
+    void loadDrainStatus();
     if (!systemUpdate) {
       void refreshSystemUpdate();
     }
-  }, [loadTlsStatus, refreshSystemUpdate, systemUpdate]);
+  }, [loadTlsStatus, loadDrainStatus, refreshSystemUpdate, systemUpdate]);
+
+  useEffect(() => {
+    if (!drainStatus?.draining) return;
+    const timer = window.setInterval(() => {
+      void loadDrainStatus();
+    }, 2_500);
+    return () => window.clearInterval(timer);
+  }, [drainStatus?.draining, loadDrainStatus]);
 
   const fleetVersionSummary = useMemo(() => {
     const current = systemUpdate?.currentVersion ?? serverVersion;
@@ -135,7 +171,7 @@ export function SystemSecuritySettings() {
       if (!updated) {
         setUpdateNotice({
           kind: "error",
-          text: "Could not reach the configured package registry.",
+          text: t("settings.system.updates.registryUnreachable"),
         });
         return;
       }
@@ -146,17 +182,24 @@ export function SystemSecuritySettings() {
       if (updated.updateAvailable && updated.latestVersion) {
         setUpdateNotice({
           kind: "info",
-          text: `Version v${updated.latestVersion} is available on ${updated.registryUrl}.`,
+          text: t("settings.system.updates.versionAvailableNotice", {
+            version: updated.latestVersion,
+            registryUrl: updated.registryUrl,
+          }),
         });
       } else if (updated.latestVersion) {
         setUpdateNotice({
           kind: "ok",
-          text: `Server is up to date (v${updated.currentVersion}).`,
+          text: t("settings.system.updates.upToDateNotice", { version: updated.currentVersion }),
         });
       } else {
         setUpdateNotice({
           kind: "info",
-          text: `Running v${updated.currentVersion} (${strategyLabel(updated.updateStrategy)}). No published release found on ${updated.registryUrl}.`,
+          text: t("settings.system.updates.noReleaseNotice", {
+            version: updated.currentVersion,
+            strategy: strategyLabel(updated.updateStrategy, t),
+            registryUrl: updated.registryUrl,
+          }),
         });
       }
     } finally {
@@ -168,23 +211,72 @@ export function SystemSecuritySettings() {
     setUpdatingServer(true);
     setUpdateNotice(null);
     try {
-      const { result } = await vaelApi.applyHubUpdate({
+      const { result, drain } = await vaelApi.applyHubUpdate({
         targetVersion: systemUpdate?.latestVersion ?? "latest",
+        waitForIdle: true,
       });
+      if (drain) {
+        setDrainStatus(drain);
+      }
       setUpdateNotice({
         kind: result.ok ? "ok" : "error",
         text: result.message,
       });
       if (result.ok) {
         void refreshSystemUpdate();
+        void loadDrainStatus();
       }
     } catch (err) {
       setUpdateNotice({
         kind: "error",
-        text: err instanceof Error ? err.message : "Failed to start server update.",
+        text: err instanceof Error ? err.message : t("settings.system.updates.applyError"),
       });
     } finally {
       setUpdatingServer(false);
+    }
+  }
+
+  async function handleScheduleRestart() {
+    setDrainBusy(true);
+    setUpdateNotice(null);
+    try {
+      const { drain } = await vaelApi.scheduleHubDrainRestart({ waitForIdle: true });
+      setDrainStatus(drain);
+      setConfirmRestartOpen(false);
+      setUpdateNotice({
+        kind: "info",
+        text:
+          drain.activeRuns > 0
+            ? t("settings.system.updates.restartScheduledWaiting", { count: drain.activeRuns })
+            : t("settings.system.updates.restartingNow"),
+      });
+    } catch (err) {
+      setUpdateNotice({
+        kind: "error",
+        text:
+          err instanceof Error ? err.message : t("settings.system.updates.scheduleRestartError"),
+      });
+    } finally {
+      setDrainBusy(false);
+    }
+  }
+
+  async function handleCancelScheduledRestart() {
+    setDrainBusy(true);
+    try {
+      const { drain } = await vaelApi.cancelHubDrainRestart();
+      setDrainStatus(drain);
+      setUpdateNotice({
+        kind: "ok",
+        text: t("settings.system.updates.restartCancelled"),
+      });
+    } catch (err) {
+      setUpdateNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : t("settings.system.updates.cancelRestartError"),
+      });
+    } finally {
+      setDrainBusy(false);
     }
   }
 
@@ -196,7 +288,7 @@ export function SystemSecuritySettings() {
       setTlsStatus(tls);
       setTlsNotice({
         kind: "ok",
-        text: "Reloaded TLS certificate from disk without dropping active connections.",
+        text: t("settings.system.tls.reloadedNotice"),
       });
     } catch (err) {
       void loadTlsStatus();
@@ -204,8 +296,8 @@ export function SystemSecuritySettings() {
         kind: "error",
         text:
           err instanceof Error
-            ? `Certificate reload failed (active certificate unchanged): ${err.message}`
-            : "Certificate reload failed; active certificate unchanged.",
+            ? t("settings.system.tls.reloadFailedDetail", { error: err.message })
+            : t("settings.system.tls.reloadFailed"),
       });
     } finally {
       setReloadingTls(false);
@@ -232,9 +324,12 @@ export function SystemSecuritySettings() {
     if (res.ok) {
       setHubTokenDraft("");
       setEditingHubToken(false);
-      setHubAuthNotice({ kind: "ok", text: "Hub token verified and saved in this browser." });
+      setHubAuthNotice({ kind: "ok", text: t("settings.system.auth.savedNotice") });
     } else {
-      setHubAuthNotice({ kind: "error", text: res.error ?? "Token rejected by hub." });
+      setHubAuthNotice({
+        kind: "error",
+        text: res.error ?? t("settings.system.auth.rejectedError"),
+      });
     }
     setSavingHubToken(false);
   }
@@ -261,14 +356,14 @@ export function SystemSecuritySettings() {
         ? "review"
         : "decision";
   const tlsBadgeLabel = certExpired
-    ? "Expired"
+    ? t("settings.system.tls.badge.expired")
     : certExpiringSoon
-      ? "Expiring soon"
+      ? t("settings.system.tls.badge.expiringSoon")
       : nativeTls
-        ? "Native HTTPS"
+        ? t("settings.system.tls.badge.nativeHttps")
         : isBrowserHttps
-          ? "HTTPS via proxy"
-          : "HTTP only";
+          ? t("settings.system.tls.badge.proxyHttps")
+          : t("settings.system.tls.badge.httpOnly");
 
   const validityPct = (() => {
     if (!nativeTls) return 0;
@@ -287,9 +382,12 @@ export function SystemSecuritySettings() {
   const validityTone = certExpired ? "error" : certExpiringSoon ? "warn" : "ok";
   const validUntilDate = tlsStatus?.validTo ? tlsStatus.validTo.slice(0, 10) : "—";
   const validUntilText = certExpired
-    ? `${validUntilDate} (expired)`
+    ? t("settings.system.tls.validUntilExpired", { date: validUntilDate })
     : tlsStatus?.daysRemaining !== null && tlsStatus?.daysRemaining !== undefined
-      ? `${validUntilDate} (${tlsStatus.daysRemaining}d left)`
+      ? t("settings.system.tls.validUntilDaysLeft", {
+          date: validUntilDate,
+          days: tlsStatus.daysRemaining,
+        })
       : validUntilDate;
   const sanSummary =
     tlsStatus && tlsStatus.sans.length > 0
@@ -298,11 +396,11 @@ export function SystemSecuritySettings() {
 
   return (
     <SettingsPage
-      title="System & Security"
-      subtitle="Control-plane version, software updates, bearer token authentication, and TLS certificates."
-      scopeLabel="Control plane"
+      title={t("settings.system.title")}
+      subtitle={t("settings.system.subtitle")}
+      scopeLabel={t("settings.scope.controlPlane")}
     >
-      <SettingsSection title="Server & Updates">
+      <SettingsSection title={t("settings.system.updates.sectionTitle")}>
         <div
           className={generalStyles.serverPanel}
           data-setting-id="system-updates"
@@ -314,26 +412,34 @@ export function SystemSecuritySettings() {
               <div className={generalStyles.versionHeadline}>
                 <Server size={15} color="var(--text-muted)" />
                 <span className={generalStyles.versionPrimary}>
-                  {BRAND.name} Server <span className="mono">v{displayVersion}</span>
+                  {rich(
+                    "settings.system.updates.serverHeadline",
+                    { version: displayVersion },
+                    { mono: (children) => <span className="mono">{children}</span> },
+                  )}
                 </span>
                 <span className={`${generalStyles.protocolTag} mono`}>
-                  Protocol v{systemUpdate?.protocolVersion ?? 1}
+                  {t("settings.system.updates.protocolTag", {
+                    version: systemUpdate?.protocolVersion ?? 1,
+                  })}
                 </span>
                 {systemUpdate && (
                   <span className={ui.badge} data-tone="closed">
-                    {strategyLabel(systemUpdate.updateStrategy)}
+                    {strategyLabel(systemUpdate.updateStrategy, t)}
                   </span>
                 )}
                 {systemUpdate?.updateAvailable && systemUpdate.latestVersion && (
                   <span className={generalStyles.updateReadyTag}>
-                    v{systemUpdate.latestVersion} available
+                    {t("settings.system.updates.availableTag", {
+                      version: systemUpdate.latestVersion,
+                    })}
                   </span>
                 )}
               </div>
               <span className={generalStyles.rowDesc}>
                 {systemUpdate?.updateStrategy === "manual"
-                  ? "Running from a local or source checkout. Automatic background checks are paused; you can still check manually."
-                  : "Updates resolve from the configured package registry and apply cleanly without interrupting active runs."}
+                  ? t("settings.system.updates.descManual")
+                  : t("settings.system.updates.descRegistry")}
               </span>
             </div>
 
@@ -346,7 +452,34 @@ export function SystemSecuritySettings() {
                   onClick={() => void handleApplyServerUpdate()}
                 >
                   <ArrowUpCircle size={14} />
-                  {updatingServer || systemUpdate.updating ? "Updating…" : "Update server"}
+                  {updatingServer || systemUpdate.updating
+                    ? t("common.status.updating")
+                    : t("settings.system.updates.updateButton")}
+                </Button>
+              )}
+              {drainStatus?.draining ? (
+                <Button
+                  variant="danger"
+                  size="sm"
+                  disabled={drainBusy}
+                  onClick={() => void handleCancelScheduledRestart()}
+                >
+                  <X size={13} />
+                  {t("settings.system.updates.cancelRestartButton")}
+                </Button>
+              ) : (
+                <Button
+                  variant="default"
+                  size="sm"
+                  disabled={drainBusy || updatingServer}
+                  onClick={() => {
+                    void loadDrainStatus();
+                    setConfirmRestartOpen(true);
+                  }}
+                  title={t("settings.system.updates.restartWhenIdleTitle")}
+                >
+                  <Power size={13} />
+                  {t("settings.system.updates.restartWhenIdleButton")}
                 </Button>
               )}
               <Button
@@ -356,7 +489,9 @@ export function SystemSecuritySettings() {
                 onClick={() => void handleCheckUpdates()}
               >
                 <RefreshCw size={13} />
-                {checkingUpdate ? "Checking…" : "Check for updates"}
+                {checkingUpdate
+                  ? t("settings.system.updates.checkingButton")
+                  : t("settings.system.updates.checkButton")}
               </Button>
             </div>
           </div>
@@ -364,7 +499,9 @@ export function SystemSecuritySettings() {
           {systemUpdate && (
             <div className={generalStyles.metaGrid}>
               <div className={generalStyles.metaCell}>
-                <span className={generalStyles.metaLabel}>Package</span>
+                <span className={generalStyles.metaLabel}>
+                  {t("settings.system.updates.meta.package")}
+                </span>
                 <span
                   className={`${generalStyles.metaValue} mono`}
                   title={systemUpdate.packageName}
@@ -373,7 +510,9 @@ export function SystemSecuritySettings() {
                 </span>
               </div>
               <div className={generalStyles.metaCell}>
-                <span className={generalStyles.metaLabel}>Registry</span>
+                <span className={generalStyles.metaLabel}>
+                  {t("settings.system.updates.meta.registry")}
+                </span>
                 <span
                   className={`${generalStyles.metaValue} mono`}
                   title={systemUpdate.registryUrl}
@@ -382,15 +521,19 @@ export function SystemSecuritySettings() {
                 </span>
               </div>
               <div className={generalStyles.metaCell}>
-                <span className={generalStyles.metaLabel}>Web build</span>
+                <span className={generalStyles.metaLabel}>
+                  {t("settings.system.updates.meta.webBuild")}
+                </span>
                 <span className={`${generalStyles.metaValue} mono`}>
                   {systemUpdate.webBuildHash}
                 </span>
               </div>
               <div className={generalStyles.metaCell}>
-                <span className={generalStyles.metaLabel}>Last checked</span>
+                <span className={generalStyles.metaLabel}>
+                  {t("settings.system.updates.meta.lastChecked")}
+                </span>
                 <span className={generalStyles.metaValue}>
-                  {formatCheckedAt(systemUpdate.checkedAt)}
+                  {formatCheckedAt(systemUpdate.checkedAt, t, format)}
                 </span>
               </div>
             </div>
@@ -400,12 +543,25 @@ export function SystemSecuritySettings() {
             systemUpdate.latestVersion &&
             systemUpdate.updateStrategy === "manual" && (
               <span className={generalStyles.noticeLine} data-kind="warn">
-                Version <span className="mono">v{systemUpdate.latestVersion}</span> is available on{" "}
-                <span className="mono">{systemUpdate.registryUrl}</span>. Pull and rebuild this
-                source checkout (for example <span className="mono">pnpm upgrade:local</span>) or
-                switch to a global npm install for one-click updates.
+                {rich(
+                  "settings.system.updates.manualUpgradeNotice",
+                  {
+                    version: systemUpdate.latestVersion,
+                    registryUrl: systemUpdate.registryUrl,
+                  },
+                  { mono: (children) => <span className="mono">{children}</span> },
+                )}
               </span>
             )}
+
+          {drainStatus?.draining && (
+            <span className={generalStyles.noticeLine} data-kind="warn">
+              {t("settings.system.updates.drainingNotice", {
+                reason: drainStatus.pendingRestart?.reason === "update" ? "update" : "restart",
+                count: drainStatus.activeRuns,
+              })}
+            </span>
+          )}
 
           {updateNotice && (
             <span className={generalStyles.noticeLine} data-kind={updateNotice.kind}>
@@ -415,59 +571,66 @@ export function SystemSecuritySettings() {
 
           {!updateNotice && systemUpdate?.error && (
             <span className={generalStyles.noticeLine} data-kind="error">
-              Last update check failed: {systemUpdate.error}
+              {t("settings.system.updates.lastCheckFailed", { error: systemUpdate.error })}
             </span>
           )}
 
           {fleetVersionSummary.total > 0 && (
             <div className={generalStyles.fleetCallout}>
               <span className={generalStyles.fleetCalloutText}>
-                {fleetVersionSummary.incompatible > 0 ? (
-                  <>
-                    <strong>
-                      {fleetVersionSummary.incompatible} remote{" "}
-                      {fleetVersionSummary.incompatible === 1 ? "machine has" : "machines have"} an
-                      incompatible protocol
-                    </strong>
-                    {fleetVersionSummary.outdated > 0
-                      ? ` and ${fleetVersionSummary.outdated} running an older version.`
-                      : "."}
-                  </>
-                ) : (
-                  <>
-                    {fleetVersionSummary.outdated} remote{" "}
-                    {fleetVersionSummary.outdated === 1 ? "machine is" : "machines are"} running an
-                    older {BRAND.name} version.
-                  </>
-                )}
+                {fleetVersionSummary.incompatible > 0
+                  ? fleetVersionSummary.outdated > 0
+                    ? rich(
+                        "settings.system.updates.fleetIncompatibleAndOutdated",
+                        {
+                          incompatible: fleetVersionSummary.incompatible,
+                          outdated: fleetVersionSummary.outdated,
+                        },
+                        { strong: (children) => <strong>{children}</strong> },
+                      )
+                    : rich(
+                        "settings.system.updates.fleetIncompatibleOnly",
+                        { incompatible: fleetVersionSummary.incompatible },
+                        { strong: (children) => <strong>{children}</strong> },
+                      )
+                  : t("settings.system.updates.fleetOutdatedOnly", {
+                      outdated: fleetVersionSummary.outdated,
+                    })}
               </span>
               <Button variant="ghost" size="sm" onClick={() => openSettings("nodes")}>
-                Review in Machines <ArrowRight size={12} />
+                {t("settings.system.updates.reviewInMachines")} <ArrowRight size={12} />
               </Button>
             </div>
           )}
         </div>
       </SettingsSection>
 
-      <SettingsSection title="Access & Transport">
+      <SettingsSection title={t("settings.system.transportSectionTitle")}>
         <SettingsSheet>
           <SettingsRowStack
             settingId="system-hub-auth"
             highlightedId={highlightedId}
             icon={<KeyRound size={14} />}
-            title="Hub authentication"
+            title={t("settings.system.auth.title")}
             badge={
               <span className={ui.badge} data-tone={hubAuthRequired ? "review" : "closed"}>
-                {hubAuthRequired ? "Token protected" : "Local open"}
+                {hubAuthRequired
+                  ? t("settings.system.auth.badgeProtected")
+                  : t("settings.system.auth.badgeLocalOpen")}
               </span>
             }
             description={
-              <>
-                Connected to <span className="mono">{hubOrigin}</span>.{" "}
-                {hubAuthRequired
-                  ? "This browser holds a verified bearer token stored locally."
-                  : "Bound to a local loopback interface with authentication off."}
-              </>
+              hubAuthRequired
+                ? rich(
+                    "settings.system.auth.descProtected",
+                    { origin: hubOrigin },
+                    { mono: (children) => <span className="mono">{children}</span> },
+                  )
+                : rich(
+                    "settings.system.auth.descLocalOpen",
+                    { origin: hubOrigin },
+                    { mono: (children) => <span className="mono">{children}</span> },
+                  )
             }
             headerAction={
               <>
@@ -479,12 +642,16 @@ export function SystemSecuritySettings() {
                     setHubAuthNotice(null);
                   }}
                 >
-                  {editingHubToken ? "Cancel" : "Update token"}
+                  {editingHubToken
+                    ? t("common.actions.cancel")
+                    : t("settings.system.auth.updateTokenButton")}
                 </Button>
                 {(hubAuthRequired || hasSavedToken) && (
                   <Button variant="default" size="sm" onClick={() => signOutHub()}>
                     <LogOut size={13} />
-                    {hubAuthRequired ? "Sign out" : "Clear token"}
+                    {hubAuthRequired
+                      ? t("settings.system.auth.signOutButton")
+                      : t("settings.system.auth.clearTokenButton")}
                   </Button>
                 )}
               </>
@@ -505,13 +672,19 @@ export function SystemSecuritySettings() {
                     data-1p-ignore="true"
                     data-lpignore="true"
                     data-bwignore="true"
-                    placeholder={`Paste new bearer token (${BRAND.tokenPrefix}...)`}
+                    placeholder={t("settings.system.auth.tokenPlaceholder", {
+                      tokenPrefix: BRAND.tokenPrefix,
+                    })}
                     value={hubTokenDraft}
                     onChange={(e) => setHubTokenDraft(e.target.value)}
                   />
                   <button
                     type="button"
-                    aria-label={hubTokenRevealed ? "Hide token" : "Show token"}
+                    aria-label={
+                      hubTokenRevealed
+                        ? t("settings.system.auth.hideTokenAria")
+                        : t("settings.system.auth.showTokenAria")
+                    }
                     className={styles.tokenRevealBtn}
                     onClick={() => setHubTokenRevealed((v) => !v)}
                   >
@@ -524,7 +697,10 @@ export function SystemSecuritySettings() {
                   size="sm"
                   disabled={savingHubToken || !hubTokenDraft.trim()}
                 >
-                  <Check size={13} /> {savingHubToken ? "Verifying…" : "Verify and save"}
+                  <Check size={13} />{" "}
+                  {savingHubToken
+                    ? t("settings.system.auth.verifyingButton")
+                    : t("settings.system.auth.verifyAndSaveButton")}
                 </Button>
               </form>
             )}
@@ -540,7 +716,7 @@ export function SystemSecuritySettings() {
             settingId="system-tls"
             highlightedId={highlightedId}
             icon={nativeTls || isBrowserHttps ? <Lock size={14} /> : <LockOpen size={14} />}
-            title="HTTPS & TLS"
+            title={t("settings.system.tls.title")}
             badge={
               <span className={ui.badge} data-tone={tlsBadgeTone}>
                 {tlsBadgeLabel}
@@ -548,10 +724,10 @@ export function SystemSecuritySettings() {
             }
             description={
               nativeTls
-                ? "Serving HTTPS and WSS natively from the hub. Certificate paths are managed via CLI and daemon.json."
+                ? t("settings.system.tls.descNative")
                 : isBrowserHttps
-                  ? `Encrypted by your upstream reverse proxy or tunnel. ${BRAND.daemonBin} listens on plain HTTP locally.`
-                  : "Serving plain HTTP. On LAN hosts, PWA install and Web Push require HTTPS via native TLS or a reverse proxy."
+                  ? t("settings.system.tls.descProxy")
+                  : t("settings.system.tls.descHttp")
             }
             headerAction={
               nativeTls ? (
@@ -562,7 +738,9 @@ export function SystemSecuritySettings() {
                   onClick={() => void handleReloadTls()}
                 >
                   <RefreshCw size={13} />
-                  {reloadingTls ? "Reloading…" : "Reload cert"}
+                  {reloadingTls
+                    ? t("settings.system.tls.reloadingButton")
+                    : t("settings.system.tls.reloadButton")}
                 </Button>
               ) : undefined
             }
@@ -574,22 +752,28 @@ export function SystemSecuritySettings() {
               >
                 <div className={generalStyles.certGrid}>
                   <div className={generalStyles.certCell}>
-                    <span className={generalStyles.certLabel}>Domains / SANs</span>
+                    <span className={generalStyles.certLabel}>
+                      {t("settings.system.tls.labelDomains")}
+                    </span>
                     <span className={`${generalStyles.certVal} mono`} title={sanSummary}>
                       {sanSummary}
                     </span>
                   </div>
                   <div className={generalStyles.certCell}>
-                    <span className={generalStyles.certLabel}>Issuer</span>
+                    <span className={generalStyles.certLabel}>
+                      {t("settings.system.tls.labelIssuer")}
+                    </span>
                     <span
                       className={generalStyles.certVal}
-                      title={tlsStatus.issuer ?? "Unknown issuer"}
+                      title={tlsStatus.issuer ?? t("settings.system.tls.unknownIssuer")}
                     >
-                      {tlsStatus.issuer ?? "Unknown"}
+                      {tlsStatus.issuer ?? t("common.status.unknown")}
                     </span>
                   </div>
                   <div className={generalStyles.certCell}>
-                    <span className={generalStyles.certLabel}>Valid until</span>
+                    <span className={generalStyles.certLabel}>
+                      {t("settings.system.tls.labelValidUntil")}
+                    </span>
                     <span
                       className={`${generalStyles.certVal} mono`}
                       data-tone={validityTone}
@@ -599,11 +783,17 @@ export function SystemSecuritySettings() {
                     </span>
                   </div>
                   <div className={generalStyles.certCell}>
-                    <span className={generalStyles.certLabel}>Auto-reload</span>
+                    <span className={generalStyles.certLabel}>
+                      {t("settings.system.tls.labelAutoReload")}
+                    </span>
                     <span className={generalStyles.certVal}>
                       {tlsStatus.watching
-                        ? `Watching (${formatCheckedAt(tlsStatus.reloadedAt)})`
-                        : `Manual (${formatCheckedAt(tlsStatus.reloadedAt)})`}
+                        ? t("settings.system.tls.watchingAt", {
+                            time: formatCheckedAt(tlsStatus.reloadedAt, t, format),
+                          })
+                        : t("settings.system.tls.manualAt", {
+                            time: formatCheckedAt(tlsStatus.reloadedAt, t, format),
+                          })}
                     </span>
                   </div>
                 </div>
@@ -627,21 +817,22 @@ export function SystemSecuritySettings() {
                 >
                   {showTlsCli ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                   <span>
-                    {showTlsCli ? "Hide CLI TLS setup command" : "Configure native TLS via CLI"}
+                    {showTlsCli
+                      ? t("settings.system.tls.hideCliCommand")
+                      : t("settings.system.tls.showCliCommand")}
                   </span>
                 </button>
 
                 {showTlsCli && (
                   <div className={generalStyles.cliStrip}>
                     <span className={generalStyles.cliHint}>
-                      Start the hub with your PEM certificate and private key on the host machine
-                      (private keys are never uploaded through the browser):
+                      {t("settings.system.tls.cliHint")}
                     </span>
                     <div className={generalStyles.cmdRow}>
                       <code className={`${generalStyles.cmdCode} mono`}>{tlsEnableCommand}</code>
                       <Button variant="ghost" size="sm" onClick={() => void handleCopyTlsCommand()}>
                         {copiedTlsCmd ? <Check size={12} /> : <Copy size={12} />}
-                        {copiedTlsCmd ? "Copied" : "Copy"}
+                        {copiedTlsCmd ? t("common.actions.copied") : t("common.actions.copy")}
                       </Button>
                     </div>
                   </div>
@@ -651,16 +842,15 @@ export function SystemSecuritySettings() {
 
             {certExpired && !tlsNotice && (
               <span className={generalStyles.noticeLine} data-kind="error">
-                The active TLS certificate has expired. Renew the PEM files on the hub host and
-                click Reload cert (or send SIGHUP to {BRAND.daemonBin}).
+                {t("settings.system.tls.expiredNotice")}
               </span>
             )}
 
             {certExpiringSoon && !tlsNotice && (
               <span className={generalStyles.noticeLine} data-kind="warn">
-                Certificate expires in {tlsStatus?.daysRemaining} day
-                {tlsStatus?.daysRemaining === 1 ? "" : "s"}. Renew the PEM files on the hub host;{" "}
-                {BRAND.daemonBin} reloads automatically when watched files change.
+                {t("settings.system.tls.expiringSoonNotice", {
+                  days: tlsStatus?.daysRemaining ?? 0,
+                })}
               </span>
             )}
 
@@ -672,13 +862,36 @@ export function SystemSecuritySettings() {
 
             {!tlsNotice && tlsStatus?.lastReloadError && (
               <span className={generalStyles.noticeLine} data-kind="error">
-                Last automatic reload failed (active certificate unchanged):{" "}
-                {tlsStatus.lastReloadError}
+                {t("settings.system.tls.lastAutoReloadError", {
+                  error: tlsStatus.lastReloadError,
+                })}
               </span>
             )}
           </SettingsRowStack>
         </SettingsSheet>
       </SettingsSection>
+      <AlertDialog
+        open={confirmRestartOpen}
+        onOpenChange={(next) => {
+          if (!drainBusy) setConfirmRestartOpen(next);
+        }}
+        title={t("settings.system.updates.confirmRestart.title")}
+        description={
+          (drainStatus?.activeRuns ?? 0) > 0
+            ? t("settings.system.updates.confirmRestart.descActive", {
+                count: drainStatus?.activeRuns ?? 0,
+              })
+            : t("settings.system.updates.confirmRestart.descIdle")
+        }
+        confirmLabel={
+          (drainStatus?.activeRuns ?? 0) > 0
+            ? t("settings.system.updates.confirmRestart.scheduleButton")
+            : t("settings.system.updates.confirmRestart.restartNowButton")
+        }
+        busy={drainBusy}
+        busyLabel={t("settings.system.updates.confirmRestart.scheduling")}
+        onConfirm={() => void handleScheduleRestart()}
+      />
     </SettingsPage>
   );
 }

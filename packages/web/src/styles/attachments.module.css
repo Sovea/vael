@@ -278,13 +278,21 @@
   transition: opacity 100ms var(--ease-out);
 }
 
-.stageChip:hover .stageMetaReadout,
-.stageChip:focus-within .stageMetaReadout {
+:where(:global(html[data-hover-input="false"])) .stageHoverActions {
+  position: static;
+  padding-left: 2px;
+  background: transparent;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.stageChip:has(:focus-visible) .stageMetaReadout,
+:where(:global(html[data-hover-input="true"])) .stageChip:hover .stageMetaReadout {
   opacity: 0;
 }
 
-.stageChip:hover .stageHoverActions,
-.stageChip:focus-within .stageHoverActions {
+.stageChip:has(:focus-visible) .stageHoverActions,
+:where(:global(html[data-hover-input="true"])) .stageChip:hover .stageHoverActions {
   opacity: 1;
   pointer-events: auto;
 }
@@ -652,14 +660,14 @@
   transform: translateX(-50%) translateY(4px) scale(0.98);
 }
 
-.turnChipWrap:hover .peekCard,
-.turnChipWrap:focus-within .peekCard {
+.turnChipWrap:has(:focus-visible) .peekCard,
+:where(:global(html[data-hover-input="true"])) .turnChipWrap:hover .peekCard {
   opacity: 1;
   transform: translateY(0) scale(1);
 }
 
-.inlinePeekHost:hover .peekCard,
-.inlinePeekHost:focus-within .peekCard {
+.inlinePeekHost:has(:focus-visible) .peekCard,
+:where(:global(html[data-hover-input="true"])) .inlinePeekHost:hover .peekCard {
   opacity: 1;
   transform: translateX(-50%) translateY(0) scale(1);
 }

@@ -12,6 +12,7 @@ import { installMobileViewportSync } from "./pwa.js";
  * - `data-narrow`: `"true"` when `<= 640px`
  * - `data-short-viewport`: `"true"` when `height <= 540px` (landscape phones / foldable split-screen)
  * - `data-input`: `"coarse"` (touch-primary, even on >900px tri-folds/iPads) | `"fine"` (pointer/mouse)
+ * - `data-hover-input`: `"true"` when the active pointer supports true hover (mouse/trackpad) | `"false"` on touch/pen
  * - `data-keyboard-open`: `"true"` when software keyboard is open (managed by `pwa.ts`)
  */
 export const LAYOUT_COMPACT_MAX_PX = 900;
@@ -23,6 +24,7 @@ export const COMPACT_MEDIA_QUERY = `(max-width: ${LAYOUT_COMPACT_MAX_PX}px)`;
 export const NARROW_MEDIA_QUERY = `(max-width: ${LAYOUT_NARROW_MAX_PX}px)`;
 export const SHORT_VIEWPORT_MEDIA_QUERY = `(max-height: ${LAYOUT_SHORT_MAX_PX}px)`;
 export const COARSE_POINTER_MEDIA_QUERY = "(pointer: coarse)";
+export const HOVER_INPUT_MEDIA_QUERY = "(hover: hover) and (pointer: fine)";
 
 export const VIEWPORT_SYNC_EVENT = "vael:viewport-sync";
 
@@ -38,6 +40,7 @@ export interface ViewportSnapshot {
   isNarrow: boolean;
   isShort: boolean;
   isCoarsePointer: boolean;
+  canHover: boolean;
   inputModality: InputModality;
   isKeyboardOpen: boolean;
   width: number;
@@ -52,6 +55,7 @@ const SERVER_SNAPSHOT: ViewportSnapshot = Object.freeze({
   isNarrow: false,
   isShort: false,
   isCoarsePointer: false,
+  canHover: true,
   inputModality: "fine",
   isKeyboardOpen: false,
   width: 1280,
@@ -65,6 +69,7 @@ export function classifyViewport({
   isNarrow,
   isShort,
   isCoarsePointer,
+  canHover,
   isKeyboardOpen,
 }: {
   width: number;
@@ -73,6 +78,7 @@ export function classifyViewport({
   isNarrow?: boolean;
   isShort?: boolean;
   isCoarsePointer: boolean;
+  canHover?: boolean;
   isKeyboardOpen: boolean;
 }): ViewportSnapshot {
   const compact = isCompact ?? width <= LAYOUT_COMPACT_MAX_PX;
@@ -89,12 +95,15 @@ export function classifyViewport({
     isNarrow: narrow,
     isShort: short,
     isCoarsePointer,
+    canHover: canHover ?? !isCoarsePointer,
     inputModality: isCoarsePointer ? "coarse" : "fine",
     isKeyboardOpen,
     width,
     height,
   };
 }
+
+let activePointerHoverOverride: boolean | null = null;
 
 function readWindowViewport(): ViewportSnapshot {
   if (typeof window === "undefined") {
@@ -107,6 +116,8 @@ function readWindowViewport(): ViewportSnapshot {
   const isNarrow = mm ? mm(NARROW_MEDIA_QUERY).matches : width <= LAYOUT_NARROW_MAX_PX;
   const isShort = mm ? mm(SHORT_VIEWPORT_MEDIA_QUERY).matches : height <= LAYOUT_SHORT_MAX_PX;
   const isCoarsePointer = mm ? mm(COARSE_POINTER_MEDIA_QUERY).matches : false;
+  const staticCanHover = mm ? mm(HOVER_INPUT_MEDIA_QUERY).matches : !isCoarsePointer;
+  const canHover = activePointerHoverOverride ?? staticCanHover;
   const isKeyboardOpen =
     typeof document !== "undefined" && document.documentElement?.dataset?.keyboardOpen === "true";
 
@@ -117,6 +128,7 @@ function readWindowViewport(): ViewportSnapshot {
     isNarrow,
     isShort,
     isCoarsePointer,
+    canHover,
     isKeyboardOpen,
   });
 }
@@ -130,6 +142,7 @@ function snapshotsEqual(a: ViewportSnapshot, b: ViewportSnapshot): boolean {
     a.isNarrow === b.isNarrow &&
     a.isShort === b.isShort &&
     a.isCoarsePointer === b.isCoarsePointer &&
+    a.canHover === b.canHover &&
     a.isKeyboardOpen === b.isKeyboardOpen &&
     a.width === b.width &&
     a.height === b.height
@@ -142,6 +155,7 @@ export function syncDocumentViewportAttributes(snapshot: ViewportSnapshot): void
   dataset.layout = snapshot.layout;
   dataset.widthTier = snapshot.widthTier;
   dataset.input = snapshot.inputModality;
+  dataset.hoverInput = snapshot.canHover ? "true" : "false";
   if (snapshot.isNarrow) {
     dataset.narrow = "true";
   } else {
@@ -178,13 +192,44 @@ function ensureDomListeners(): void {
   const narrowMq = mm ? mm(NARROW_MEDIA_QUERY) : null;
   const shortMq = mm ? mm(SHORT_VIEWPORT_MEDIA_QUERY) : null;
   const coarseMq = mm ? mm(COARSE_POINTER_MEDIA_QUERY) : null;
+  const hoverMq = mm ? mm(HOVER_INPUT_MEDIA_QUERY) : null;
 
   const onUpdate = () => refreshViewportSnapshot();
+  const onPointerMediaChange = () => {
+    // Reset runtime override when the OS/DevTools pointer capability changes.
+    activePointerHoverOverride = null;
+    refreshViewportSnapshot();
+  };
+  const applyPointerHover = (nextCanHover: boolean) => {
+    if (activePointerHoverOverride === nextCanHover) return;
+    activePointerHoverOverride = nextCanHover;
+    // Update the root attribute synchronously in capture phase so CSS :hover
+    // rules stop matching before touchend / iOS WebKit ContentChangeObserver runs.
+    if (typeof document !== "undefined" && document.documentElement) {
+      document.documentElement.dataset.hoverInput = nextCanHover ? "true" : "false";
+    }
+    refreshViewportSnapshot();
+  };
+  const onPointerDown = (event: PointerEvent) => {
+    if (event.pointerType === "mouse") {
+      applyPointerHover(true);
+    } else if (event.pointerType === "touch" || event.pointerType === "pen") {
+      applyPointerHover(false);
+    }
+  };
+  const onPointerMove = (event: PointerEvent) => {
+    if (event.pointerType === "mouse") {
+      applyPointerHover(true);
+    }
+  };
 
   compactMq?.addEventListener?.("change", onUpdate);
   narrowMq?.addEventListener?.("change", onUpdate);
   shortMq?.addEventListener?.("change", onUpdate);
-  coarseMq?.addEventListener?.("change", onUpdate);
+  coarseMq?.addEventListener?.("change", onPointerMediaChange);
+  hoverMq?.addEventListener?.("change", onPointerMediaChange);
+  window.addEventListener("pointerdown", onPointerDown, { capture: true, passive: true });
+  window.addEventListener("pointermove", onPointerMove, { capture: true, passive: true });
   window.addEventListener("resize", onUpdate, { passive: true });
   window.addEventListener(VIEWPORT_SYNC_EVENT, onUpdate);
 
@@ -192,7 +237,10 @@ function ensureDomListeners(): void {
     compactMq?.removeEventListener?.("change", onUpdate);
     narrowMq?.removeEventListener?.("change", onUpdate);
     shortMq?.removeEventListener?.("change", onUpdate);
-    coarseMq?.removeEventListener?.("change", onUpdate);
+    coarseMq?.removeEventListener?.("change", onPointerMediaChange);
+    hoverMq?.removeEventListener?.("change", onPointerMediaChange);
+    window.removeEventListener("pointerdown", onPointerDown, true);
+    window.removeEventListener("pointermove", onPointerMove, true);
     window.removeEventListener("resize", onUpdate);
     window.removeEventListener(VIEWPORT_SYNC_EVENT, onUpdate);
     detachDomListeners = null;
@@ -256,6 +304,7 @@ export function isCompactViewportNow(): boolean {
  */
 export function resetViewportCacheForTests(): void {
   cachedSnapshot = null;
+  activePointerHoverOverride = null;
   if (detachDomListeners) {
     detachDomListeners();
   }

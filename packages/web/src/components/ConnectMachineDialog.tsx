@@ -1,5 +1,6 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { Tabs } from "@base-ui/react/tabs";
+import { useT } from "@vael/i18n/react";
 import {
   assessTransportSecurity,
   BRAND,
@@ -37,33 +38,8 @@ export type ConnectDialogTab = "direct" | "nat";
 
 const CUSTOM_HUB_VALUE = "__custom__";
 
-function formatRemaining(expiresAt: number, now: number): string {
-  const diffSec = Math.max(0, Math.floor((expiresAt - now) / 1000));
-  if (diffSec === 0) return "Expired";
-  const mins = Math.floor(diffSec / 60);
-  const secs = diffSec % 60;
-  return `Expires in ${mins}m ${String(secs).padStart(2, "0")}s`;
-}
-
 function formatEndpointHost(url: string): string {
   return url.replace(/^https?:\/\//i, "");
-}
-
-function transportBadgeLabel(kind: ProbeNodeEndpointResult["transportKind"]): string | null {
-  switch (kind) {
-    case "https":
-      return "HTTPS";
-    case "tailscale":
-      return "Tailscale";
-    case "loopback":
-      return "Loopback";
-    case "lan_http":
-      return "LAN";
-    case "public_http":
-      return "HTTP";
-    default:
-      return null;
-  }
 }
 
 export function ConnectMachineDialog({
@@ -79,6 +55,7 @@ export function ConnectMachineDialog({
   onOpenChange: (open: boolean) => void;
   onConnected: (node: NodeRecord) => void;
 }) {
+  const { t, rich } = useT();
   const storeNodes = useVaelStore((s) => s.nodes);
   const liveCameraSupported = useMemo(() => supportsLiveCameraQrScan(), []);
 
@@ -117,6 +94,31 @@ export function ConnectMachineDialog({
 
   const browserOrigin = typeof window !== "undefined" ? window.location.origin : defaultHubUrl();
 
+  function formatRemaining(expiresAt: number, now: number): string {
+    const diffSec = Math.max(0, Math.floor((expiresAt - now) / 1000));
+    if (diffSec === 0) return t("fleet.connectMachine.expired");
+    const mins = Math.floor(diffSec / 60);
+    const secs = String(diffSec % 60).padStart(2, "0");
+    return t("fleet.connectMachine.expiresIn", { mins, secs });
+  }
+
+  function transportBadgeLabel(kind: ProbeNodeEndpointResult["transportKind"]): string | null {
+    switch (kind) {
+      case "https":
+        return "HTTPS";
+      case "tailscale":
+        return "Tailscale";
+      case "loopback":
+        return t("fleet.connectMachine.transportLoopback");
+      case "lan_http":
+        return "LAN";
+      case "public_http":
+        return "HTTP";
+      default:
+        return null;
+    }
+  }
+
   // Build deduplicated Hub address options for Behind NAT
   const hubAddressOptions = useMemo<SelectOption[]>(() => {
     const opts: SelectOption[] = [];
@@ -129,7 +131,9 @@ export function ConnectMachineDialog({
         value: browserOrigin,
         label: browserOrigin,
         description:
-          sec?.kind === "https" ? "Current browser origin (HTTPS)" : "Current browser origin",
+          sec?.kind === "https"
+            ? t("fleet.connectMachine.browserOriginHttps")
+            : t("fleet.connectMachine.browserOrigin"),
         mono: true,
       });
     }
@@ -141,19 +145,19 @@ export function ConnectMachineDialog({
         value: cand.url,
         label: cand.url,
         description: cand.label,
-        badge: cand.encrypted ? "Encrypted" : null,
+        badge: cand.encrypted ? t("fleet.connectMachine.encrypted") : null,
         mono: true,
       });
     }
 
     opts.push({
       value: CUSTOM_HUB_VALUE,
-      label: "Custom URL / reverse proxy…",
-      description: "Enter a public domain or tunnel URL",
+      label: t("fleet.connectMachine.customHubLabel"),
+      description: t("fleet.connectMachine.customHubDesc"),
     });
 
     return opts;
-  }, [browserOrigin, hubAddresses]);
+  }, [browserOrigin, hubAddresses, t]);
 
   useEffect(() => {
     if (!open) return;
@@ -328,9 +332,7 @@ export function ConnectMachineDialog({
     applySmartPairingText(rawText);
     const parsed = parsePairingInput(rawText);
     if (!parsed.matchedCombined) {
-      setDirectError(
-        `Scanned QR does not look like a ${BRAND.name} pairing string. Expected '${BRAND.pairScheme}://...#CODE'.`,
-      );
+      setDirectError(t("fleet.connectMachine.invalidQr", { pairScheme: BRAND.pairScheme }));
     }
   }
 
@@ -343,11 +345,11 @@ export function ConnectMachineDialog({
     const codeToUse = (pairingCode || parsedCombined.code || "").trim();
 
     if (!urlToUse) {
-      setDirectError(`Paste the pairing string or URL printed by ${BRAND.cli} node serve.`);
+      setDirectError(t("fleet.connectMachine.missingUrlError"));
       return;
     }
     if (!codeToUse) {
-      setDirectError("Enter the 12-character pairing code from the remote machine.");
+      setDirectError(t("fleet.connectMachine.missingCodeError"));
       return;
     }
 
@@ -383,7 +385,7 @@ export function ConnectMachineDialog({
       onConnected(node);
       onOpenChange(false);
     } catch (err) {
-      setDirectError(err instanceof Error ? err.message : "Failed to connect machine.");
+      setDirectError(err instanceof Error ? err.message : t("fleet.connectMachine.connectFailed"));
     } finally {
       setConnecting(false);
     }
@@ -400,7 +402,9 @@ export function ConnectMachineDialog({
       setIssuedCode(created);
       setNowTick(Date.now());
     } catch (err) {
-      setNatError(err instanceof Error ? err.message : "Failed to generate pairing code.");
+      setNatError(
+        err instanceof Error ? err.message : t("fleet.connectMachine.generateCodeFailed"),
+      );
     } finally {
       setIssuingCode(false);
     }
@@ -428,18 +432,20 @@ export function ConnectMachineDialog({
           <div className={styles.dialogHeader}>
             <div>
               <Dialog.Title className={ui.dialogTitle}>
-                {repairNode ? `Re-pair ${repairNode.name}` : "Connect machine"}
+                {repairNode
+                  ? t("fleet.connectMachine.titleRepair", { name: repairNode.name })
+                  : t("fleet.connectMachine.titleConnect")}
               </Dialog.Title>
               <Dialog.Description className={ui.dialogDesc}>
                 {repairNode
-                  ? `Refresh credentials for ${repairNode.name} in place without unpairing. Local repository path bindings and task history stay intact.`
-                  : "Pair a remote workstation with this hub using a one-time code or QR."}
+                  ? t("fleet.connectMachine.descRepair", { name: repairNode.name })
+                  : t("fleet.connectMachine.descConnect")}
               </Dialog.Description>
             </div>
             <button
               type="button"
               className={`${ui.btn} ${ui.btnGhost}`}
-              aria-label="Close dialog"
+              aria-label={t("fleet.connectMachine.closeDialogAria")}
               style={{ padding: 6 }}
               onClick={() => onOpenChange(false)}
             >
@@ -450,18 +456,19 @@ export function ConnectMachineDialog({
           <Tabs.Root value={tab} onValueChange={(v) => setTab(v as ConnectDialogTab)}>
             <Tabs.List className={ui.tabsList}>
               <Tabs.Tab value="direct" className={ui.tabTrigger}>
-                Connect to machine
+                {t("fleet.connectMachine.tabDirect")}
               </Tabs.Tab>
               <Tabs.Tab value="nat" className={ui.tabTrigger}>
-                Behind NAT
+                {t("fleet.connectMachine.tabNat")}
               </Tabs.Tab>
             </Tabs.List>
 
             <Tabs.Panel value="direct" className={ui.tabPanel}>
               <div className={styles.prepStrip}>
                 <span className={styles.prepLabel}>
-                  Run on the remote machine to print its QR code and pairing string. Already
-                  running? Run <span className="mono">{BRAND.cli} node pair</span>.
+                  {rich("fleet.connectMachine.prepDirect", undefined, {
+                    mono: (children) => <span className="mono">{children}</span>,
+                  })}
                 </span>
                 <div className={styles.commandRow}>
                   <pre className={styles.commandCode}>{BRAND.cli} node serve</pre>
@@ -471,7 +478,7 @@ export function ConnectMachineDialog({
                     onClick={() => void copyText("serve", `${BRAND.cli} node serve`)}
                   >
                     {copiedKey === "serve" ? <Check size={13} /> : <Copy size={13} />}
-                    {copiedKey === "serve" ? "Copied" : "Copy"}
+                    {copiedKey === "serve" ? t("common.actions.copied") : t("common.actions.copy")}
                   </button>
                 </div>
               </div>
@@ -482,14 +489,16 @@ export function ConnectMachineDialog({
               >
                 <div className={ui.field}>
                   <label className={ui.fieldLabel} htmlFor="vael-smart-pair">
-                    Pairing string or QR
+                    {t("fleet.connectMachine.pairingInputLabel")}
                   </label>
                   <div className={styles.inputActionRow}>
                     <input
                       id="vael-smart-pair"
                       type="text"
                       className={styles.smartPairInput}
-                      placeholder={`Paste ${BRAND.pairScheme}://... or scan QR`}
+                      placeholder={t("fleet.connectMachine.pairingInputPlaceholder", {
+                        pairScheme: BRAND.pairScheme,
+                      })}
                       value={smartInput}
                       autoComplete="off"
                       spellCheck={false}
@@ -501,7 +510,11 @@ export function ConnectMachineDialog({
                       onClick={() => setShowScanner((v) => !v)}
                     >
                       {liveCameraSupported ? <QrCode size={14} /> : <Camera size={14} />}
-                      {showScanner ? "Close" : liveCameraSupported ? "Scan QR" : "QR photo"}
+                      {showScanner
+                        ? t("common.actions.close")
+                        : liveCameraSupported
+                          ? t("fleet.connectMachine.scanQr")
+                          : t("fleet.connectMachine.qrPhoto")}
                     </button>
                   </div>
                 </div>
@@ -518,12 +531,16 @@ export function ConnectMachineDialog({
                     <div className={styles.probeHead}>
                       <span className={styles.probeTitle}>
                         {probing
-                          ? `Probing ${candidateUrls.length} candidate address${candidateUrls.length === 1 ? "" : "es"}…`
+                          ? t("fleet.connectMachine.probingCandidates", {
+                              count: candidateUrls.length,
+                            })
                           : probeResults
                             ? reachableCount > 0
-                              ? `Route verified · ${transportCheck?.encrypted ? "encrypted" : "direct"}`
-                              : "No candidate addresses responded"
-                            : "Ready to connect"}
+                              ? transportCheck?.encrypted
+                                ? t("fleet.connectMachine.routeVerifiedEncrypted")
+                                : t("fleet.connectMachine.routeVerifiedDirect")
+                              : t("fleet.connectMachine.noCandidateResponded")
+                            : t("fleet.connectMachine.readyToConnect")}
                       </span>
                       <span className={styles.probeCodeChip}>{pairingCode}</span>
                     </div>
@@ -557,14 +574,18 @@ export function ConnectMachineDialog({
                                 : "standby";
                         const transportTag = transportBadgeLabel(entry.transportKind);
                         const badgeText = probing
-                          ? "Probing…"
+                          ? t("fleet.connectMachine.probing")
                           : !probeResults
-                            ? (transportTag ?? "Candidate")
+                            ? (transportTag ?? t("fleet.connectMachine.candidate"))
                             : !entry.reachable
-                              ? (entry.error ?? "Unreachable")
+                              ? (entry.error ?? t("fleet.connectMachine.unreachable"))
                               : isSelected
-                                ? `${entry.latencyMs ?? 0}ms · Selected`
-                                : `${entry.latencyMs ?? 0}ms · Standby`;
+                                ? t("fleet.connectMachine.routeSelected", {
+                                    ms: entry.latencyMs ?? 0,
+                                  })
+                                : t("fleet.connectMachine.routeStandby", {
+                                    ms: entry.latencyMs ?? 0,
+                                  });
 
                         return (
                           <button
@@ -590,7 +611,7 @@ export function ConnectMachineDialog({
 
                     {probeResults && reachableCount > 1 && (
                       <span className={styles.fieldHint}>
-                        Click another reachable address above to override the automatic selection.
+                        {t("fleet.connectMachine.overrideRouteHint")}
                       </span>
                     )}
                   </div>
@@ -602,14 +623,14 @@ export function ConnectMachineDialog({
                   onClick={() => setShowManual((v) => !v)}
                 >
                   {showManual ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  Enter URL and code separately
+                  {t("fleet.connectMachine.enterSeparately")}
                 </button>
 
                 {showManual && (
                   <div className={styles.optionalGroup}>
                     <div className={ui.field}>
                       <label className={ui.fieldLabel} htmlFor="vael-machine-url">
-                        Machine URL
+                        {t("fleet.connectMachine.machineUrlLabel")}
                       </label>
                       <input
                         id="vael-machine-url"
@@ -629,7 +650,7 @@ export function ConnectMachineDialog({
                     </div>
                     <div className={ui.field}>
                       <label className={ui.fieldLabel} htmlFor="vael-pairing-code">
-                        Pairing code
+                        {t("fleet.connectMachine.pairingCodeLabel")}
                       </label>
                       <input
                         id="vael-pairing-code"
@@ -653,11 +674,7 @@ export function ConnectMachineDialog({
                         color="var(--brand-gold)"
                         style={{ marginTop: 1, flexShrink: 0 }}
                       />
-                      <span>
-                        Plain HTTP over a network exposes the pairing exchange in transit. Prefer a
-                        Tailscale address, HTTPS reverse proxy, or SSH tunnel when crossing
-                        untrusted networks.
-                      </span>
+                      <span>{t("fleet.connectMachine.plainHttpWarning")}</span>
                     </span>
                   </div>
                 )}
@@ -668,7 +685,7 @@ export function ConnectMachineDialog({
                   onClick={() => setShowOptional((v) => !v)}
                 >
                   {showOptional ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  Alias, capability tags, and SSH host (optional)
+                  {t("fleet.connectMachine.optionalFieldsToggle")}
                 </button>
 
                 {showOptional && (
@@ -676,20 +693,20 @@ export function ConnectMachineDialog({
                     <div className={styles.editGrid}>
                       <div className={ui.field}>
                         <label className={ui.fieldLabel} htmlFor="vael-machine-alias">
-                          Machine name
+                          {t("fleet.connectMachine.machineNameLabel")}
                         </label>
                         <input
                           id="vael-machine-alias"
                           type="text"
                           className={ui.input}
-                          placeholder="Leave blank to use remote hostname"
+                          placeholder={t("fleet.connectMachine.machineNamePlaceholder")}
                           value={alias}
                           onChange={(e) => setAlias(e.target.value)}
                         />
                       </div>
                       <div className={ui.field}>
                         <label className={ui.fieldLabel} htmlFor="vael-machine-ssh">
-                          SSH host
+                          {t("fleet.connectMachine.sshHostLabel")}
                         </label>
                         <input
                           id="vael-machine-ssh"
@@ -703,7 +720,7 @@ export function ConnectMachineDialog({
                     </div>
                     <div className={ui.field}>
                       <label className={ui.fieldLabel} htmlFor="vael-machine-tags">
-                        Capability tags
+                        {t("fleet.connectMachine.capabilityTagsLabel")}
                       </label>
                       <input
                         id="vael-machine-tags"
@@ -726,7 +743,7 @@ export function ConnectMachineDialog({
                     disabled={connecting}
                     onClick={() => onOpenChange(false)}
                   >
-                    Cancel
+                    {t("common.actions.cancel")}
                   </button>
                   <button
                     type="submit"
@@ -734,51 +751,51 @@ export function ConnectMachineDialog({
                     disabled={connecting || !effectiveUrl || !pairingCode.trim()}
                   >
                     <Link2 size={14} />
-                    {connecting ? "Connecting..." : "Connect machine"}
+                    {connecting
+                      ? t("common.status.connecting")
+                      : t("fleet.connectMachine.connectAction")}
                   </button>
                 </div>
               </form>
             </Tabs.Panel>
 
             <Tabs.Panel value="nat" className={ui.tabPanel}>
-              <p className={ui.dialogDesc}>
-                Use this when the remote machine sits behind a firewall or home NAT and cannot
-                accept incoming connections. The one-time code exchanges for a scoped machine
-                credential without exposing this hub&apos;s master token.
-              </p>
+              <p className={ui.dialogDesc}>{t("fleet.connectMachine.natDescription")}</p>
 
               {showLoopbackWarning && (
                 <div className={styles.loopbackCallout}>
-                  <strong>This hub is listening on 127.0.0.1 only</strong>
+                  <strong>{t("fleet.connectMachine.loopbackWarningTitle")}</strong>
                   <span>
-                    Remote machines cannot reach <span className="mono">127.0.0.1</span>. Restart
-                    with <span className="mono">{BRAND.cli} daemon start --host 0.0.0.0</span> or
-                    enter a reverse-proxy URL below.
+                    {rich("fleet.connectMachine.loopbackWarningBody", undefined, {
+                      mono: (children) => <span className="mono">{children}</span>,
+                    })}
                   </span>
                 </div>
               )}
 
               <div className={ui.field}>
-                <span className={ui.fieldLabel}>Hub address for the remote machine</span>
+                <span className={ui.fieldLabel}>{t("fleet.connectMachine.hubAddressLabel")}</span>
                 <Select
                   value={selectedHubOption}
                   options={hubAddressOptions}
                   onChange={setSelectedHubOption}
                   mono={selectedHubOption !== CUSTOM_HUB_VALUE}
-                  ariaLabel="Hub address for remote machine"
+                  ariaLabel={t("fleet.connectMachine.hubAddressLabel")}
                 />
               </div>
 
               {selectedHubOption === CUSTOM_HUB_VALUE && (
                 <div className={ui.field}>
                   <label className={ui.fieldLabel} htmlFor="vael-custom-hub-url">
-                    Custom hub URL
+                    {t("fleet.connectMachine.customHubUrlLabel")}
                   </label>
                   <input
                     id="vael-custom-hub-url"
                     type="text"
                     className={ui.input}
-                    placeholder={`https://hub.example.com or http://100.x.x.x:${BRAND.defaultHubPort}`}
+                    placeholder={t("fleet.connectMachine.customHubUrlPlaceholder", {
+                      port: BRAND.defaultHubPort,
+                    })}
                     value={customHubUrl}
                     autoComplete="off"
                     spellCheck={false}
@@ -797,20 +814,21 @@ export function ConnectMachineDialog({
                       onClick={() => void handleGenerateNatCode()}
                     >
                       <KeyRound size={14} />
-                      {issuingCode ? "Generating..." : "Generate pairing code"}
+                      {issuingCode
+                        ? t("fleet.connectMachine.generating")
+                        : t("fleet.connectMachine.generateCode")}
                     </button>
                   </div>
-                  <span className={styles.hintText}>
-                    Single-use and valid for 10 minutes. Run the generated command on the remote
-                    machine to open an outbound WebSocket to this hub.
-                  </span>
+                  <span className={styles.hintText}>{t("fleet.connectMachine.natCodeHint")}</span>
                 </div>
               ) : (
                 <div className={styles.issuedCodeBox} data-joined={Boolean(joinedNode)}>
                   <div className={styles.issuedHeader}>
                     <span className={styles.issuedCodeValue}>{issuedCode.code}</span>
                     <span className={styles.countdown} data-expired={isIssuedExpired}>
-                      {joinedNode ? "Paired" : formatRemaining(issuedCode.expiresAt, nowTick)}
+                      {joinedNode
+                        ? t("fleet.connectMachine.paired")
+                        : formatRemaining(issuedCode.expiresAt, nowTick)}
                     </span>
                   </div>
 
@@ -824,7 +842,9 @@ export function ConnectMachineDialog({
                         onClick={() => void copyText("nat-cmd", natJoinCommand)}
                       >
                         {copiedKey === "nat-cmd" ? <Check size={13} /> : <Copy size={13} />}
-                        {copiedKey === "nat-cmd" ? "Copied" : "Copy"}
+                        {copiedKey === "nat-cmd"
+                          ? t("common.actions.copied")
+                          : t("common.actions.copy")}
                       </button>
                     </div>
                   )}
@@ -833,12 +853,12 @@ export function ConnectMachineDialog({
                     {joinedNode ? (
                       <span className={styles.joinedNotice}>
                         <Check size={14} />
-                        Connected · {joinedNode.name}
+                        {t("fleet.connectMachine.connectedTo", { name: joinedNode.name })}
                       </span>
                     ) : (
                       <span>
                         <span className={styles.waitDot} />
-                        Waiting for machine to join…
+                        {t("fleet.connectMachine.waitingForJoin")}
                       </span>
                     )}
                     <button
@@ -848,7 +868,9 @@ export function ConnectMachineDialog({
                       onClick={() => void handleGenerateNatCode()}
                     >
                       <RefreshCw size={12} />
-                      {issuingCode ? "Generating..." : "New code"}
+                      {issuingCode
+                        ? t("fleet.connectMachine.generating")
+                        : t("fleet.connectMachine.newCode")}
                     </button>
                   </div>
                 </div>
@@ -858,7 +880,7 @@ export function ConnectMachineDialog({
 
               <div className={ui.dialogActions}>
                 <button type="button" className={ui.btn} onClick={() => onOpenChange(false)}>
-                  Done
+                  {t("common.actions.done")}
                 </button>
               </div>
             </Tabs.Panel>

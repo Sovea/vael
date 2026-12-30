@@ -2,6 +2,12 @@ import type { WebSocket } from "ws";
 
 export const DEFAULT_WS_PING_INTERVAL_MS = 15_000;
 export const DEFAULT_WS_PONG_TIMEOUT_MS = 30_000;
+/**
+ * Gentler liveness defaults for human-facing `/ws/client` and `/ws/terminal` connections so
+ * mobile network handoffs and brief desktop tab throttling do not tear down healthy sockets.
+ */
+export const DEFAULT_CLIENT_WS_PING_INTERVAL_MS = 25_000;
+export const DEFAULT_CLIENT_WS_PONG_TIMEOUT_MS = 60_000;
 export const DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS = 45_000;
 
 export type WsLivenessDeadReason = "pong_timeout" | "message_timeout";

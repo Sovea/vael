@@ -498,8 +498,11 @@ describe("Managed bot connections", () => {
     expect(await (await request(turnsUrl(taskId))).json()).toMatchObject(expected);
 
     cp.sqlite.exec(`
+      DROP TABLE run_tool_blobs;
       DROP TABLE run_transcripts;
-      DELETE FROM _vael_migrations WHERE id = '202612280530_add_run_transcripts_table';
+      DELETE FROM _vael_migrations WHERE id IN (
+        '202612280530_add_run_transcripts_table', '202612281600_transcript_cold_storage'
+      );
     `);
     cp.stop();
     start();

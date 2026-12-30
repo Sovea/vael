@@ -92,6 +92,7 @@ export interface DesktopPrefsState {
   readonly keepLocalServiceOnQuit: boolean;
   readonly reopenLastHubOnStartup: boolean;
   readonly theme: DesktopThemePreference;
+  readonly locale: string;
   readonly preferredEditor: string;
 }
 

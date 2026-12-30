@@ -3,9 +3,11 @@ import {
   compareSemver,
   DEFAULT_NPM_REGISTRY,
   isNewerVersion,
+  isPrereleaseVersion,
   isProtocolCompatible,
   isValidUpdateVersionTarget,
   resolveEffectiveRegistry,
+  selectLatestVersionFromDistTags,
 } from "./version.js";
 
 describe("version, registry precedence, and protocol compatibility", () => {
@@ -19,6 +21,31 @@ describe("version, registry precedence, and protocol compatibility", () => {
     expect(isNewerVersion("0.3.9", "0.4.0")).toBe(false);
     expect(isNewerVersion("0.4.0", "0.4.0")).toBe(false);
     expect(isNewerVersion("1.0.0", "1.0.0-rc.1")).toBe(true);
+    expect(isPrereleaseVersion("0.1.0-alpha.0")).toBe(true);
+    expect(isPrereleaseVersion("0.1.0")).toBe(false);
+    expect(isPrereleaseVersion(null)).toBe(false);
+  });
+
+  it("tracks dist-tags.next for prerelease installs without affecting stable installs", () => {
+    const tagsWithStagingLatest = {
+      latest: "0.0.1-stage.0",
+      next: "0.1.0-alpha.1",
+    };
+    // Stable users stay on latest
+    expect(
+      selectLatestVersionFromDistTags(tagsWithStagingLatest, { currentVersion: "0.1.0" }),
+    ).toBe("0.0.1-stage.0");
+    // Prerelease users track newer next builds
+    expect(
+      selectLatestVersionFromDistTags(tagsWithStagingLatest, { currentVersion: "0.1.0-alpha.0" }),
+    ).toBe("0.1.0-alpha.1");
+    // Prerelease users automatically graduate when a higher stable version ships on latest
+    expect(
+      selectLatestVersionFromDistTags(
+        { latest: "0.1.0", next: "0.1.0-alpha.1" },
+        { currentVersion: "0.1.0-alpha.0" },
+      ),
+    ).toBe("0.1.0");
   });
 
   it("validates update targets strictly to prevent argument injection", () => {

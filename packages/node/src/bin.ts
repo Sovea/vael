@@ -10,8 +10,9 @@ import {
   sanitizeCustomHttpHeaders,
   VaelError,
 } from "@vael/shared";
-import pino from "pino";
+import type { Logger } from "pino";
 import { type LocalControlServerHandle, startLocalControlServer } from "./control-ipc.js";
+import { setGitCommandLogger } from "./git.js";
 import { resolveOrCreateMachineIdentitySync } from "./machine-identity.js";
 import {
   type NodeRuntimeMode,
@@ -21,6 +22,12 @@ import {
   writeNodePidFile,
 } from "./node-runtime.js";
 import { VaelNodeServer } from "./node-server.js";
+import {
+  createVaelLogger,
+  extractDataDirFromArgv,
+  installProcessErrorLogging,
+  loadDataDirEnvFileSync,
+} from "./platform/index.js";
 import { VaelNodeWsClient } from "./remote-client.js";
 
 interface NodeCliOptions {
@@ -157,7 +164,7 @@ function sleep(ms: number): Promise<void> {
 async function runServeMode(
   cli: NodeCliOptions,
   persisted: Awaited<ReturnType<typeof readNodeConfig>>,
-  logger: pino.Logger,
+  logger: Logger,
 ): Promise<void> {
   const resolvedName = cli.name ?? persisted?.name ?? os.hostname();
   const resolvedNodeId =
@@ -185,6 +192,7 @@ async function runServeMode(
     controlToken: persisted?.controlToken,
     enableMockAgent: cli.enableMockAgent,
     keepProcessAlive: true,
+    logger,
     onPaired: async (pairing) => {
       await writeNodeConfig(cli.dataDir, {
         mode: "serve",
@@ -215,12 +223,18 @@ async function runServeMode(
         updatedAt: Date.now(),
       });
     },
-    onDrainComplete: () => {
-      logger.info({ nodeId: resolvedNodeId }, `${BRAND.nodeBin} drain complete; exiting cleanly`);
+    onDrainComplete: ({ restartOnExit }) => {
+      // Exit code 75 (EX_TEMPFAIL) signals OS supervisors configured with Restart=on-failure
+      // (systemd) or KeepAlive.SuccessfulExit=false (launchd) to immediately start the updated node.
+      const exitCode = restartOnExit ? 75 : 0;
+      logger.info(
+        { nodeId: resolvedNodeId, restartOnExit, exitCode },
+        `${BRAND.nodeBin} drain complete; exiting`,
+      );
       void Promise.all([
         controlIpc?.close().catch(() => {}),
         removeNodePidFile(cli.dataDir, process.pid),
-      ]).finally(() => process.exit(0));
+      ]).finally(() => process.exit(exitCode));
     },
   });
 
@@ -277,12 +291,16 @@ async function runServeMode(
         status: () => ({
           kind: "node",
           pid: process.pid,
+          dataDir: path.resolve(cli.dataDir),
           nodeId: resolvedNodeId,
           appVersion: server.descriptor.appVersion ?? null,
           activeRuns: server.getActiveRunCount(),
+          draining: server.isDraining(),
           mode: "serve",
         }),
-        drain: () => server.requestDrain(true),
+        drain: (opts) =>
+          server.requestDrain(opts?.exitWhenIdle ?? true, opts?.restartOnExit ?? false),
+        undrain: () => server.cancelDrain(),
         shutdown: () => void shutdown("IPC_SHUTDOWN"),
       },
     });
@@ -316,18 +334,23 @@ async function runServeMode(
 }
 
 async function main(): Promise<void> {
-  const cli = parseArgs(process.argv.slice(2));
+  const rawArgv = process.argv.slice(2);
+  const initialDataDir =
+    extractDataDirFromArgv(rawArgv) ??
+    readBrandEnv("NODE_DATA_DIR") ??
+    readBrandEnv("DATA_DIR") ??
+    path.join(os.homedir(), BRAND.nodeDataDirName);
+  loadDataDirEnvFileSync(initialDataDir);
+
+  const cli = parseArgs(rawArgv);
   const persisted = await readNodeConfig(cli.dataDir);
-  const loggerOptions = {
+  const logger = createVaelLogger({
     name: BRAND.nodeBin,
     level: readBrandEnv("LOG_LEVEL") ?? "info",
-  };
-  const logger = cli.logFile
-    ? pino(
-        loggerOptions,
-        pino.destination({ dest: path.resolve(cli.logFile), append: true, mkdir: true }),
-      )
-    : pino(loggerOptions);
+    logFile: cli.logFile,
+  });
+  installProcessErrorLogging(logger, BRAND.nodeBin);
+  setGitCommandLogger(logger.child({ component: "git" }));
 
   const effectiveMode: NodeRuntimeMode = cli.mode ?? persisted?.mode ?? "join";
   if (effectiveMode === "serve") {
@@ -377,12 +400,19 @@ async function main(): Promise<void> {
     enableMockAgent: cli.enableMockAgent,
     autoReconnect: true,
     keepProcessAlive: true,
-    onDrainComplete: () => {
-      logger.info({ nodeId: resolvedNodeId }, `${BRAND.nodeBin} drain complete; exiting cleanly`);
+    logger,
+    onDrainComplete: ({ restartOnExit }) => {
+      // Exit code 75 (EX_TEMPFAIL) signals OS supervisors configured with Restart=on-failure
+      // (systemd) or KeepAlive.SuccessfulExit=false (launchd) to immediately start the updated node.
+      const exitCode = restartOnExit ? 75 : 0;
+      logger.info(
+        { nodeId: resolvedNodeId, restartOnExit, exitCode },
+        `${BRAND.nodeBin} drain complete; exiting`,
+      );
       void Promise.all([
         controlIpc?.close().catch(() => {}),
         removeNodePidFile(cli.dataDir, process.pid),
-      ]).finally(() => process.exit(0));
+      ]).finally(() => process.exit(exitCode));
     },
   });
 
@@ -407,12 +437,16 @@ async function main(): Promise<void> {
         status: () => ({
           kind: "node",
           pid: process.pid,
+          dataDir: path.resolve(cli.dataDir),
           nodeId: resolvedNodeId,
           appVersion: client.descriptor.appVersion ?? null,
           activeRuns: client.getActiveRunCount(),
+          draining: client.isDraining(),
           mode: "join",
         }),
-        drain: () => client.requestDrain(true),
+        drain: (opts) =>
+          client.requestDrain(opts?.exitWhenIdle ?? true, opts?.restartOnExit ?? false),
+        undrain: () => client.cancelDrain(),
         shutdown: () => void shutdown("IPC_SHUTDOWN"),
       },
     });

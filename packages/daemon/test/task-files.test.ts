@@ -168,6 +168,8 @@ describe("Task file browsing & sandboxed preview (local + remote WS)", () => {
         showHidden: false,
       });
       expect(listed.entries.map((e) => e.name)).toEqual(["App.swift"]);
+      expect(listed.entries[0]?.absolutePath).toBeTruthy();
+      expect(path.isAbsolute(listed.entries[0]?.absolutePath ?? "")).toBe(true);
 
       const readRes = await cp.readTaskFile(task.id, {
         filePath: "repos/ios-client/App.swift",
@@ -222,6 +224,9 @@ describe("Task file browsing & sandboxed preview (local + remote WS)", () => {
       expect(res1.headers.get("x-content-type-options")).toBe("nosniff");
       expect(res1.headers.get("content-security-policy")).toContain("sandbox");
       expect(res1.headers.get("x-vael-size-bytes")).toBe(String(pngV1.byteLength));
+      expect(decodeURIComponent(res1.headers.get("x-vael-absolute-path") ?? "")).toContain(
+        "diagram.png",
+      );
       const etag1 = res1.headers.get("etag");
       expect(etag1).toBeTruthy();
       expect(Buffer.from(await res1.arrayBuffer())).toEqual(pngV1);
@@ -257,6 +262,31 @@ describe("Task file browsing & sandboxed preview (local + remote WS)", () => {
         `${listening.url}/api/tasks/${encodeURIComponent(task.id)}/files/raw?path=${encodeURIComponent(".env.task")}`,
       );
       expect(forbiddenRes.status).toBe(403);
+
+      // Download size limit is driven by settings.maxFileDownloadSizeMb
+      expect(cp.getSettings().maxFileDownloadSizeMb).toBe(100);
+      const largeBytes = Buffer.alloc(1_200_000, 0x61);
+      const largePath = path.join(dataDir, "tasks", task.id, "artifacts", "bundle.bin");
+      await writeFile(largePath, largeBytes);
+
+      cp.updateSettings({ maxFileDownloadSizeMb: 1 });
+      const blockedDl = await fetch(
+        `${listening.url}/api/tasks/${encodeURIComponent(task.id)}/files/raw?path=${encodeURIComponent("artifacts/bundle.bin")}&download=1`,
+      );
+      expect(blockedDl.status).toBe(400);
+      const blockedBody = (await blockedDl.json()) as {
+        error?: { code?: string; i18n?: { key?: string; params?: Record<string, unknown> } };
+      };
+      expect(blockedBody.error?.code).toBe("VALIDATION_ERROR");
+      expect(blockedBody.error?.i18n?.key).toBe("errors.fileDownload.sizeExceeded");
+      expect(blockedBody.error?.i18n?.params?.maxMb).toBe(1);
+
+      cp.updateSettings({ maxFileDownloadSizeMb: 2 });
+      const allowedDl = await fetch(
+        `${listening.url}/api/tasks/${encodeURIComponent(task.id)}/files/raw?path=${encodeURIComponent("artifacts/bundle.bin")}&download=1`,
+      );
+      expect(allowedDl.status).toBe(200);
+      expect((await allowedDl.arrayBuffer()).byteLength).toBe(largeBytes.byteLength);
     } finally {
       await server.stop();
     }

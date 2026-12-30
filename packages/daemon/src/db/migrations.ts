@@ -1028,6 +1028,35 @@ CREATE TABLE IF NOT EXISTS run_transcripts (
 );
 `,
   },
+  {
+    id: "202612281530_runtime_hardening_metadata",
+    kind: "additive",
+    sql: `
+ALTER TABLE tasks ADD COLUMN title_origin_locked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE push_subscriptions ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE push_subscriptions ADD COLUMN last_error TEXT;
+ALTER TABLE push_subscriptions ADD COLUMN last_failed_at INTEGER;
+`,
+  },
+  {
+    id: "202612281600_transcript_cold_storage",
+    kind: "additive",
+    sql: `
+ALTER TABLE run_transcripts ADD COLUMN compact_blob BLOB;
+CREATE TABLE IF NOT EXISTS run_tool_blobs (
+  run_id     TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  payload_gz BLOB NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`,
+  },
+  {
+    id: "202612281815_add_push_subscription_locale",
+    kind: "additive",
+    sql: `
+ALTER TABLE push_subscriptions ADD COLUMN locale TEXT NOT NULL DEFAULT 'en';
+`,
+  },
 ];
 
 const MAX_MIGRATION_BACKUPS = 3;

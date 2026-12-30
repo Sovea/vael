@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type * as acpV1 from "@agentclientprotocol/sdk";
@@ -13,17 +13,23 @@ import {
   type AuthSessionState,
   BRAND,
   createPrefixedId,
+  type ElicitationOption,
   formatAcpOptionError,
   isReadOnlyMcpToolTitle,
   type NodeCompleteTextRequest,
   type NodeCompleteTextResult,
+  type NodeMcpServerSpec,
   type NormalizedRunEvent,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
   type PermissionMode,
   type ProviderSessionContinuity,
   type RelayAuthCallbackResult,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
+  type RespondRunElicitationInput,
+  type RunElicitationField,
+  readBrandEnv,
   VaelError,
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
@@ -56,6 +62,8 @@ interface SessionUpdateState {
   normalizer: SessionUpdateNormalizer;
   /** True while `session/load` replays the session history, which must not reach the run. */
   replayingHistory: boolean;
+  /** True once any content/tool/usage/cursor event has been queued for this turn. */
+  emittedBodyEvent: boolean;
   /** Serializes run event emission (session updates and lifecycle events) in stream order. */
   chain: Promise<void>;
 }
@@ -112,6 +120,114 @@ function isAuthRequiredError(err: unknown, hasAuthMethods: boolean): boolean {
   return /\b(unauthenticated|unauthorized|authentication required|auth required|api[_ ]?key)\b/i.test(
     msg,
   );
+}
+
+function parseElicitationEnumOptions(raw: unknown): ElicitationOption[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: ElicitationOption[] = [];
+  for (const item of raw) {
+    if (typeof item === "string") {
+      out.push({ value: item, label: item });
+    } else if (isRecord(item) && typeof item.const === "string") {
+      const title = typeof item.title === "string" && item.title.trim() ? item.title : item.const;
+      const description =
+        typeof item.description === "string" && item.description.trim() ? item.description : null;
+      out.push({
+        value: item.const,
+        label: title,
+        ...(description ? { description } : {}),
+      });
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+const VALID_ELICITATION_FORMATS = new Set(["email", "uri", "date", "date-time"]);
+
+/**
+ * Parses an ACP/MCP `requestedSchema` JSON Schema object into Vael's normalized
+ * {@link RunElicitationField} descriptors, supporting text, number/integer, boolean,
+ * untitled/titled single-select (`enum` / `oneOf`), and untitled/titled multi-select
+ * (`type: "array"` with `items.enum` / `items.anyOf`).
+ */
+export function extractRunElicitationFields(schema: unknown): RunElicitationField[] {
+  if (!isRecord(schema) || !isRecord(schema.properties)) return [];
+  const props = schema.properties;
+  const requiredSet = new Set(
+    Array.isArray(schema.required)
+      ? schema.required.filter((item): item is string => typeof item === "string")
+      : [],
+  );
+  const fields: RunElicitationField[] = [];
+  for (const [name, def] of Object.entries(props)) {
+    if (!isRecord(def)) continue;
+    const rawType = typeof def.type === "string" ? def.type : "string";
+    const singleOptions =
+      parseElicitationEnumOptions(def.oneOf) ?? parseElicitationEnumOptions(def.enum);
+    const itemsRec = isRecord(def.items) ? def.items : null;
+    const multiOptions = itemsRec
+      ? (parseElicitationEnumOptions(itemsRec.anyOf) ??
+        parseElicitationEnumOptions(itemsRec.oneOf) ??
+        parseElicitationEnumOptions(itemsRec.enum))
+      : undefined;
+
+    const type: RunElicitationField["type"] =
+      rawType === "array"
+        ? "multiselect"
+        : singleOptions
+          ? "enum"
+          : rawType === "integer"
+            ? "integer"
+            : rawType === "number"
+              ? "number"
+              : rawType === "boolean"
+                ? "boolean"
+                : "string";
+
+    const title = typeof def.title === "string" && def.title.trim() ? def.title : name;
+    const description = typeof def.description === "string" ? def.description : null;
+    const format =
+      typeof def.format === "string" && VALID_ELICITATION_FORMATS.has(def.format)
+        ? (def.format as NonNullable<RunElicitationField["format"]>)
+        : null;
+    const secret = def.format === "password" || def.writeOnly === true;
+
+    let defaultValue: RunElicitationField["defaultValue"];
+    if (type === "multiselect" && Array.isArray(def.default)) {
+      defaultValue = def.default.filter((x): x is string => typeof x === "string");
+    } else if (
+      typeof def.default === "string" ||
+      typeof def.default === "number" ||
+      typeof def.default === "boolean"
+    ) {
+      defaultValue = def.default;
+    }
+
+    const numOrNull = (val: unknown): number | null =>
+      typeof val === "number" && Number.isFinite(val) ? val : null;
+    const nonNegIntOrNull = (val: unknown): number | null =>
+      typeof val === "number" && Number.isInteger(val) && val >= 0 ? val : null;
+
+    fields.push({
+      name,
+      title,
+      description,
+      type,
+      required: requiredSet.has(name),
+      secret,
+      format,
+      minLength: nonNegIntOrNull(def.minLength),
+      maxLength: nonNegIntOrNull(def.maxLength),
+      pattern: typeof def.pattern === "string" ? def.pattern : null,
+      minimum: numOrNull(def.minimum),
+      maximum: numOrNull(def.maximum),
+      minItems: nonNegIntOrNull(def.minItems),
+      maxItems: nonNegIntOrNull(def.maxItems),
+      options: type === "multiselect" ? multiOptions : singleOptions,
+      defaultValue,
+    });
+  }
+  return fields;
 }
 
 function extractElicitationFields(schema: unknown): AuthElicitationField[] {
@@ -272,14 +388,111 @@ function composeEffectivePrompt(prompt: string, deltaContextMd: string | null): 
   ].join("\n");
 }
 
-function buildMcpServers(ctx: AgentRunExecutionContext): acpV1.McpServer[] {
-  return ctx.request.mcpServers.map((s) => ({
+function buildMcpServersFromSpecs(specs: readonly NodeMcpServerSpec[]): acpV1.McpServer[] {
+  return specs.map((s) => ({
     type: "stdio" as const,
     name: s.name,
     command: s.command,
     args: s.args,
     env: Object.entries(s.env).map(([name, value]) => ({ name, value })),
   }));
+}
+
+const EPHEMERAL_RUN_ENV_KEYS = new Set(["VAEL_RUN_ID", "VAEL_DISPATCH_ID", "VAEL_RUN_TOKEN"]);
+
+function isEphemeralRunEnvKey(key: string): boolean {
+  if (EPHEMERAL_RUN_ENV_KEYS.has(key)) return true;
+  if (BRAND.envPrefix !== "VAEL_" && key.startsWith(BRAND.envPrefix)) {
+    const suffix = key.slice(BRAND.envPrefix.length);
+    return suffix === "RUN_ID" || suffix === "DISPATCH_ID" || suffix === "RUN_TOKEN";
+  }
+  return false;
+}
+
+function stripEphemeralRunEnv(env: Record<string, string> | undefined): Record<string, string> {
+  if (!env) return {};
+  const clean: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (isEphemeralRunEnvKey(k)) continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+
+interface PreparedPooledMcpServers {
+  activeRunToken: string | null;
+  hasVaelTokenArg: boolean;
+  normalizedSignature: string;
+  buildSpecs: (tokenFilePath: string | null) => NodeMcpServerSpec[];
+}
+
+function isInternalVaelMcpName(name: string): boolean {
+  return name === BRAND.mcpServerName || name === "vael";
+}
+
+function prepareMcpServersForPooling(
+  specs: readonly NodeMcpServerSpec[],
+  useDynamicTokenFile: boolean,
+): PreparedPooledMcpServers {
+  let activeRunToken: string | null = null;
+  let hasVaelTokenArg = false;
+
+  const normalizedForHash = specs.map((s) => {
+    const sortedEnv = Object.keys(s.env)
+      .sort()
+      .map((k) => [k, s.env[k]]);
+    if (!isInternalVaelMcpName(s.name)) {
+      return { name: s.name, command: s.command, args: s.args, env: sortedEnv };
+    }
+    const normalizedArgs: string[] = [];
+    for (let i = 0; i < s.args.length; i += 1) {
+      const arg = s.args[i];
+      const next = s.args[i + 1];
+      if (arg === "--run-token" && next !== undefined) {
+        activeRunToken = next;
+        hasVaelTokenArg = true;
+        normalizedArgs.push("--run-token-file", "<dynamic>");
+        i += 1;
+        continue;
+      }
+      if (arg !== undefined) normalizedArgs.push(arg);
+    }
+    return { name: s.name, command: s.command, args: normalizedArgs, env: sortedEnv };
+  });
+
+  const buildSpecs = (tokenFilePath: string | null): NodeMcpServerSpec[] => {
+    if (!useDynamicTokenFile || !hasVaelTokenArg || !tokenFilePath) {
+      return [...specs];
+    }
+    return specs.map((s) => {
+      if (!isInternalVaelMcpName(s.name)) return s;
+      const rewrittenArgs: string[] = [];
+      for (let i = 0; i < s.args.length; i += 1) {
+        const arg = s.args[i];
+        const next = s.args[i + 1];
+        if (arg === "--run-token" && next !== undefined) {
+          rewrittenArgs.push("--run-token-file", tokenFilePath);
+          i += 1;
+          continue;
+        }
+        if (arg !== undefined) rewrittenArgs.push(arg);
+      }
+      return { ...s, args: rewrittenArgs };
+    });
+  };
+
+  return {
+    activeRunToken,
+    hasVaelTokenArg,
+    normalizedSignature: JSON.stringify(normalizedForHash),
+    buildSpecs,
+  };
+}
+
+function parseNonNegativeIntEnv(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
 interface PendingPermissionEntry {
@@ -290,11 +503,26 @@ interface PendingPermissionEntry {
   resolve: (resp: RespondPermissionInput) => void;
 }
 
+interface PendingElicitationEntry {
+  requestId: string;
+  elicitationId: string | null;
+  resolve: (resp: RespondRunElicitationInput) => void;
+}
+
 interface RunPermissionState {
   readOnly: boolean;
   permissionMode: PermissionMode;
   alwaysAllowedKeys: Set<string>;
   pendingPermissions: Map<string, PendingPermissionEntry>;
+}
+
+const INTERACTIVE_QUESTION_TOOL_RE =
+  /(?:^|[\s:./_-])(ask[_-]?question|ask[_-]?user(?:[_-]?question)?|request[_-]?user[_-]?input)(?:$|[\s:./_-])/i;
+
+function isInteractiveQuestionTool(toolTitle: string, toolKind: string): boolean {
+  return (
+    INTERACTIVE_QUESTION_TOOL_RE.test(toolTitle) || INTERACTIVE_QUESTION_TOOL_RE.test(toolKind)
+  );
 }
 
 function isSafeAutoEditToolKind(toolKind: string): boolean {
@@ -311,10 +539,68 @@ function isSafeAutoEditToolKind(toolKind: string): boolean {
 interface ActiveAcpProcess {
   dispose: () => Promise<void>;
   permissionState: RunPermissionState;
+  pendingElicitations: Map<string, PendingElicitationEntry>;
+  cancelled: boolean;
   /** Sends a cooperative ACP `session/cancel` notification once a session is open. */
   requestCancel?: () => Promise<void>;
   /** Resolves once the in-flight `session/prompt` completes or exits. */
   promptDone?: Promise<void>;
+}
+
+interface InteractiveTurnBinding {
+  ctx: AgentRunExecutionContext;
+  permissionState: RunPermissionState;
+  pendingElicitations: Map<string, PendingElicitationEntry>;
+  updates: SessionUpdateState;
+  emit: (...events: NormalizedRunEvent[]) => Promise<void>;
+}
+
+function botReplyMetadata(ctx: AgentRunExecutionContext, acp: AcpConnection) {
+  return ctx.request.botReplyPhases
+    ? { replyMode: acp.clientCapabilities._meta ? ("phased" as const) : ("unphased" as const) }
+    : {};
+}
+
+interface PooledInteractiveSession {
+  poolKey: string;
+  taskId: string;
+  sessionId: string;
+  acp: AcpConnection;
+  tokenFilePath: string | null;
+  configOptions: AgentConfigOption[];
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  lastUsedAt: number;
+  turnSlot: { current: InteractiveTurnBinding | null };
+  exitTracker: { pgid: number; tokenFilePath: string | null } | null;
+}
+
+const parkedInteractiveExitTrackers = new Set<{ pgid: number; tokenFilePath: string | null }>();
+let parkedExitHookInstalled = false;
+
+function ensureParkedExitHook(): void {
+  if (parkedExitHookInstalled) return;
+  parkedExitHookInstalled = true;
+  process.once("exit", () => {
+    for (const tracker of parkedInteractiveExitTrackers) {
+      try {
+        if (process.platform !== "win32") {
+          process.kill(-tracker.pgid, "SIGTERM");
+        } else {
+          process.kill(tracker.pgid, "SIGTERM");
+        }
+      } catch {
+        // Process already exited
+      }
+      if (tracker.tokenFilePath) {
+        try {
+          rmSync(tracker.tokenFilePath, { force: true });
+        } catch {
+          // Ignore cleanup errors on exit
+        }
+      }
+    }
+    parkedInteractiveExitTrackers.clear();
+  });
 }
 
 interface ActiveAuthFlow {
@@ -356,12 +642,20 @@ function supportsSessionClose(initResponse: Record<string, unknown>): boolean {
 const DEFAULT_UTILITY_IDLE_TTL_MS = 90_000;
 const DEFAULT_UTILITY_TIMEOUT_MS = 25_000;
 const DEFAULT_UTILITY_MAX_OUTPUT_CHARS = 2_000;
+const DEFAULT_INTERACTIVE_IDLE_TTL_MS = 180_000;
+const DEFAULT_INTERACTIVE_POOL_MAX_SIZE = 4;
 
 export interface AcpAgentAdapterOptions {
   /** Empty isolated directory used as cwd for stateless utility completions. */
   utilityCwd?: string;
   /** Idle TTL before a warm utility ACP process is disposed (default: 90s). */
   utilityIdleTtlMs?: number;
+  /** Idle TTL before a warm interactive ACP session is disposed (default: 180s; 0 disables). */
+  interactiveIdleTtlMs?: number;
+  /** Maximum concurrent warm interactive ACP sessions kept idle in LRU cache (default: 4; 0 disables). */
+  interactivePoolMaxSize?: number;
+  /** Private directory used to store per-session 0600 dynamic MCP run-token files. */
+  mcpTokenDir?: string;
 }
 
 export class AcpAgentAdapter implements AgentRuntimeAdapter {
@@ -369,19 +663,223 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
   private readonly registry: AcpRegistryManager;
   private readonly utilityCwd: string;
   private readonly utilityIdleTtlMs: number;
+  private readonly interactiveIdleTtlMs: number;
+  private readonly interactivePoolMaxSize: number;
+  private readonly mcpTokenDir: string;
   private readonly activeRuns = new Map<string, ActiveAcpProcess>();
   private readonly activeAuthFlows = new Map<string, ActiveAuthFlow>();
   private readonly utilityPool = new Map<string, PooledUtilityConnection>();
   private readonly utilityLock = new KeyedAsyncLock();
+  private readonly interactivePool = new Map<string, PooledInteractiveSession>();
+  private readonly taskSessionGeneration = new Map<string, number>();
 
   constructor(registry: AcpRegistryManager, options?: AcpAgentAdapterOptions) {
     this.registry = registry;
     this.utilityCwd = options?.utilityCwd ?? path.join(os.tmpdir(), `${BRAND.cli}-utility-cwd`);
     this.utilityIdleTtlMs = options?.utilityIdleTtlMs ?? DEFAULT_UTILITY_IDLE_TTL_MS;
+    this.interactiveIdleTtlMs =
+      options?.interactiveIdleTtlMs ??
+      parseNonNegativeIntEnv(readBrandEnv("ACP_WARM_POOL_TTL_MS"), DEFAULT_INTERACTIVE_IDLE_TTL_MS);
+    this.interactivePoolMaxSize =
+      options?.interactivePoolMaxSize ??
+      parseNonNegativeIntEnv(readBrandEnv("ACP_WARM_POOL_MAX"), DEFAULT_INTERACTIVE_POOL_MAX_SIZE);
+    this.mcpTokenDir = options?.mcpTokenDir ?? path.join(os.tmpdir(), `${BRAND.cli}-mcp-tokens`);
   }
 
   canHandle(agentId: string): boolean {
     return agentId !== "mock" && !agentId.startsWith("mock:");
+  }
+
+  private isInteractivePoolEnabled(): boolean {
+    return this.interactiveIdleTtlMs > 0 && this.interactivePoolMaxSize > 0;
+  }
+
+  private getTaskGeneration(taskId: string): number {
+    return this.taskSessionGeneration.get(taskId) ?? 0;
+  }
+
+  private interactivePoolKey(
+    ctx: AgentRunExecutionContext,
+    launch: { command: string; args: readonly string[]; env?: Record<string, string> },
+    normalizedMcpSignature: string,
+  ): string {
+    const hash = crypto.createHash("sha256");
+    const sortedEnv = (env?: Record<string, string>) =>
+      env
+        ? Object.keys(env)
+            .sort()
+            .map((k) => [k, env[k]])
+        : [];
+    hash.update(ctx.request.taskId);
+    hash.update("\0");
+    hash.update(ctx.request.agentId);
+    hash.update("\0");
+    hash.update(launch.command);
+    hash.update("\0");
+    hash.update(JSON.stringify(launch.args));
+    hash.update("\0");
+    hash.update(ctx.resolvedCwd);
+    hash.update("\0");
+    // Both prompt injection and phase negotiation are fixed when a session is created.
+    hash.update(
+      JSON.stringify([
+        Boolean(ctx.request.botReplyPhases),
+        ctx.request.botInstructions?.trim() ?? "",
+      ]),
+    );
+    hash.update("\0");
+    hash.update(ctx.request.readOnly ? "ro" : "rw");
+    hash.update("\0");
+    hash.update(normalizedMcpSignature);
+    hash.update("\0");
+    hash.update(JSON.stringify(sortedEnv(launch.env)));
+    hash.update("\0");
+    hash.update(JSON.stringify(sortedEnv(ctx.request.hostEnv)));
+    hash.update("\0");
+    hash.update(JSON.stringify(sortedEnv(stripEphemeralRunEnv(ctx.request.env))));
+    return hash.digest("hex");
+  }
+
+  private writeDynamicTokenFile(tokenFilePath: string | null, token: string): void {
+    if (!tokenFilePath) return;
+    mkdirSync(path.dirname(tokenFilePath), { recursive: true, mode: 0o700 });
+    writeFileSync(tokenFilePath, token, { encoding: "utf8", mode: 0o600 });
+  }
+
+  private removeDynamicTokenFile(tokenFilePath: string | null): void {
+    if (!tokenFilePath) return;
+    try {
+      rmSync(tokenFilePath, { force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  private isAcpConnectionAlive(acp: AcpConnection): boolean {
+    return (
+      acp.child.exitCode === null &&
+      acp.child.signalCode === null &&
+      !acp.child.killed &&
+      Boolean(acp.child.stdin && !acp.child.stdin.destroyed && !acp.child.stdin.writableEnded)
+    );
+  }
+
+  private untrackParkedExit(entry: PooledInteractiveSession): void {
+    if (entry.exitTracker) {
+      parkedInteractiveExitTrackers.delete(entry.exitTracker);
+      entry.exitTracker = null;
+    }
+  }
+
+  private async disposeInteractiveEntry(entry: PooledInteractiveSession): Promise<void> {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    this.untrackParkedExit(entry);
+    entry.turnSlot.current = null;
+    this.removeDynamicTokenFile(entry.tokenFilePath);
+    await entry.acp.dispose(2_000).catch(() => {});
+  }
+
+  private async evictInteractivePoolKey(poolKey: string): Promise<void> {
+    const entry = this.interactivePool.get(poolKey);
+    if (!entry) return;
+    this.interactivePool.delete(poolKey);
+    await this.disposeInteractiveEntry(entry);
+  }
+
+  private parkInteractiveEntry(entry: PooledInteractiveSession): void {
+    if (!this.isInteractivePoolEnabled() || !this.isAcpConnectionAlive(entry.acp)) {
+      void this.disposeInteractiveEntry(entry);
+      return;
+    }
+
+    // Replace any stale idle entry for the exact same poolKey first.
+    const existing = this.interactivePool.get(entry.poolKey);
+    if (existing && existing !== entry) {
+      this.interactivePool.delete(entry.poolKey);
+      void this.disposeInteractiveEntry(existing);
+    }
+
+    // Enforce global LRU capacity before inserting the newly parked session.
+    while (this.interactivePool.size >= this.interactivePoolMaxSize) {
+      let oldestKey: string | null = null;
+      let oldestAt = Number.POSITIVE_INFINITY;
+      for (const [k, candidate] of this.interactivePool.entries()) {
+        if (candidate.lastUsedAt < oldestAt) {
+          oldestAt = candidate.lastUsedAt;
+          oldestKey = k;
+        }
+      }
+      if (!oldestKey) break;
+      const evicted = this.interactivePool.get(oldestKey);
+      this.interactivePool.delete(oldestKey);
+      if (evicted) {
+        void this.disposeInteractiveEntry(evicted);
+      }
+    }
+
+    entry.turnSlot.current = null;
+    entry.lastUsedAt = Date.now();
+    this.writeDynamicTokenFile(entry.tokenFilePath, "");
+    entry.acp.child.unref();
+    ensureParkedExitHook();
+    this.untrackParkedExit(entry);
+    entry.exitTracker = { pgid: entry.acp.pgid, tokenFilePath: entry.tokenFilePath };
+    parkedInteractiveExitTrackers.add(entry.exitTracker);
+
+    // Auto-evict immediately if the idle child exits on its own.
+    entry.acp.child.once("exit", () => {
+      this.untrackParkedExit(entry);
+      if (this.interactivePool.get(entry.poolKey) === entry) {
+        this.interactivePool.delete(entry.poolKey);
+        void this.disposeInteractiveEntry(entry);
+      }
+    });
+
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+    }
+    entry.idleTimer = setTimeout(() => {
+      if (this.interactivePool.get(entry.poolKey) === entry && entry.turnSlot.current === null) {
+        void this.evictInteractivePoolKey(entry.poolKey);
+      }
+    }, this.interactiveIdleTtlMs);
+    entry.idleTimer.unref();
+
+    this.interactivePool.set(entry.poolKey, entry);
+  }
+
+  /**
+   * Evicts any parked interactive warm sessions belonging to `taskId` and bumps its invalidation
+   * generation so an in-flight run on `taskId` will not re-park stale workspace/branch state.
+   */
+  async evictTaskSessions(taskId: string): Promise<void> {
+    this.taskSessionGeneration.set(taskId, this.getTaskGeneration(taskId) + 1);
+    const matchingKeys: string[] = [];
+    for (const [key, entry] of this.interactivePool.entries()) {
+      if (entry.taskId === taskId) {
+        matchingKeys.push(key);
+      }
+    }
+    await Promise.all(matchingKeys.map((key) => this.evictInteractivePoolKey(key)));
+  }
+
+  /** Tears down all parked interactive warm ACP sessions. */
+  async disposeInteractivePool(): Promise<void> {
+    const keys = [...this.interactivePool.keys()];
+    await Promise.all(keys.map((key) => this.evictInteractivePoolKey(key)));
+  }
+
+  /** Tears down all warm ACP pools (interactive + utility). Called on node drain or shutdown. */
+  async disposeWarmPools(): Promise<void> {
+    await Promise.all([this.disposeInteractivePool(), this.disposeUtilityPool()]);
+  }
+
+  /** Exposed for diagnostics and unit tests. */
+  getInteractivePoolSize(): number {
+    return this.interactivePool.size;
   }
 
   async execute(ctx: AgentRunExecutionContext): Promise<void> {
@@ -390,34 +888,228 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       argsOverride: ctx.request.argsOverride,
     });
 
-    const sessionParams: acpV1.NewSessionRequest = {
-      cwd: ctx.resolvedCwd,
-      mcpServers: buildMcpServers(ctx),
-    };
+    const poolEnabled = this.isInteractivePoolEnabled() && !ctx.request.forkFromSessionId;
+    const mcpPrep = prepareMcpServersForPooling(ctx.request.mcpServers, poolEnabled);
+    const poolKey = this.interactivePoolKey(ctx, launch, mcpPrep.normalizedSignature);
+    const startGeneration = this.getTaskGeneration(ctx.request.taskId);
+
+    // Fast path: reuse an already-initialized, live ACP session for the same task & sessionId.
+    const requestedResumeId = ctx.request.resumeProviderSessionId;
+    if (poolEnabled && requestedResumeId) {
+      const candidate = this.interactivePool.get(poolKey);
+      if (candidate) {
+        this.interactivePool.delete(poolKey);
+        if (candidate.idleTimer) {
+          clearTimeout(candidate.idleTimer);
+          candidate.idleTimer = null;
+        }
+        if (candidate.sessionId === requestedResumeId && this.isAcpConnectionAlive(candidate.acp)) {
+          this.untrackParkedExit(candidate);
+          candidate.acp.child.ref();
+          const fellBackToCold = await this.executeOnWarmSession(
+            candidate,
+            ctx,
+            mcpPrep.activeRunToken,
+            startGeneration,
+          );
+          if (!fellBackToCold) {
+            return;
+          }
+        } else {
+          await this.disposeInteractiveEntry(candidate);
+        }
+      }
+    }
+
+    await this.executeOnColdSession(ctx, launch, mcpPrep, poolEnabled, poolKey, startGeneration);
+  }
+
+  /**
+   * Executes a turn on a checked-out warm interactive ACP session.
+   * Returns `true` ONLY when the warm session failed before producing any turn output (and was
+   * neither cancelled nor rejected by a user-facing `VALIDATION_ERROR`), signaling `execute()` to
+   * transparently retry once on a fresh cold session.
+   */
+  private async executeOnWarmSession(
+    entry: PooledInteractiveSession,
+    ctx: AgentRunExecutionContext,
+    activeRunToken: string | null,
+    startGeneration: number,
+  ): Promise<boolean> {
     const permissionState: RunPermissionState = {
       readOnly: Boolean(ctx.request.readOnly),
       permissionMode: ctx.request.permissionMode ?? "auto_edits",
       alwaysAllowedKeys: new Set<string>(),
       pendingPermissions: new Map<string, PendingPermissionEntry>(),
     };
-    const runtime: { proc: AcpProcessHandle | null; discoveredConfigOptions: AgentConfigOption[] } =
-      {
-        proc: null,
-        discoveredConfigOptions: [],
-      };
+    const pendingElicitations = new Map<string, PendingElicitationEntry>();
     const updates: SessionUpdateState = {
       normalizer: new SessionUpdateNormalizer(),
       replayingHistory: false,
+      emittedBodyEvent: false,
       chain: Promise.resolve(),
     };
     const emit = (...events: NormalizedRunEvent[]) => emitInOrder(updates, ctx, events);
+
+    entry.turnSlot.current = { ctx, permissionState, pendingElicitations, updates, emit };
+    let resolvePromptDone = () => {};
+    const promptDone = new Promise<void>((resolve) => {
+      resolvePromptDone = resolve;
+    });
+
+    const activeEntry: ActiveAcpProcess = {
+      dispose: () => this.disposeInteractiveEntry(entry),
+      permissionState,
+      pendingElicitations,
+      cancelled: false,
+      requestCancel: () =>
+        entry.acp.connection.agent.notify("session/cancel", { sessionId: entry.sessionId }),
+      promptDone,
+    };
+    this.activeRuns.set(ctx.request.runId, activeEntry);
+
+    let finishedNormally = false;
+    let shouldFallbackToCold = false;
+    let discoveredConfigOptions = entry.configOptions;
+
+    try {
+      this.writeDynamicTokenFile(entry.tokenFilePath, activeRunToken ?? "");
+
+      const configOptions = await this.applySessionConfigOptions(
+        entry.acp.connection,
+        entry.sessionId,
+        ctx,
+        entry.configOptions,
+      );
+      entry.configOptions = configOptions;
+      discoveredConfigOptions = configOptions;
+
+      await emit({
+        kind: "started",
+        providerSessionId: entry.sessionId,
+        ...botReplyMetadata(ctx, entry.acp),
+        acpProtocolVersion: entry.acp.capabilities.effectiveProtocolVersion,
+        pgid: entry.acp.pgid,
+        configOptions: configOptions.length > 0 ? configOptions : undefined,
+        sessionContinuity: "resumed",
+      });
+
+      await this.submitPrompt(
+        entry.acp.connection,
+        entry.sessionId,
+        ctx,
+        "resumed",
+        entry.acp.capabilities.supportsSystemPromptAppend
+          ? undefined
+          : ctx.request.botInstructions?.trim(),
+        emit,
+      );
+      finishedNormally = true;
+    } catch (err) {
+      const isValidationError = err instanceof VaelError && err.code === "VALIDATION_ERROR";
+      if (!activeEntry.cancelled && !isValidationError && !updates.emittedBodyEvent) {
+        shouldFallbackToCold = true;
+      } else {
+        const stderr = entry.acp.getStderr().trim();
+        const msg = err instanceof Error ? err.message : String(err);
+        await updates.chain.catch(() => {});
+        await ctx.onEvent({
+          kind: "error",
+          message: stderr ? `${msg} | stderr: ${stderr.slice(0, 500)}` : msg,
+          ...(discoveredConfigOptions.length > 0 ? { configOptions: discoveredConfigOptions } : {}),
+        });
+        throw err;
+      }
+    } finally {
+      resolvePromptDone();
+      for (const pending of permissionState.pendingPermissions.values()) {
+        pending.resolve({ decision: "reject" });
+      }
+      permissionState.pendingPermissions.clear();
+      for (const pending of pendingElicitations.values()) {
+        pending.resolve({ action: "cancel" });
+      }
+      pendingElicitations.clear();
+      this.activeRuns.delete(ctx.request.runId);
+      entry.turnSlot.current = null;
+      this.writeDynamicTokenFile(entry.tokenFilePath, "");
+
+      const canPark =
+        finishedNormally &&
+        !activeEntry.cancelled &&
+        this.isInteractivePoolEnabled() &&
+        this.getTaskGeneration(ctx.request.taskId) === startGeneration &&
+        this.isAcpConnectionAlive(entry.acp);
+
+      if (canPark) {
+        this.parkInteractiveEntry(entry);
+      } else {
+        await this.disposeInteractiveEntry(entry);
+      }
+    }
+
+    return shouldFallbackToCold;
+  }
+
+  private async executeOnColdSession(
+    ctx: AgentRunExecutionContext,
+    launch: { command: string; args: string[]; env?: Record<string, string> },
+    mcpPrep: PreparedPooledMcpServers,
+    poolEnabled: boolean,
+    poolKey: string,
+    startGeneration: number,
+  ): Promise<void> {
+    const tokenFilePath =
+      poolEnabled && mcpPrep.hasVaelTokenArg
+        ? path.join(this.mcpTokenDir, `mcptok_${crypto.randomUUID()}.token`)
+        : null;
+    if (tokenFilePath) {
+      this.writeDynamicTokenFile(tokenFilePath, mcpPrep.activeRunToken ?? "");
+    }
+
+    const mcpServers = buildMcpServersFromSpecs(mcpPrep.buildSpecs(tokenFilePath));
+    const permissionState: RunPermissionState = {
+      readOnly: Boolean(ctx.request.readOnly),
+      permissionMode: ctx.request.permissionMode ?? "auto_edits",
+      alwaysAllowedKeys: new Set<string>(),
+      pendingPermissions: new Map<string, PendingPermissionEntry>(),
+    };
+    const pendingElicitations = new Map<string, PendingElicitationEntry>();
+    const updates: SessionUpdateState = {
+      normalizer: new SessionUpdateNormalizer(),
+      replayingHistory: false,
+      emittedBodyEvent: false,
+      chain: Promise.resolve(),
+    };
+    const emit = (...events: NormalizedRunEvent[]) => emitInOrder(updates, ctx, events);
+
+    const turnSlot: { current: InteractiveTurnBinding | null } = {
+      current: { ctx, permissionState, pendingElicitations, updates, emit },
+    };
+
+    const runtime: {
+      proc: AcpProcessHandle | null;
+      acp: AcpConnection | null;
+      activeEntry: ActiveAcpProcess | null;
+      openedSessionId: string | null;
+      discoveredConfigOptions: AgentConfigOption[];
+    } = {
+      proc: null,
+      acp: null,
+      activeEntry: null,
+      openedSessionId: null,
+      discoveredConfigOptions: [],
+    };
+
+    let finishedNormally = false;
+    const childRunEnv = poolEnabled ? stripEphemeralRunEnv(ctx.request.env) : ctx.request.env;
 
     try {
       const acp = await createAcpConnection({
         command: launch.command,
         args: launch.args,
         cwd: ctx.resolvedCwd,
-        envOverrides: [launch.env, ctx.request.hostEnv, ctx.request.env],
+        envOverrides: [launch.env, ctx.request.hostEnv, childRunEnv],
         clientInfo: {
           name: BRAND.nodeBin,
           version: "0.1.0",
@@ -435,31 +1127,89 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
           session: {
             cursors: {},
           },
+          elicitation: {
+            form: {},
+            url: {},
+          },
         },
         spawnErrorMessage: `Failed to spawn ACP agent '${ctx.request.agentId}'`,
         disposeGraceMs: 2_000,
-        // Forward session/update notifications as normalized run events. Called in stream order,
-        // so a `session/load` history replay arrives while `replayingHistory` is still set.
+        // Forward session/update notifications through the mutable turn slot so a parked warm
+        // session cleanly routes subsequent turns and drops any stray updates while idle.
         onSessionUpdate: ({ update }) => {
-          if (updates.replayingHistory) return;
-          const events = updates.normalizer.normalize(update);
-          if (events.length > 0) void emit(...events);
+          const active = turnSlot.current;
+          if (!active || active.updates.replayingHistory) return;
+          const events = active.updates.normalizer.normalize(update);
+          if (events.length > 0) {
+            active.updates.emittedBodyEvent = true;
+            void active.emit(...events);
+          }
         },
         configureClient: (clientApp) => {
           // Enforce hard read-only guardrails first, then permissionMode ("full_auto" | "auto_edits" | "ask")
-          clientApp.onRequest("session/request_permission", async (reqCtx) =>
-            this.handlePermissionRequest(ctx, permissionState, reqCtx.params),
+          clientApp.onRequest("session/request_permission", async (reqCtx) => {
+            const active = turnSlot.current;
+            if (!active) {
+              return { outcome: { outcome: "cancelled" } };
+            }
+            return this.handlePermissionRequest(active.ctx, active.permissionState, reqCtx.params);
+          });
+          // Handle ACP interactive elicitation/create (form questionnaires & URL out-of-band flows)
+          // using a passthrough parser so v2/extension shapes bypass strict v1 schema validation.
+          clientApp.onRequest(
+            "elicitation/create",
+            (raw: unknown) => raw,
+            async (reqCtx) => {
+              const active = turnSlot.current;
+              if (!active) {
+                return { action: "cancel" };
+              }
+              return this.handleRunElicitationRequest(
+                active.ctx,
+                active.pendingElicitations,
+                reqCtx.params,
+              );
+            },
+          );
+          clientApp.onNotification(
+            "elicitation/complete",
+            (raw: unknown) => raw,
+            (notifCtx) => {
+              const active = turnSlot.current;
+              if (!active || !isRecord(notifCtx.params)) return;
+              const elicitationId =
+                typeof notifCtx.params.elicitationId === "string"
+                  ? notifCtx.params.elicitationId
+                  : null;
+              if (!elicitationId) return;
+              for (const [reqId, pending] of active.pendingElicitations.entries()) {
+                if (pending.elicitationId === elicitationId || reqId === elicitationId) {
+                  active.pendingElicitations.delete(reqId);
+                  pending.resolve({ action: "accept" });
+                  break;
+                }
+              }
+            },
           );
         },
         onConnected: (handle) => {
           runtime.proc = handle;
-          this.activeRuns.set(ctx.request.runId, {
-            dispose: () => handle.dispose(2_000),
+          const activeEntry: ActiveAcpProcess = {
+            dispose: async () => {
+              this.removeDynamicTokenFile(tokenFilePath);
+              await handle.dispose(2_000);
+            },
             permissionState,
-          });
+            pendingElicitations,
+            cancelled: false,
+          };
+          runtime.activeEntry = activeEntry;
+          this.activeRuns.set(ctx.request.runId, activeEntry);
         },
       });
+      runtime.acp = acp;
 
+      const sessionParams: acpV1.NewSessionRequest = { cwd: ctx.resolvedCwd, mcpServers };
       const instructions = ctx.request.botInstructions?.trim();
       if (instructions && acp.capabilities.supportsSystemPromptAppend) {
         sessionParams.systemPrompt = {
@@ -469,15 +1219,16 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       }
       const opened = await this.openOrResumeSession(acp.connection, ctx, sessionParams, updates);
       const { sessionId, sessionRes } = opened;
+      runtime.openedSessionId = sessionId;
+
       let resolvePromptDone = () => {};
       const promptDone = new Promise<void>((resolve) => {
         resolvePromptDone = resolve;
       });
-      const activeEntry = this.activeRuns.get(ctx.request.runId);
-      if (activeEntry) {
-        activeEntry.requestCancel = () =>
+      if (runtime.activeEntry) {
+        runtime.activeEntry.requestCancel = () =>
           acp.connection.agent.notify("session/cancel", { sessionId });
-        activeEntry.promptDone = promptDone;
+        runtime.activeEntry.promptDone = promptDone;
       }
 
       try {
@@ -495,9 +1246,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
         await emit({
           kind: "started",
           providerSessionId: sessionId,
-          ...(ctx.request.botReplyPhases && {
-            replyMode: acp.clientCapabilities._meta ? ("phased" as const) : ("unphased" as const),
-          }),
+          ...botReplyMetadata(ctx, acp),
           acpProtocolVersion: acp.capabilities.effectiveProtocolVersion,
           pgid: acp.pgid,
           configOptions: configOptions.length > 0 ? configOptions : undefined,
@@ -513,6 +1262,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
           sessionParams.systemPrompt ? undefined : instructions,
           emit,
         );
+        finishedNormally = true;
       } finally {
         resolvePromptDone();
       }
@@ -533,7 +1283,45 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       });
       throw err;
     } finally {
-      await this.cleanupActiveRun(ctx.request.runId, permissionState, runtime.proc);
+      for (const entry of permissionState.pendingPermissions.values()) {
+        entry.resolve({ decision: "reject" });
+      }
+      permissionState.pendingPermissions.clear();
+      for (const entry of pendingElicitations.values()) {
+        entry.resolve({ action: "cancel" });
+      }
+      pendingElicitations.clear();
+      this.activeRuns.delete(ctx.request.runId);
+      turnSlot.current = null;
+      this.writeDynamicTokenFile(tokenFilePath, "");
+
+      const canPark =
+        finishedNormally &&
+        !runtime.activeEntry?.cancelled &&
+        poolEnabled &&
+        Boolean(runtime.acp) &&
+        Boolean(runtime.openedSessionId) &&
+        this.getTaskGeneration(ctx.request.taskId) === startGeneration &&
+        Boolean(runtime.acp && this.isAcpConnectionAlive(runtime.acp));
+
+      if (canPark && runtime.acp && runtime.openedSessionId) {
+        const pooledEntry: PooledInteractiveSession = {
+          poolKey,
+          taskId: ctx.request.taskId,
+          sessionId: runtime.openedSessionId,
+          acp: runtime.acp,
+          tokenFilePath,
+          configOptions: runtime.discoveredConfigOptions,
+          idleTimer: null,
+          lastUsedAt: Date.now(),
+          turnSlot,
+          exitTracker: null,
+        };
+        this.parkInteractiveEntry(pooledEntry);
+      } else {
+        this.removeDynamicTokenFile(tokenFilePath);
+        await runtime.proc?.dispose(2_000);
+      }
     }
   }
 
@@ -560,7 +1348,12 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       options.find((o) => o.kind === "reject_once") ??
       options.find((o) => o.kind === "reject_always");
 
-    if (readOnly) {
+    // Never auto-approve or auto-reject interactive user-question tools (fallback path for older
+    // ACP agents that map ask_question / AskUserQuestion onto session/request_permission).
+    const requiresInteractiveQuestionPrompt =
+      Boolean(ctx.onPermissionRequest) && isInteractiveQuestionTool(toolTitle, toolKind);
+
+    if (readOnly && !requiresInteractiveQuestionPrompt) {
       const isSafeReadOnlyTool =
         toolKind === "read" ||
         toolKind === "search" ||
@@ -581,7 +1374,10 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       return { outcome: { outcome: "cancelled" } };
     }
 
-    if (mode === "full_auto" || state.alwaysAllowedKeys.has(allowKey)) {
+    if (
+      !requiresInteractiveQuestionPrompt &&
+      (mode === "full_auto" || state.alwaysAllowedKeys.has(allowKey))
+    ) {
       const chosen = pickAllow(true);
       if (chosen?.optionId) {
         return { outcome: { outcome: "selected", optionId: chosen.optionId } };
@@ -589,7 +1385,7 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       return { outcome: { outcome: "cancelled" } };
     }
 
-    if (mode === "auto_edits") {
+    if (!requiresInteractiveQuestionPrompt && mode === "auto_edits") {
       // Fail-closed: empty/unknown toolKind MUST require interactive human approval.
       if (isSafeAutoEditToolKind(toolKind)) {
         const chosen = pickAllow(false);
@@ -663,6 +1459,77 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       return { outcome: { outcome: "selected", optionId: rejected.optionId } };
     }
     return { outcome: { outcome: "cancelled" } };
+  }
+
+  private async handleRunElicitationRequest(
+    ctx: AgentRunExecutionContext,
+    pendingElicitations: Map<string, PendingElicitationEntry>,
+    rawParams: unknown,
+  ): Promise<{ action: "accept" | "decline" | "cancel"; content?: Record<string, unknown> }> {
+    if (!ctx.onElicitationRequest) {
+      return { action: "cancel" };
+    }
+    const p = isRecord(rawParams) ? rawParams : {};
+    const mode: "form" | "url" = p.mode === "url" ? "url" : "form";
+    const schema = isRecord(p.requestedSchema) ? p.requestedSchema : null;
+    const fields = mode === "form" ? extractRunElicitationFields(schema) : [];
+    const schemaTitle =
+      schema && typeof schema.title === "string" && schema.title.trim()
+        ? schema.title.trim()
+        : null;
+    const schemaDescription =
+      schema && typeof schema.description === "string" && schema.description.trim()
+        ? schema.description.trim()
+        : null;
+    const message =
+      typeof p.message === "string" && p.message.trim()
+        ? p.message.trim()
+        : (schemaTitle ?? "Input requested by agent");
+    const url = typeof p.url === "string" && p.url.trim() ? p.url.trim() : null;
+    const toolCallId =
+      typeof p.toolCallId === "string" && p.toolCallId.trim() ? p.toolCallId.trim() : null;
+    const elicitationId =
+      typeof p.elicitationId === "string" && p.elicitationId.trim() ? p.elicitationId.trim() : null;
+    const requestId =
+      elicitationId && !pendingElicitations.has(elicitationId)
+        ? elicitationId
+        : createPrefixedId("elc");
+
+    const request: PendingElicitationRequest = {
+      requestId,
+      taskId: ctx.request.taskId,
+      runId: ctx.request.runId,
+      nodeId: ctx.nodeId,
+      toolCallId,
+      mode,
+      title: schemaTitle,
+      message,
+      description: schemaDescription,
+      url,
+      fields,
+      createdAt: Date.now(),
+    };
+
+    const userResp = await new Promise<RespondRunElicitationInput>((resolve) => {
+      pendingElicitations.set(requestId, {
+        requestId,
+        elicitationId,
+        resolve,
+      });
+      void Promise.resolve(ctx.onElicitationRequest?.(request)).catch(() => {
+        if (pendingElicitations.delete(requestId)) {
+          resolve({ action: "cancel" });
+        }
+      });
+    });
+
+    if (userResp.action === "accept") {
+      return {
+        action: "accept",
+        ...(userResp.content ? { content: userResp.content } : {}),
+      };
+    }
+    return { action: userResp.action };
   }
 
   /**
@@ -841,9 +1708,23 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     fallbackInstructions: string | undefined,
     emit: (...events: NormalizedRunEvent[]) => Promise<void>,
   ): Promise<void> {
-    const fallbackContext = ctx.request.forkFallbackContextMd?.trim()
+    let fallbackContext = ctx.request.forkFallbackContextMd?.trim()
       ? ctx.request.forkFallbackContextMd
       : null;
+    if (
+      !fallbackContext &&
+      (continuity === "fresh_after_resume" || continuity === "fresh_after_fork") &&
+      ctx.resolveFallbackContext
+    ) {
+      try {
+        const resolved = await ctx.resolveFallbackContext();
+        if (resolved?.trim()) {
+          fallbackContext = resolved;
+        }
+      } catch {
+        // Best-effort lazy handoff: fall back to deltaContextMd if the hub RPC is unavailable.
+      }
+    }
     // A fresh session after a rejected fork gets the prior context plus this turn's delta; after
     // a rejected resume the full handoff already covers the delta.
     const effectiveDeltaContext =
@@ -888,19 +1769,6 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
       stopReason: promptRes?.stopReason ?? "end_turn",
       providerSessionId: sessionId,
     });
-  }
-
-  private async cleanupActiveRun(
-    runId: string,
-    state: RunPermissionState,
-    proc: AcpProcessHandle | null,
-  ): Promise<void> {
-    for (const entry of state.pendingPermissions.values()) {
-      entry.resolve({ decision: "reject" });
-    }
-    state.pendingPermissions.clear();
-    this.activeRuns.delete(runId);
-    await proc?.dispose(2_000);
   }
 
   async probe(
@@ -1560,6 +2428,23 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
     entry.resolve(response);
   }
 
+  async respondElicitation(
+    runId: string,
+    requestId: string,
+    response: RespondRunElicitationInput,
+  ): Promise<void> {
+    const active = this.activeRuns.get(runId);
+    const entry = active?.pendingElicitations.get(requestId);
+    if (!active || !entry) {
+      throw new VaelError(
+        "NOT_FOUND",
+        `No pending elicitation request '${requestId}' for run '${runId}'`,
+      );
+    }
+    active.pendingElicitations.delete(requestId);
+    entry.resolve(response);
+  }
+
   async updatePermissionMode(
     runId: string,
     permissionMode: PermissionMode,
@@ -1576,6 +2461,9 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
 
     const autoApprovedRequestIds: string[] = [];
     for (const [requestId, entry] of [...state.pendingPermissions.entries()]) {
+      if (isInteractiveQuestionTool(entry.toolTitle, entry.toolKind)) {
+        continue;
+      }
       if (permissionMode === "full_auto") {
         state.pendingPermissions.delete(requestId);
         entry.resolve({ decision: "allow_always" });
@@ -1592,10 +2480,15 @@ export class AcpAgentAdapter implements AgentRuntimeAdapter {
   async cancel(runId: string): Promise<void> {
     const active = this.activeRuns.get(runId);
     if (!active) return;
+    active.cancelled = true;
     for (const entry of active.permissionState.pendingPermissions.values()) {
       entry.resolve({ decision: "reject" });
     }
     active.permissionState.pendingPermissions.clear();
+    for (const entry of active.pendingElicitations.values()) {
+      entry.resolve({ action: "cancel" });
+    }
+    active.pendingElicitations.clear();
     this.activeRuns.delete(runId);
 
     // Give cooperative ACP agents a short grace window to checkpoint their session via

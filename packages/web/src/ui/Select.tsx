@@ -1,4 +1,5 @@
 import { Select as BaseSelect } from "@base-ui/react/select";
+import { useT } from "@vael/i18n/react";
 import { Check, ChevronDown, Search } from "lucide-react";
 import { type ReactNode, useMemo, useRef, useState } from "react";
 import { AdaptiveOverlay } from "../components/AdaptiveOverlay.js";
@@ -43,18 +44,21 @@ export function Select({
   value,
   options,
   onChange,
-  placeholder = "Select…",
+  placeholder,
   prefix,
   variant = "field",
   size = "md",
   disabled = false,
   searchable = false,
-  searchPlaceholder = "Filter options…",
+  searchPlaceholder,
   mono = false,
   ariaLabel,
   align = "start",
   className,
 }: SelectProps) {
+  const { t } = useT();
+  const effectivePlaceholder = placeholder ?? t("common.select.placeholder");
+  const effectiveSearchPlaceholder = searchPlaceholder ?? t("common.select.filterPlaceholder");
   const { isCompact } = useViewport();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -98,14 +102,16 @@ export function Select({
               data-placeholder={!selected && !value ? "true" : undefined}
               data-mono={mono || selected?.mono ? "true" : undefined}
             >
-              {selected ? selected.label : value || placeholder}
+              {selected ? selected.label : value || effectivePlaceholder}
             </span>
           </span>
-          <ChevronDown size={13} className={styles.chevron} aria-hidden="true" />
+          <span className={styles.chevron} aria-hidden="true">
+            <ChevronDown size={13} aria-hidden="true" />
+          </span>
         </AdaptiveOverlay.Trigger>
 
         <AdaptiveOverlay.Content
-          title={ariaLabel || placeholder}
+          title={ariaLabel || effectivePlaceholder}
           side="bottom"
           align={align}
           sideOffset={6}
@@ -119,8 +125,8 @@ export function Select({
                 ref={searchInputRef}
                 type="text"
                 className={styles.searchInput}
-                placeholder={searchPlaceholder}
-                aria-label={searchPlaceholder}
+                placeholder={effectiveSearchPlaceholder}
+                aria-label={effectiveSearchPlaceholder}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 onKeyDown={(e) => {
@@ -138,10 +144,14 @@ export function Select({
             </div>
           )}
 
-          <div className={styles.list} role="listbox" aria-label={ariaLabel || placeholder}>
+          <div
+            className={styles.list}
+            role="listbox"
+            aria-label={ariaLabel || effectivePlaceholder}
+          >
             {filteredOptions.length === 0 ? (
               <div className={styles.emptyState}>
-                {query.trim() ? "No matching options" : "No options available"}
+                {query.trim() ? t("common.select.noMatching") : t("common.select.noOptions")}
               </div>
             ) : (
               filteredOptions.map((opt) => {
@@ -215,7 +225,7 @@ export function Select({
             data-placeholder={!selected && !value ? "true" : undefined}
             data-mono={mono || selected?.mono ? "true" : undefined}
           >
-            {selected ? selected.label : value || placeholder}
+            {selected ? selected.label : value || effectivePlaceholder}
           </span>
         </span>
         <BaseSelect.Icon className={styles.chevron}>
@@ -234,7 +244,7 @@ export function Select({
           <BaseSelect.Popup className={styles.popup}>
             <BaseSelect.List className={styles.list}>
               {options.length === 0 ? (
-                <div className={styles.emptyState}>No options available</div>
+                <div className={styles.emptyState}>{t("common.select.noOptions")}</div>
               ) : (
                 options.map((opt) => (
                   <BaseSelect.Item

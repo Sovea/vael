@@ -1,3 +1,4 @@
+import type { Translator, VaelMessageCatalog } from "@vael/i18n";
 import { BRAND } from "@vael/shared";
 import { getHostBridge } from "../host/index.js";
 
@@ -151,12 +152,19 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   return output;
 }
 
-export async function subscribeBrowserWebPush(vapidPublicKey: string): Promise<{
+export async function subscribeBrowserWebPush(
+  vapidPublicKey: string,
+  t?: Translator<VaelMessageCatalog>["t"],
+): Promise<{
   endpoint: string;
   keys: { p256dh: string; auth: string };
 }> {
   if (typeof window === "undefined" || !("Notification" in window)) {
-    throw new Error("This browser does not support Web Push notifications.");
+    throw new Error(
+      t
+        ? t("settings.interface.push.errUnsupported")
+        : "This browser does not support Web Push notifications.",
+    );
   }
 
   let permission = Notification.permission;
@@ -165,14 +173,18 @@ export async function subscribeBrowserWebPush(vapidPublicKey: string): Promise<{
   }
   if (permission !== "granted") {
     throw new Error(
-      `Notification permission was denied. Enable notifications for ${BRAND.name} in your device or browser settings.`,
+      t
+        ? t("settings.interface.push.errPermissionDenied")
+        : `Notification permission was denied. Enable notifications for ${BRAND.name} in your device or browser settings.`,
     );
   }
 
   const reg = await registerVaelServiceWorker();
   if (!reg?.pushManager) {
     throw new Error(
-      `Service Worker PushManager is unavailable. Ensure ${BRAND.name} is opened over HTTPS (and installed to Home Screen on iOS).`,
+      t
+        ? t("settings.interface.push.errPushManagerUnavailable")
+        : `Service Worker PushManager is unavailable. Ensure ${BRAND.name} is opened over HTTPS (and installed to Home Screen on iOS).`,
     );
   }
 
@@ -188,7 +200,11 @@ export async function subscribeBrowserWebPush(vapidPublicKey: string): Promise<{
   const p256dh = json.keys?.p256dh;
   const auth = json.keys?.auth;
   if (!sub.endpoint || !p256dh || !auth) {
-    throw new Error("Browser returned an incomplete PushSubscription payload.");
+    throw new Error(
+      t
+        ? t("settings.interface.push.errIncompleteSubscription")
+        : "Browser returned an incomplete PushSubscription payload.",
+    );
   }
 
   cachedPushSubscribed = true;

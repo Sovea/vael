@@ -420,6 +420,7 @@ describe("VaelNodeWsClient managed-run bookkeeping", () => {
       latestEventSeq: 0,
       events: [],
       pendingPermissions: [],
+      pendingElicitations: [],
     });
 
     // Finish run -> emits seq 4 and 5 and clears pendingPermissions

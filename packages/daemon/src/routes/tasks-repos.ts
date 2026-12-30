@@ -9,6 +9,7 @@ import {
   CreateTerminalInputSchema,
   DeleteTaskInputSchema,
   EnqueueMessageInputSchema,
+  ForkTaskInputSchema,
   ListTaskFilesInputSchema,
   MountTaskRepoInputSchema,
   PublishArtifactInputSchema,
@@ -16,6 +17,7 @@ import {
   RegisterRepoInputSchema,
   RespondDecisionInputSchema,
   RespondPermissionInputSchema,
+  RespondRunElicitationInputSchema,
   RetargetTaskMountInputSchema,
   RewindRunInputSchema,
   SeekCounselInputSchema,
@@ -87,6 +89,11 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
   app.delete("/api/repos/:id", (c) => {
     const result = ctx.controlPlane.deleteRepo(c.req.param("id"));
     return c.json(result);
+  });
+
+  app.delete("/api/repos/:id/locations/:nodeId", (c) => {
+    const repo = ctx.controlPlane.removeRepoLocation(c.req.param("id"), c.req.param("nodeId"));
+    return c.json({ repo });
   });
 
   app.get("/api/repo-edges", (c) => {
@@ -168,6 +175,21 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
     return c.json(result);
   });
 
+  app.get("/api/elicitations", (c) => {
+    const taskId = c.req.query("taskId");
+    return c.json({ elicitations: ctx.controlPlane.listPendingElicitations(taskId) });
+  });
+
+  app.post("/api/runs/:runId/elicitations/:requestId/respond", async (c) => {
+    const body = RespondRunElicitationInputSchema.parse(await c.req.json());
+    const result = await ctx.controlPlane.respondRunElicitation(
+      c.req.param("runId"),
+      c.req.param("requestId"),
+      body,
+    );
+    return c.json(result);
+  });
+
   app.patch("/api/runs/:runId/permission-mode", async (c) => {
     const body = UpdateRunPermissionModeInputSchema.parse(await c.req.json());
     const result = await ctx.controlPlane.updateRunPermissionMode(c.req.param("runId"), body);
@@ -192,7 +214,12 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
 
   app.delete("/api/tasks/:id/mounts/:slug", async (c) => {
     const deleteBranch = c.req.query("deleteBranch") === "true";
-    await ctx.controlPlane.unmountTaskRepo(c.req.param("id"), c.req.param("slug"), deleteBranch);
+    const mountId = c.req.query("mountId")?.trim() || undefined;
+    const nodeId = c.req.query("nodeId")?.trim() || undefined;
+    await ctx.controlPlane.unmountTaskRepo(c.req.param("id"), c.req.param("slug"), deleteBranch, {
+      mountId,
+      nodeId,
+    });
     return c.json({ ok: true });
   });
 
@@ -234,10 +261,13 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
     const nodeId = c.req.query("nodeId")?.trim() || undefined;
     const forceDownload = c.req.query("download") === "1" || c.req.query("download") === "true";
     const ifNoneMatch = forceDownload ? undefined : (c.req.header("if-none-match") ?? undefined);
+    const maxDownloadBytes = forceDownload
+      ? ctx.controlPlane.getSettings().maxFileDownloadSizeMb * 1024 * 1024
+      : undefined;
     const result = await ctx.controlPlane.readTaskFileRaw(c.req.param("id"), {
       filePath,
       nodeId,
-      maxBytes: forceDownload ? 100_000_000 : undefined,
+      maxBytes: maxDownloadBytes,
       ifNoneMatch,
     });
 
@@ -248,6 +278,7 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
       "Content-Security-Policy":
         "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
       "X-Vael-Display-Path": encodeURIComponent(result.displayPath),
+      "X-Vael-Absolute-Path": encodeURIComponent(result.absolutePath),
       "X-Vael-Size-Bytes": String(result.sizeBytes),
     };
     if (result.mountSlug) {
@@ -416,13 +447,37 @@ export function registerTasksAndReposRoutes(app: Hono, ctx: ServerRouteContext):
   });
 
   app.get("/api/runs/:runId/live", async (c) => {
-    const snapshot = await ctx.controlPlane.getRunLiveSnapshot(c.req.param("runId"));
+    const rawSince = c.req.query("sinceStreamSeq");
+    const parsedSince = rawSince !== undefined ? Number(rawSince) : undefined;
+    const sinceStreamSeq =
+      parsedSince !== undefined && Number.isFinite(parsedSince) && parsedSince > 0
+        ? parsedSince
+        : undefined;
+    const snapshot = await ctx.controlPlane.getRunLiveSnapshot(c.req.param("runId"), {
+      sinceStreamSeq,
+    });
     return c.json({ snapshot });
+  });
+
+  app.post("/api/tasks/:id/fork-summary", async (c) => {
+    const summary = await ctx.controlPlane.previewTaskForkSummary(c.req.param("id"));
+    return c.json({ summary });
+  });
+
+  app.post("/api/tasks/:id/fork", async (c) => {
+    const body = ForkTaskInputSchema.parse(await c.req.json());
+    const result = await ctx.controlPlane.forkTask(c.req.param("id"), body);
+    return c.json(result, 201);
   });
 
   app.post("/api/runs/:runId/cancel", async (c) => {
     const run = await ctx.controlPlane.cancelRun(c.req.param("runId"));
     return c.json({ run });
+  });
+
+  app.post("/api/runs/:runId/retract", async (c) => {
+    const result = await ctx.controlPlane.retractRun(c.req.param("runId"));
+    return c.json(result);
   });
 
   app.post("/api/runs/:runId/retry", async (c) => {

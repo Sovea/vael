@@ -12,12 +12,13 @@ import type { Command } from "commander";
 import type { CliCommandContext } from "./context.js";
 
 export function registerWorkspaceCommands(program: Command, ctx: CliCommandContext): void {
-  const { getClient, printOutput } = ctx;
+  const { getClient, printOutput, i18n } = ctx;
+  const { t } = i18n;
 
   // --- health ---
   program
     .command("health")
-    .description(`Check ${BRAND.daemonBin} health`)
+    .description(t("cli.cmd.health.description"))
     .action(async () => {
       const res = await getClient().request<{
         ok: boolean;
@@ -32,7 +33,7 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
   // --- new (Quick repo-less task delegate + auto-start Lead Agent) ---
   program
     .command("new <title>")
-    .description("Delegate a new repo-less task and launch the Lead Agent")
+    .description(t("cli.cmd.new.description"))
     .option("--spec <md>", "Task specification markdown", "")
     .option("--agent <agentId>", "Lead ACP agent ID (defaults to configured hub lead agent)")
     .option("--model <model>", "Lead model name", "default")
@@ -61,7 +62,7 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
   // --- inbox (Attention-First view) ---
   program
     .command("inbox")
-    .description("Show the Attention-First Decision Inbox")
+    .description(t("cli.cmd.inbox.description"))
     .action(async () => {
       const res = await getClient().request<{
         inbox: {
@@ -92,7 +93,7 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
   // --- decide ---
   program
     .command("decide <decisionId>")
-    .description("Answer a pending Decision Card and resume the suspended agent session")
+    .description(t("cli.cmd.decide.description"))
     .option("--option <optionId>", "Selected option ID")
     .option("--answer <text>", "Freeform answer or guidance")
     .action(async (decisionId: string, opts: { option?: string; answer?: string }) => {
@@ -111,10 +112,10 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
     });
 
   // --- agent ---
-  const agentCmd = program.command("agent").description("Inspect available ACP Registry agents");
+  const agentCmd = program.command("agent").description(t("cli.cmd.agent.description"));
   agentCmd
     .command("list")
-    .description("List builtin & ACP Registry coding agents")
+    .description(t("cli.cmd.agent.list.description"))
     .option("--refresh", "Force refresh from official ACP Registry CDN", false)
     .action(async (opts: { refresh: boolean }) => {
       const qs = opts.refresh ? "?refresh=true" : "";
@@ -133,11 +134,11 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
     });
 
   // --- repo ---
-  const repoCmd = program.command("repo").description("Manage local & remote repository registry");
+  const repoCmd = program.command("repo").description(t("cli.cmd.repo.description"));
 
   repoCmd
     .command("add")
-    .description("Register a local Git repository or a remote URL")
+    .description(t("cli.cmd.repo.add.description"))
     .option("--path <dir>", "Local directory path")
     .option("--remote <url>", "Git remote URL")
     .option("--slug <slug>", "Custom slug")
@@ -166,7 +167,7 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
 
   repoCmd
     .command("clone <url>")
-    .description("Clone a Git repository into a local folder and register it")
+    .description(t("cli.cmd.repo.clone.description"))
     .option("--into <dir>", "Parent directory to clone into", process.cwd())
     .option("--name <folder>", "Target folder name override")
     .option("--slug <slug>", "Custom slug")
@@ -188,7 +189,7 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
 
   repoCmd
     .command("create <name>")
-    .description("Create a new local Git repository and register it")
+    .description(t("cli.cmd.repo.create.description"))
     .option("--into <dir>", "Parent directory to create the repository in", process.cwd())
     .option("--slug <slug>", "Custom slug")
     .action(async (name: string, opts: { into: string; slug?: string }) => {
@@ -208,7 +209,7 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
 
   repoCmd
     .command("list")
-    .description("List registered repositories")
+    .description(t("cli.cmd.repo.list.description"))
     .option("-q, --query <q>", "Filter query")
     .action(async (opts: { query?: string }) => {
       const qs = opts.query ? `?q=${encodeURIComponent(opts.query)}` : "";
@@ -233,10 +234,10 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
     });
 
   // --- task ---
-  const taskCmd = program.command("task").description("Manage Task-First containers and mounts");
+  const taskCmd = program.command("task").description(t("cli.cmd.task.description"));
   taskCmd
     .command("create <title>")
-    .description("Create a repo-less Task container")
+    .description(t("cli.cmd.task.create.description"))
     .option("--spec <md>", "Task specification markdown", "")
     .action(async (title: string, opts: { spec: string }) => {
       const res = await getClient().request<{ task: TaskDetail }>("POST", "/api/tasks", {
@@ -252,7 +253,7 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
 
   taskCmd
     .command("list")
-    .description("List tasks")
+    .description(t("cli.cmd.task.list.description"))
     .option("--status <status>", "Filter by task status")
     .action(async (opts: { status?: string }) => {
       const qs = opts.status ? `?status=${encodeURIComponent(opts.status)}` : "";
@@ -276,7 +277,7 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
 
   taskCmd
     .command("show <taskId>")
-    .description("Show task details")
+    .description(t("cli.cmd.task.show.description"))
     .action(async (taskId: string) => {
       const res = await getClient().request<{ task: TaskDetail }>("GET", `/api/tasks/${taskId}`);
       printOutput(res, () => {
@@ -306,7 +307,7 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
 
   taskCmd
     .command("mount <taskId> <repoRef>")
-    .description("Dynamically mount a repo worktree into a task workspace")
+    .description(t("cli.cmd.task.mount.description"))
     .option("--base <ref>", "Base git ref")
     .option("--slug <slug>", "Custom mount folder slug")
     .option("--fetch", "Fetch origin before mounting", false)
@@ -344,7 +345,7 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
 
   taskCmd
     .command("unmount <taskId> <mountSlug>")
-    .description("Unmount a single repo worktree from a task")
+    .description(t("cli.cmd.task.unmount.description"))
     .option("--delete-branch", "Also delete the worktree branch", false)
     .action(async (taskId: string, mountSlug: string, opts: { deleteBranch: boolean }) => {
       const qs = opts.deleteBranch ? "?deleteBranch=true" : "";
@@ -359,7 +360,7 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
 
   taskCmd
     .command("complete <taskId>")
-    .description("Mark task completed and trigger burn-after-use GC")
+    .description(t("cli.cmd.task.complete.description"))
     .option("--reason <text>", "Completion note")
     .action(async (taskId: string, opts: { reason?: string }) => {
       const res = await getClient().request<{ task: TaskDetail }>(
@@ -374,7 +375,7 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
 
   taskCmd
     .command("kill <taskId>")
-    .description("Kill task and trigger burn-after-use GC")
+    .description(t("cli.cmd.task.kill.description"))
     .option("--reason <text>", "Kill reason")
     .option("--keep-branches", `Keep temporary ${BRAND.branchPrefix}/* git branches`, false)
     .action(async (taskId: string, opts: { reason?: string; keepBranches: boolean }) => {
@@ -389,10 +390,10 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
     });
 
   // --- run ---
-  const runCmd = program.command("run").description("Inspect and start agent runs within a task");
+  const runCmd = program.command("run").description(t("cli.cmd.run.description"));
   runCmd
     .command("start <taskId> <prompt>")
-    .description("Start a new agent run inside a task (supports mixing agents/models & cwdScope)")
+    .description(t("cli.cmd.run.start.description"))
     .option("--agent <agentId>", "ACP agent ID (defaults to task or hub lead agent)")
     .option("--model <model>", "Model name", "default")
     .option("--alias <alias>", "Logical role handle", "worker")
@@ -426,7 +427,7 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
 
   runCmd
     .command("list <taskId>")
-    .description("List runs for a task")
+    .description(t("cli.cmd.run.list.description"))
     .action(async (taskId: string) => {
       const res = await getClient().request<{ runs: RunRecord[] }>(
         "GET",
@@ -444,7 +445,7 @@ export function registerWorkspaceCommands(program: Command, ctx: CliCommandConte
   // --- reconcile ---
   program
     .command("reconcile")
-    .description("Run crash-recovery reconciliation on the local node")
+    .description(t("cli.cmd.reconcile.description"))
     .action(async () => {
       const res = await getClient().request<{ result: Record<string, unknown> }>(
         "POST",

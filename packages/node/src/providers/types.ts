@@ -2,9 +2,11 @@ import path from "node:path";
 import {
   type NodeExecuteRunRequest,
   type NormalizedRunEvent,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
   type PermissionMode,
   type RespondPermissionInput,
+  type RespondRunElicitationInput,
   VaelError,
 } from "@vael/shared";
 
@@ -26,8 +28,14 @@ export interface AgentRunExecutionContext {
   request: NodeExecuteRunRequest;
   resolvedCwd: string;
   materializedAttachments?: MaterializedRunAttachment[];
+  /**
+   * Optional on-demand loader invoked only when `session/load` or `session/fork` falls back to
+   * a fresh provider session and `request.forkFallbackContextMd` was not eagerly embedded.
+   */
+  resolveFallbackContext?: () => Promise<string | null>;
   onEvent: (event: NormalizedRunEvent) => void | Promise<void>;
   onPermissionRequest?: (request: PendingPermissionRequest) => void | Promise<void>;
+  onElicitationRequest?: (request: PendingElicitationRequest) => void | Promise<void>;
 }
 
 export interface AgentRuntimeAdapter {
@@ -38,6 +46,11 @@ export interface AgentRuntimeAdapter {
     runId: string,
     requestId: string,
     response: RespondPermissionInput,
+  ): Promise<void>;
+  respondElicitation?(
+    runId: string,
+    requestId: string,
+    response: RespondRunElicitationInput,
   ): Promise<void>;
   updatePermissionMode?(
     runId: string,

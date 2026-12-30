@@ -78,6 +78,37 @@ describe("review state for the diff panel", () => {
     });
   });
 
+  it("disambiguates same-slug mounts across devices when mountId is provided", () => {
+    const doneOnNodeA = review({
+      id: "rev_a",
+      mountId: "mnt_a",
+      mountSlug: "api",
+      headSha: head,
+      verdict: "clean",
+      completedAt: 2,
+    });
+    expect(
+      mountReviewState({
+        mountId: "mnt_a",
+        mountSlug: "api",
+        headSha: head,
+        commitCount: 1,
+        reviews: [doneOnNodeA],
+        runsById: runsWith([["run_review_1", "completed"]]),
+      }),
+    ).toEqual({ kind: "reviewed", runId: "run_review_1" });
+    expect(
+      mountReviewState({
+        mountId: "mnt_b",
+        mountSlug: "api",
+        headSha: head,
+        commitCount: 1,
+        reviews: [doneOnNodeA],
+        runsById: runsWith([["run_review_1", "completed"]]),
+      }),
+    ).toEqual({ kind: "ready" });
+  });
+
   it("asks for a decision only on unhandled non-empty findings", () => {
     expect(reviewNeedsDecision(review({ verdict: "issues", findings: "1. Bug here." }))).toBe(true);
     expect(

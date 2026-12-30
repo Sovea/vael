@@ -129,6 +129,25 @@ export function ReferenceGlyph({ kind }: { kind: PromptReferenceKind }) {
       </svg>
     );
   }
+  if (kind === "machine") {
+    return (
+      <svg
+        className={styles.vrefIcon}
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <rect x="2.2" y="2.6" width="11.6" height="4.4" rx="1.2" />
+        <rect x="2.2" y="9" width="11.6" height="4.4" rx="1.2" />
+        <circle cx="4.8" cy="4.8" r="0.6" fill="currentColor" stroke="none" />
+        <circle cx="4.8" cy="11.2" r="0.6" fill="currentColor" stroke="none" />
+      </svg>
+    );
+  }
   return null;
 }
 

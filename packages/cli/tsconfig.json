@@ -6,6 +6,7 @@
   },
   "references": [
     { "path": "../shared" },
+    { "path": "../i18n" },
     { "path": "../node" },
     { "path": "../daemon" },
     { "path": "../bot" }

@@ -55,11 +55,12 @@ export function resolveComposerEnterAction(
     ctrlKey: boolean;
     altKey?: boolean;
     isComposing?: boolean;
+    keyCode?: number;
   },
   mode: SendShortcutMode,
   isCoarsePointer: boolean,
 ): ComposerEnterAction {
-  if (event.isComposing || event.altKey || isCoarsePointer) {
+  if (event.isComposing || event.keyCode === 229 || event.altKey || isCoarsePointer) {
     return "newline";
   }
   const hasMod = event.metaKey || event.ctrlKey;

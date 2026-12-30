@@ -1,10 +1,11 @@
 /* Vael Service Worker — App Shell Cache + Web Push + Deep-Link Routing */
 
-const CACHE_NAME = "vael-shell-v9";
+const CACHE_NAME = "vael-shell-v10";
 const SHELL_URLS = [
   "/",
   "/manifest.webmanifest",
   "/icons/icon.svg",
+  "/icons/icon-192-v4.png",
   "/icons/icon-192-v5.png",
   "/icons/icon-512-v5.png",
 ];
@@ -96,9 +97,14 @@ self.addEventListener("fetch", (event) => {
 });
 
 self.addEventListener("push", (event) => {
+  const swLang =
+    (self.navigator && (self.navigator.languages?.[0] || self.navigator.language)) || "en";
+  const defaultBody = /^zh\b/i.test(swLang)
+    ? "Vael 中有新的动态等待查看。"
+    : "You have an update waiting in Vael.";
   let payload = {
     title: "Vael",
-    body: "You have an update waiting in Vael.",
+    body: defaultBody,
     taskId: null,
     tag: "vael-general",
     badgeCount: undefined,

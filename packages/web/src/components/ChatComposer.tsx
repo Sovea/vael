@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import {
   type AgentCatalogEntry,
   type AgentProfile,
@@ -37,6 +38,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Server,
   Settings2,
   Shield,
   Sparkles,
@@ -76,6 +78,7 @@ import {
   updateComposerDraft,
   updateComposerDraftAttachments,
 } from "../lib/composer-drafts.js";
+import { rankTriggerMatch } from "../lib/composer-trigger.js";
 import { extractDroppedFiles } from "../lib/folder-drop.js";
 import {
   focusIfFinePointer,
@@ -87,25 +90,26 @@ import {
 } from "../lib/input-device.js";
 import {
   classifyRepoForMachine,
-  formatDraftRepoTriggerLabel,
-  formatDraftRepoTriggerTitle,
   getMachineBeaconState,
-  getMachineTopologyLabel,
   getNodeLocalRepoCount,
+  type MachineRepoSummary,
   pruneRepoBaseOverridesForNode,
   resolveDefaultOnlineNodeId,
   summarizeReposForMachine,
 } from "../lib/machines.js";
 import {
   classifyRepoPlacement,
-  describeDirectDisabledReason,
   groupReposForMachineIsolation,
-  resolveAutoFollowNodeForRepo,
+  type RepoMountPolicy,
   resolveRepoMountPolicy,
 } from "../lib/mount-policy.js";
 import {
+  buildPromptReferenceInputs,
+  type ComposerInlineReference,
   extractCitedAttachmentIds,
+  extractCitedAttachmentIdsFromReferences,
   type PromptReferenceCatalog,
+  type PromptReferenceInput,
   type PromptReferenceKind,
   rewriteInlineAttachmentToken,
   tokenizePromptReferences,
@@ -139,7 +143,7 @@ import {
   type ComposerEditorHandle,
   type ComposerTriggerMatch,
 } from "./ComposerEditor.js";
-import { PERMISSION_MODE_META, VaelSelect } from "./Primitives.js";
+import { usePermissionModeMeta, VaelSelect } from "./Primitives.js";
 import {
   EffortSignalMeter,
   isModeConfigOption,
@@ -147,6 +151,119 @@ import {
   resolveModelDisplayName,
   ThinkingEffortSlider,
 } from "./ThinkingEffortSlider.js";
+
+type ComposerTranslateFn = ReturnType<typeof useT>["t"];
+type ComposerFormatters = ReturnType<typeof useT>["format"];
+
+function formatDirectDisabledReasonLocalized(
+  policy: RepoMountPolicy,
+  targetNodeName: string | null | undefined,
+  t: ComposerTranslateFn,
+): string | null {
+  const machine = targetNodeName?.trim() || t("composer.repo.thisMachine");
+  switch (policy.directDisabledReason) {
+    case "remote_url_input":
+      return t("composer.repo.directDisabled.remoteUrlInput");
+    case "other_machine_only": {
+      const owner = policy.primaryOwnerNode?.name ?? t("composer.repo.anotherMachine");
+      return t("composer.repo.directDisabled.otherMachineOnly", { owner, machine });
+    }
+    case "no_local_checkout":
+      if (policy.placement === "bare_pool_cached") {
+        return t("composer.repo.directDisabled.barePoolCached", { machine });
+      }
+      return t("composer.repo.directDisabled.noLocalCheckout", { machine });
+    case "node_unsupported":
+      return t("composer.repo.directDisabled.nodeUnsupported", { machine });
+    case "occupied_by_task":
+      if (policy.occupyingDirect) {
+        return policy.occupyingDirect.isRunning
+          ? t("composer.repo.directDisabled.occupiedRunning", {
+              title: policy.occupyingDirect.task.title,
+            })
+          : t("composer.repo.directDisabled.occupiedIdle", {
+              title: policy.occupyingDirect.task.title,
+            });
+      }
+      return t("composer.repo.directDisabled.occupiedGeneric");
+    default:
+      return null;
+  }
+}
+
+function getMachineTopologyLabelLocalized(node: NodeRecord, t: ComposerTranslateFn): string {
+  const mode =
+    node.connectionMode ?? (node.transport === "in_process" ? "in_process" : "node_outbound");
+  if (mode === "in_process" || node.transport === "in_process") {
+    return t("composer.machine.topology.localHost");
+  }
+  if (mode === "hub_outbound") {
+    return t("composer.machine.topology.directLink");
+  }
+  return t("composer.machine.topology.natTunnel");
+}
+
+function formatDraftRepoTriggerLabelLocalized(
+  summary: MachineRepoSummary,
+  selectedCount: number,
+  hasMultipleMachines: boolean,
+  t: ComposerTranslateFn,
+): string {
+  if (selectedCount > 0) {
+    return t("common.units.repos", { count: selectedCount });
+  }
+  if (!hasMultipleMachines) {
+    return t("composer.repoPicker.trigger.autoCount", { count: summary.totalCount });
+  }
+  if (summary.localCount > 0 && summary.remoteCloneCount > 0) {
+    return t("composer.repoPicker.trigger.autoAvailable", { count: summary.availableCount });
+  }
+  if (summary.localCount > 0) {
+    return t("composer.repoPicker.trigger.autoLocal", { count: summary.localCount });
+  }
+  if (summary.remoteCloneCount > 0) {
+    return t("composer.repoPicker.trigger.autoCloneable", { count: summary.remoteCloneCount });
+  }
+  return t("composer.repoPicker.addRepo");
+}
+
+function formatDraftRepoTriggerTitleLocalized(
+  summary: MachineRepoSummary,
+  machineName: string | null,
+  selectedCount: number,
+  hasMultipleMachines: boolean,
+  t: ComposerTranslateFn,
+  format: ComposerFormatters,
+): string {
+  if (!hasMultipleMachines || !machineName) {
+    return selectedCount > 0
+      ? t("composer.repoPicker.triggerTitle.staged", { count: selectedCount })
+      : t("composer.repoPicker.triggerTitle.autoMount", { count: summary.totalCount });
+  }
+  const parts: string[] = [];
+  if (summary.localCount > 0) {
+    parts.push(t("composer.repoPicker.triggerTitle.partLocal", { count: summary.localCount }));
+  }
+  if (summary.remoteCloneCount > 0) {
+    parts.push(
+      t("composer.repoPicker.triggerTitle.partCloneable", { count: summary.remoteCloneCount }),
+    );
+  }
+  if (summary.otherLocalOnlyCount > 0) {
+    parts.push(
+      t("composer.repoPicker.triggerTitle.partOtherMachines", {
+        count: summary.otherLocalOnlyCount,
+      }),
+    );
+  }
+  if (parts.length === 0) {
+    return t("composer.repoPicker.triggerTitle.addOnMachine", { machine: machineName });
+  }
+  return t("composer.repoPicker.triggerTitle.machineSummary", {
+    machine: machineName,
+    summary: format.list(parts),
+  });
+}
 
 function StagedRepoChip({
   slug,
@@ -185,6 +302,7 @@ function StagedRepoChip({
   onSwitchNode: (nodeId: string) => void;
   onLinkLocalFolder: (repo: RepoWithLocations) => void;
 }) {
+  const { t } = useT();
   const [releasingDirect, setReleasingDirect] = useState(false);
   const [releaseError, setReleaseError] = useState<string | null>(null);
 
@@ -200,7 +318,7 @@ function StagedRepoChip({
   });
 
   const { effectiveMountMode, occupyingDirect, canUseDirect, isRemoteClone, placement } = policy;
-  const disabledExplanation = describeDirectDisabledReason(policy, effectiveNode?.name);
+  const disabledExplanation = formatDirectDisabledReasonLocalized(policy, effectiveNode?.name, t);
 
   // Warm the shared SWR branch cache as soon as a repo is staged in worktree mode so the
   // chip displays the actual checked-out branch and opening the config popover is instant (0ms).
@@ -232,13 +350,16 @@ function StagedRepoChip({
 
   const triggerTitle =
     effectiveMountMode === "direct"
-      ? "Local folder mount — click to configure"
+      ? t("composer.stagedRepo.localMountTitle")
       : (disabledExplanation ??
         (override?.baseRef
-          ? `Worktree base: ${override.baseRef} — click to configure`
+          ? t("composer.stagedRepo.worktreeBaseTitle", { ref: override.baseRef })
           : effectiveDefault.isLocalCheckout && effectiveDefault.dirtyCount > 0
-            ? `Worktree base: ${effectiveBaseLabel} (${effectiveDefault.dirtyCount} uncommitted ${effectiveDefault.dirtyCount === 1 ? "file" : "files"} in local folder; worktrees use committed state)`
-            : `Worktree base: ${effectiveBaseLabel} — click to configure`));
+            ? t("composer.stagedRepo.worktreeBaseDirtyTitle", {
+                ref: effectiveBaseLabel,
+                count: effectiveDefault.dirtyCount,
+              })
+            : t("composer.stagedRepo.worktreeBaseTitle", { ref: effectiveBaseLabel })));
 
   const calloutTone =
     policy.directDisabledReason === "occupied_by_task"
@@ -252,7 +373,9 @@ function StagedRepoChip({
     setReleasingDirect(true);
     setReleaseError(null);
     try {
-      await vaelApi.unmountRepo(occupyingDirect.task.id, occupyingDirect.mount.mountSlug);
+      await vaelApi.unmountRepo(occupyingDirect.task.id, occupyingDirect.mount.mountSlug, false, {
+        mountId: occupyingDirect.mount.id,
+      });
       await onRefreshTasks();
       onUpdateOverride({
         ...override,
@@ -294,13 +417,15 @@ function StagedRepoChip({
           {effectiveMountMode === "direct" ? (
             <>
               <FolderOpen size={10} style={{ flexShrink: 0, color: "var(--status-review)" }} />
-              <span className={`${ws.stagedChipBranchLabel} mono`}>local</span>
+              <span className={`${ws.stagedChipBranchLabel} mono`}>
+                {t("composer.stagedRepo.localBadge")}
+              </span>
             </>
           ) : placement === "other_machine_only" ? (
             <>
               <AlertCircle size={10} style={{ flexShrink: 0, color: "var(--status-failed)" }} />
               <span className={`${ws.stagedChipBranchLabel} mono`}>
-                {policy.primaryOwnerNode?.name ?? "other machine"}
+                {policy.primaryOwnerNode?.name ?? t("composer.stagedRepo.otherMachine")}
               </span>
             </>
           ) : (
@@ -347,28 +472,24 @@ function StagedRepoChip({
               options={[
                 {
                   value: "direct",
-                  label: "Local folder",
+                  label: t("composer.stagedRepo.mode.localFolder"),
                   icon: <FolderOpen size={12} />,
                   disabled: !canUseDirect,
-                  title:
-                    disabledExplanation ?? "Edit your local folder directly on its active branch",
+                  title: disabledExplanation ?? t("composer.stagedRepo.mode.localFolderTitle"),
                 },
                 {
                   value: "worktree",
-                  label: "Worktree",
+                  label: t("composer.stagedRepo.mode.worktree"),
                   icon: <GitBranch size={12} />,
                   disabled: placement === "other_machine_only",
-                  title: "Create an isolated Git worktree and task branch",
+                  title: t("composer.stagedRepo.mode.worktreeTitle"),
                 },
               ]}
             />
 
             {effectiveMountMode === "direct" && (
               <>
-                <div className={ws.mountModeNote}>
-                  Edits your local folder directly on its active branch. Closing the task never
-                  deletes local files or branches.
-                </div>
+                <div className={ws.mountModeNote}>{t("composer.stagedRepo.localModeNote")}</div>
                 {policy.localPath && (
                   <div className={ws.mountModePath} title={policy.localPath}>
                     {policy.localPath}
@@ -390,7 +511,9 @@ function StagedRepoChip({
                       className={ws.directLockTaskState}
                       data-running={occupyingDirect.isRunning ? "true" : "false"}
                     >
-                      {occupyingDirect.isRunning ? "Running" : "Idle"}
+                      {occupyingDirect.isRunning
+                        ? t("common.status.running")
+                        : t("common.status.idle")}
                     </span>
                   </div>
                   {releaseError && <div className={ws.directLockError}>{releaseError}</div>}
@@ -404,7 +527,7 @@ function StagedRepoChip({
                         onOpenTask(occupyingDirect.task.id);
                       }}
                     >
-                      Open task
+                      {t("composer.stagedRepo.openTask")}
                     </button>
                     {!occupyingDirect.isRunning && (
                       <button
@@ -414,7 +537,9 @@ function StagedRepoChip({
                         disabled={releasingDirect}
                         onClick={() => void handleReleaseAndUseLocal()}
                       >
-                        {releasingDirect ? "Releasing…" : "Release & use local"}
+                        {releasingDirect
+                          ? t("composer.stagedRepo.releasing")
+                          : t("composer.stagedRepo.releaseAndUseLocal")}
                       </button>
                     )}
                   </div>
@@ -439,7 +564,7 @@ function StagedRepoChip({
                           }
                         }}
                       >
-                        Switch to {policy.primaryOwnerNode.name}
+                        {t("composer.machine.switchTo", { name: policy.primaryOwnerNode.name })}
                       </button>
                     )}
                     {policy.directDisabledReason === "no_local_checkout" &&
@@ -455,7 +580,7 @@ function StagedRepoChip({
                           }}
                         >
                           <FolderPlus size={11.5} />
-                          Link local folder
+                          {t("composer.repo.linkLocalFolder")}
                         </button>
                       )}
                   </div>
@@ -474,7 +599,7 @@ function StagedRepoChip({
                     fetchRemote: next,
                   })
                 }
-                label="Fetch latest remote refs before mounting"
+                label={t("composer.stagedRepo.fetchBeforeMount")}
               />
             </div>
           ) : placement !== "other_machine_only" ? (
@@ -518,7 +643,7 @@ function StagedRepoChip({
       <button
         type="button"
         className={ws.stagedChipRemove}
-        aria-label={`Remove ${slug}`}
+        aria-label={t("composer.stagedRepo.removeAria", { slug })}
         onClick={onRemove}
       >
         <X size={11} />
@@ -538,6 +663,7 @@ export interface ChatComposerSubmitPayload {
   prompt: string;
   attachmentIds: string[];
   attachments: AttachmentRecord[];
+  references?: PromptReferenceInput[];
   profileId?: string;
   agentId: string;
   model: string;
@@ -557,6 +683,7 @@ interface TriggerCandidate {
     | "repo"
     | "task"
     | "profile"
+    | "machine"
     | "vael_cmd"
     | "acp_cmd"
     | "repo_skill"
@@ -569,6 +696,7 @@ interface TriggerCandidate {
   repoSlugs?: string[];
   taskTitle?: string;
   profile?: AgentProfile;
+  node?: NodeRecord;
   attachment?: ComposerAttachmentItem;
   vaelAction?: "model" | "mount" | "diff" | "new";
 }
@@ -665,6 +793,8 @@ export function ChatComposer({
     permissionMode: PermissionMode,
   ) => Promise<{ autoApprovedCount: number }>;
 }) {
+  const { t, rich, format } = useT();
+  const permissionMeta = usePermissionModeMeta();
   const { isCompact } = useViewport();
   const bootstrapped = useVaelStore((s) => s.bootstrapped);
   const sendShortcut = useVaelStore((s) => s.uiPreferences.sendShortcut);
@@ -709,6 +839,18 @@ export function ChatComposer({
   const [localSelectedNodeId, setLocalSelectedNodeId] = useState<string>("");
   const [nodePickerOpen, setNodePickerOpen] = useState(false);
   const [reconnectingNode, setReconnectingNode] = useState(false);
+  const [pendingNodeModelChoice, setPendingNodeModelChoice] = useState<{
+    targetNodeId: string;
+    previousAgentId: string;
+    previousModel: string;
+    previousLabel: string;
+  } | null>(null);
+  const prevNodeSelectionRef = useRef<{
+    nodeId: string;
+    agentId: string;
+    model: string;
+    label: string;
+  } | null>(null);
   const [pendingSwitchRepo, setPendingSwitchRepo] = useState<{
     repo: RepoWithLocations;
     ownerNodeId: string;
@@ -887,11 +1029,11 @@ export function ChatComposer({
 
   const defaultOnlineNodeId = useMemo(() => resolveDefaultOnlineNodeId(nodes), [nodes]);
   const effectiveNodeId = useMemo(() => {
-    if (mode === "reply") {
-      return targetNodeId ?? defaultOnlineNodeId;
-    }
     if (selectedNodeId && nodes.some((n) => n.id === selectedNodeId)) {
       return selectedNodeId;
+    }
+    if (mode === "reply") {
+      return targetNodeId ?? defaultOnlineNodeId;
     }
     return defaultOnlineNodeId ?? nodes[0]?.id ?? null;
   }, [mode, targetNodeId, selectedNodeId, nodes, defaultOnlineNodeId]);
@@ -900,6 +1042,19 @@ export function ChatComposer({
     () => (effectiveNodeId ? (nodes.find((n) => n.id === effectiveNodeId) ?? null) : null),
     [effectiveNodeId, nodes],
   );
+
+  const nodeMountedRepos = useMemo(
+    () =>
+      effectiveNodeId ? mountedRepos.filter((m) => m.nodeId === effectiveNodeId) : mountedRepos,
+    [mountedRepos, effectiveNodeId],
+  );
+
+  const effectiveCwdScope =
+    mode === "reply" &&
+    cwdScope !== "." &&
+    !nodeMountedRepos.some((m) => `repos/${m.mountSlug}` === cwdScope)
+      ? "."
+      : cwdScope;
 
   const sortedNodesForPicker = useMemo(() => {
     const rank = (status: string) => (status === "online" ? 0 : status === "draining" ? 1 : 2);
@@ -957,13 +1112,23 @@ export function ChatComposer({
   const isTargetNodeOffline = Boolean(
     (effectiveNode &&
       (effectiveNode.status === "offline" || effectiveNode.status === "incompatible")) ||
-      (mode === "reply" && taskMachineMissing),
+      (mode === "reply" && taskMachineMissing && !selectedNodeId),
   );
   const isTargetNodeDraining = Boolean(effectiveNode && effectiveNode.status === "draining");
+  const baselineNodeId =
+    mode === "reply" ? (targetNodeId ?? defaultOnlineNodeId) : defaultOnlineNodeId;
   const isExplicitlyTargeted = Boolean(
-    mode === "draft" && selectedNodeId && selectedNodeId !== defaultOnlineNodeId,
+    selectedNodeId && baselineNodeId && selectedNodeId !== baselineNodeId,
   );
-  const showDispatchBar = mode === "draft" && nodes.length >= 2;
+  // In reply mode, keep the toolbar pure by default (Device-as-Resource via @device delegation);
+  // only reveal the device trigger in draft mode or when an explicit failover/handover is staged.
+  const showNodeCapsule =
+    nodes.length >= 2 && Boolean(effectiveNode) && (mode === "draft" || isExplicitlyTargeted);
+  const alternativeOnlineNode = useMemo(
+    () =>
+      sortedNodesForPicker.find((n) => n.status === "online" && n.id !== effectiveNodeId) ?? null,
+    [sortedNodesForPicker, effectiveNodeId],
+  );
 
   const editorRef = useRef<ComposerEditorHandle | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -982,8 +1147,16 @@ export function ChatComposer({
    */
   const autoCitedAttachmentsRef = useRef<Map<string, AutoCitedAttachmentState>>(new Map());
   const softDeletedAttachmentsRef = useRef<
-    Map<string, { item: ComposerAttachmentItem; timerId: number }>
+    Map<string, { item: ComposerAttachmentItem; timerId: number; originalIndex: number }>
   >(new Map());
+  const [editorReferences, setEditorReferences] = useState<ComposerInlineReference[] | null>(null);
+  const handleEditorChange = useCallback(
+    (nextText: string, refs: ComposerInlineReference[]) => {
+      setPrompt(nextText);
+      setEditorReferences(refs);
+    },
+    [setPrompt],
+  );
   const promptRef = useRef(prompt);
   promptRef.current = prompt;
   const attachmentsRef = useRef<ComposerAttachmentItem[]>([]);
@@ -1197,7 +1370,8 @@ export function ChatComposer({
           (err instanceof DOMException && err.name === "AbortError") ||
           (err instanceof Error && err.name === "AbortError");
         if (!isAbort) {
-          const message = err instanceof Error ? err.message : "Upload failed";
+          const message =
+            err instanceof Error ? err.message : t("composer.attachments.uploadFailed");
           const softEntry = softDeletedAttachmentsRef.current.get(localId);
           if (softEntry) {
             softEntry.item = {
@@ -1220,7 +1394,7 @@ export function ChatComposer({
         pumpUploadQueueRef.current();
       }
     },
-    [applyAttachmentUpdate],
+    [applyAttachmentUpdate, t],
   );
 
   const pumpUploadQueue = useCallback(() => {
@@ -1264,21 +1438,22 @@ export function ChatComposer({
       }
 
       if (skippedDuplicates > 0) {
-        toast.info(
-          `Skipped ${skippedDuplicates} duplicate ${skippedDuplicates === 1 ? "file" : "files"}.`,
-        );
+        toast.info(t("composer.attachments.skippedDuplicates", { count: skippedDuplicates }));
       }
       if (deduped.length === 0) return;
 
       const remainingSlots = Math.max(0, maxAttachmentsPerTurn - attachmentsRef.current.length);
       if (remainingSlots === 0) {
-        setError(`You can attach up to ${maxAttachmentsPerTurn} files per turn.`);
+        setError(t("composer.attachments.maxPerTurn", { max: maxAttachmentsPerTurn }));
         return;
       }
       const accepted = deduped.slice(0, remainingSlots);
       if (deduped.length > remainingSlots) {
         setError(
-          `Attached the first ${remainingSlots} files (limit is ${maxAttachmentsPerTurn} per turn).`,
+          t("composer.attachments.partialLimit", {
+            count: remainingSlots,
+            max: maxAttachmentsPerTurn,
+          }),
         );
       }
 
@@ -1304,9 +1479,12 @@ export function ChatComposer({
         const isEmpty = normalizedFile.size === 0;
         const isOversized = normalizedFile.size > maxAttachmentBytes;
         const preflightError = isEmpty
-          ? "Attachment cannot be empty"
+          ? t("composer.attachments.emptyFileError")
           : isOversized
-            ? `Exceeds ${maxAttachmentSizeMb} MB limit (${formatAttachmentSize(normalizedFile.size)})`
+            ? t("composer.attachments.exceedsSizeLimit", {
+                maxMb: maxAttachmentSizeMb,
+                size: formatAttachmentSize(normalizedFile.size),
+              })
             : null;
 
         newItems.push({
@@ -1356,7 +1534,7 @@ export function ChatComposer({
         queueMicrotask(() => pumpUploadQueueRef.current());
       }
     },
-    [maxAttachmentBytes, maxAttachmentSizeMb, maxAttachmentsPerTurn, setAttachments, setError],
+    [maxAttachmentBytes, maxAttachmentSizeMb, maxAttachmentsPerTurn, setAttachments, setError, t],
   );
 
   const handlePasteFiles = useCallback(
@@ -1370,7 +1548,7 @@ export function ChatComposer({
     (text: string, lineCount: number) => {
       setError(null);
       if (attachmentsRef.current.length >= maxAttachmentsPerTurn) {
-        setError(`You can attach up to ${maxAttachmentsPerTurn} files per turn.`);
+        setError(t("composer.attachments.maxPerTurn", { max: maxAttachmentsPerTurn }));
         return;
       }
       const existingPastedCount = attachmentsRef.current.filter(
@@ -1413,7 +1591,7 @@ export function ChatComposer({
       pendingUploadQueueRef.current.push({ localId, file, source: "pasted_text" });
       queueMicrotask(() => pumpUploadQueueRef.current());
     },
-    [maxAttachmentsPerTurn, setAttachments, setError],
+    [maxAttachmentsPerTurn, setAttachments, setError, t],
   );
 
   const handleRemoveManyAttachments = useCallback(
@@ -1490,7 +1668,10 @@ export function ChatComposer({
               ? {
                   ...item,
                   status: "error",
-                  error: `Exceeds ${maxAttachmentSizeMb} MB limit (${formatAttachmentSize(saved.file.size)})`,
+                  error: t("composer.attachments.exceedsSizeLimit", {
+                    maxMb: maxAttachmentSizeMb,
+                    size: formatAttachmentSize(saved.file.size),
+                  }),
                 }
               : item,
           ),
@@ -1509,7 +1690,7 @@ export function ChatComposer({
       });
       queueMicrotask(() => pumpUploadQueueRef.current());
     },
-    [applyAttachmentUpdate, maxAttachmentBytes, maxAttachmentSizeMb],
+    [applyAttachmentUpdate, maxAttachmentBytes, maxAttachmentSizeMb, t],
   );
 
   const handleRetryFailedAttachments = useCallback(() => {
@@ -1644,6 +1825,80 @@ export function ChatComposer({
     setSelectedRepoBases((prev) => pruneRepoBaseOverridesForNode(prev, nextNodeId, repos, nodes));
   }
 
+  // Detect explicit device changes and verify whether the previously active provider/model is
+  // actually ready on the newly targeted device — never silently swapping to a different model.
+  useEffect(() => {
+    if (!effectiveNodeId || isLoadingNodeAgents) return;
+    const prev = prevNodeSelectionRef.current;
+
+    if (prev && prev.nodeId !== effectiveNodeId) {
+      const matchingProvider = enabledProviders.find((p) => p.id === prev.agentId) ?? null;
+      const modelAvailable = Boolean(
+        matchingProvider &&
+          (prev.model === "default" ||
+            matchingProvider.models.length === 0 ||
+            matchingProvider.models.includes(prev.model)),
+      );
+      if (modelAvailable) {
+        setPendingNodeModelChoice(null);
+        prevNodeSelectionRef.current = {
+          nodeId: effectiveNodeId,
+          agentId: prev.agentId,
+          model: prev.model,
+          label: prev.label,
+        };
+      } else {
+        setPendingNodeModelChoice({
+          targetNodeId: effectiveNodeId,
+          previousAgentId: prev.agentId,
+          previousModel: prev.model,
+          previousLabel: prev.label,
+        });
+      }
+      return;
+    }
+
+    if (pendingNodeModelChoice) {
+      if (pendingNodeModelChoice.targetNodeId !== effectiveNodeId) {
+        setPendingNodeModelChoice(null);
+        return;
+      }
+      const matchingProvider =
+        enabledProviders.find((p) => p.id === pendingNodeModelChoice.previousAgentId) ?? null;
+      const modelAvailable = Boolean(
+        matchingProvider &&
+          (pendingNodeModelChoice.previousModel === "default" ||
+            matchingProvider.models.length === 0 ||
+            matchingProvider.models.includes(pendingNodeModelChoice.previousModel)),
+      );
+      if (modelAvailable) {
+        setPendingNodeModelChoice(null);
+      }
+      return;
+    }
+
+    if (activeProvider) {
+      prevNodeSelectionRef.current = {
+        nodeId: effectiveNodeId,
+        agentId: activeProvider.id,
+        model: selectedModel,
+        label: resolveModelDisplayName(
+          activeProvider,
+          selectedModel,
+          t("composer.model.providerDefault"),
+        ),
+      };
+    }
+  }, [
+    effectiveNodeId,
+    isLoadingNodeAgents,
+    enabledProviders,
+    activeProvider,
+    selectedModel,
+    pendingNodeModelChoice,
+    t,
+  ]);
+
   async function handleReconnectTargetNode() {
     if (!effectiveNode || reconnectingNode) return;
     setReconnectingNode(true);
@@ -1667,6 +1922,7 @@ export function ChatComposer({
       repos,
       tasks,
       profiles: enabledProfiles,
+      nodes,
       globalSkills,
       slashCommands: activeProvider?.commands ?? [],
       attachments: [
@@ -1687,6 +1943,7 @@ export function ChatComposer({
       repos,
       tasks,
       enabledProfiles,
+      nodes,
       globalSkills,
       activeProvider?.commands,
       attachments,
@@ -1695,11 +1952,16 @@ export function ChatComposer({
 
   const citedAttachmentIds = useMemo(
     () =>
-      extractCitedAttachmentIds(
-        prompt,
-        attachments.map((a) => ({ id: a.record?.id ?? null, localId: a.localId })),
-      ),
-    [prompt, attachments],
+      editorReferences !== null
+        ? extractCitedAttachmentIdsFromReferences(
+            editorReferences,
+            attachments.map((a) => ({ id: a.record?.id ?? null, localId: a.localId })),
+          )
+        : extractCitedAttachmentIds(
+            prompt,
+            attachments.map((a) => ({ id: a.record?.id ?? null, localId: a.localId })),
+          ),
+    [editorReferences, prompt, attachments],
   );
 
   // Sync rail tab & focus search when popover opens
@@ -1786,7 +2048,8 @@ export function ChatComposer({
 
     return orderedSlugs.map((slug) => {
       const meta = metaBySlug.get(slug);
-      const label = meta?.name?.trim() || (slug === "default" ? "Provider default" : slug);
+      const label =
+        meta?.name?.trim() || (slug === "default" ? t("composer.model.providerDefault") : slug);
       return {
         value: slug,
         label,
@@ -1794,7 +2057,7 @@ export function ChatComposer({
         showSlug: label !== slug && slug !== "default",
       };
     });
-  }, [railProvider, selectedAgentId, selectedModel]);
+  }, [railProvider, selectedAgentId, selectedModel, t]);
 
   const trimmedQuery = modelSearch.trim();
   const normalizedQuery = trimmedQuery.toLowerCase();
@@ -1828,6 +2091,15 @@ export function ChatComposer({
   }, [totalVisibleChoices]);
 
   function handleSelectProviderModel(agent: AgentCatalogEntry, model: string, closeAfter = false) {
+    setPendingNodeModelChoice(null);
+    if (effectiveNodeId) {
+      prevNodeSelectionRef.current = {
+        nodeId: effectiveNodeId,
+        agentId: agent.id,
+        model,
+        label: resolveModelDisplayName(agent, model, t("composer.model.providerDefault")),
+      };
+    }
     const sameAgent = agent.id === selectedAgentId;
     const nextOpts = reconcileAcpConfigOptions({
       availableOptions: agent.configOptions,
@@ -1892,13 +2164,15 @@ export function ChatComposer({
         });
         const feedback =
           res.autoApprovedCount > 0
-            ? `Applied to active run · ${res.autoApprovedCount} pending approval${res.autoApprovedCount === 1 ? "" : "s"} auto-approved`
-            : `Applied to active run (${PERMISSION_MODE_META[nextPerm].shortLabel})`;
+            ? t("composer.permission.liveAppliedWithAutoApproved", { count: res.autoApprovedCount })
+            : t("composer.permission.liveApplied", { mode: permissionMeta[nextPerm].shortLabel });
         setLivePermNotice({ runId: activeRunId, text: feedback });
         if (res.autoApprovedCount > 0) {
           toast.success(
-            `Switched active run to ${PERMISSION_MODE_META[nextPerm].shortLabel}`,
-            `${res.autoApprovedCount} pending approval${res.autoApprovedCount === 1 ? "" : "s"} auto-approved.`,
+            t("composer.permission.liveSwitchedToastTitle", {
+              mode: permissionMeta[nextPerm].shortLabel,
+            }),
+            t("composer.permission.liveSwitchedToastBody", { count: res.autoApprovedCount }),
           );
         }
       } catch (err) {
@@ -1953,8 +2227,8 @@ export function ChatComposer({
       setSavePresetName("");
       setSavePresetUseFor("");
       toast.success(
-        `Saved preset "${saved.name}"`,
-        `Mention @${saved.id} to delegate or let Lead route automatically.`,
+        t("composer.preset.savedToastTitle", { name: saved.name }),
+        t("composer.preset.savedToastBody", { id: saved.id }),
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -2045,9 +2319,17 @@ export function ChatComposer({
   useEffect(() => {
     if (mode !== "draft" || mentionStagedReposRef.current.size === 0) return;
     const referencedSlugs = new Set<string>();
-    for (const seg of tokenizePromptReferences(prompt, promptCatalog)) {
-      if (seg.kind === "repo") {
-        referencedSlugs.add(seg.name);
+    if (editorReferences !== null) {
+      for (const ref of editorReferences) {
+        if (ref.kind === "repo") {
+          referencedSlugs.add(ref.name);
+        }
+      }
+    } else {
+      for (const seg of tokenizePromptReferences(prompt, promptCatalog)) {
+        if (seg.kind === "repo") {
+          referencedSlugs.add(seg.name);
+        }
       }
     }
     const removedSlugs: string[] = [];
@@ -2075,7 +2357,7 @@ export function ChatComposer({
       }
       return changed ? next : prev;
     });
-  }, [mode, prompt, promptCatalog, setSelectedRepos, setSelectedRepoBases]);
+  }, [mode, editorReferences, prompt, promptCatalog, setSelectedRepos, setSelectedRepoBases]);
 
   // Bidirectional cleanup for paste auto-cited attachments: deleting all inline citations removes
   // the staged chip immediately while keeping a 5s soft-delete buffer so Undo / Cut+Paste restores it.
@@ -2086,6 +2368,7 @@ export function ChatComposer({
 
     const plan = computeAttachmentCitationSync({
       prompt,
+      editorReferences,
       activeAttachments: attachments.map((a) => ({
         localId: a.localId,
         recordId: a.record?.id ?? null,
@@ -2106,38 +2389,52 @@ export function ChatComposer({
 
     if (plan.softDeleteLocalIds.length > 0) {
       const toSoftDelete = new Set(plan.softDeleteLocalIds);
-      const matched = attachmentsRef.current.filter((a) => toSoftDelete.has(a.localId));
+      const currentList = attachmentsRef.current;
+      const matched: Array<{ item: ComposerAttachmentItem; index: number }> = [];
+      for (let i = 0; i < currentList.length; i += 1) {
+        const item = currentList[i];
+        if (item && toSoftDelete.has(item.localId)) {
+          matched.push({ item, index: i });
+        }
+      }
       if (matched.length > 0) {
-        for (const item of matched) {
+        for (const { item, index } of matched) {
           autoCitedMap.delete(item.localId);
           const existing = softDeletedMap.get(item.localId);
           if (existing) window.clearTimeout(existing.timerId);
           const timerId = window.setTimeout(() => {
             finalizeSoftDeletedAttachment(item.localId);
           }, 5_000);
-          softDeletedMap.set(item.localId, { item, timerId });
+          softDeletedMap.set(item.localId, { item, timerId, originalIndex: index });
         }
         setAttachments((prev) => prev.filter((a) => !toSoftDelete.has(a.localId)));
       }
     }
 
     if (plan.restoreLocalIds.length > 0) {
-      const restoredItems: ComposerAttachmentItem[] = [];
+      const restoredEntries: Array<{ item: ComposerAttachmentItem; originalIndex: number }> = [];
       for (const localId of plan.restoreLocalIds) {
         const entry = softDeletedMap.get(localId);
         if (!entry) continue;
         window.clearTimeout(entry.timerId);
         softDeletedMap.delete(localId);
         autoCitedMap.set(localId, "synced");
-        restoredItems.push(entry.item);
+        restoredEntries.push({ item: entry.item, originalIndex: entry.originalIndex });
       }
-      if (restoredItems.length > 0) {
+      if (restoredEntries.length > 0) {
+        restoredEntries.sort((a, b) => a.originalIndex - b.originalIndex);
         setAttachments((prev) => {
           const existingIds = new Set(prev.map((a) => a.localId));
-          const toAdd = restoredItems.filter((item) => !existingIds.has(item.localId));
-          return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
+          const toAdd = restoredEntries.filter((entry) => !existingIds.has(entry.item.localId));
+          if (toAdd.length === 0) return prev;
+          const next = [...prev];
+          for (const entry of toAdd) {
+            const insertAt = Math.max(0, Math.min(entry.originalIndex, next.length));
+            next.splice(insertAt, 0, entry.item);
+          }
+          return next;
         });
-        for (const item of restoredItems) {
+        for (const { item } of restoredEntries) {
           if (item.record && mountedRef.current) {
             editorRef.current?.replaceReferenceRaw(
               `@${item.localId}`,
@@ -2162,7 +2459,7 @@ export function ChatComposer({
         queueMicrotask(() => pumpUploadQueueRef.current());
       }
     }
-  }, [prompt, attachments, setAttachments, finalizeSoftDeletedAttachment]);
+  }, [prompt, editorReferences, attachments, setAttachments, finalizeSoftDeletedAttachment]);
 
   const draftRelatedSuggestions = useMemo(() => {
     if (mode !== "draft") return [];
@@ -2181,47 +2478,54 @@ export function ChatComposer({
 
     const buildSkillItems = (): TriggerCandidate[] => {
       const seen = new Set<string>();
-      const repoSkillItems: TriggerCandidate[] = [];
+      const repoSkillRanked: Array<{ rank: number; candidate: TriggerCandidate }> = [];
       for (const m of mountedRepos) {
         for (const s of m.discoveredSkills) {
           if (seen.has(s.namespacedName)) continue;
           seen.add(s.namespacedName);
-          if (
-            !q ||
-            s.namespacedName.toLowerCase().includes(q) ||
-            s.name.toLowerCase().includes(q) ||
-            s.description.toLowerCase().includes(q)
-          ) {
-            repoSkillItems.push({
-              section: "Workspace skills",
+          const rank = rankTriggerMatch(q, [s.namespacedName, s.name], [s.description]);
+          if (rank === null) continue;
+          repoSkillRanked.push({
+            rank,
+            candidate: {
+              section: t("composer.trigger.section.workspaceSkills"),
               kind: "repo_skill",
               key: `rskill:${s.namespacedName}`,
               token: `$${s.namespacedName}`,
               title: s.namespacedName,
-              subtitle: s.description || `Skill from repos/${m.mountSlug}`,
-              badge: `repo:${m.mountSlug}`,
-            });
-          }
+              subtitle: s.description || t("composer.trigger.skillFromRepo", { slug: m.mountSlug }),
+              badge: t("composer.trigger.badge.repoSkill", { slug: m.mountSlug }),
+            },
+          });
         }
       }
+      repoSkillRanked.sort((a, b) => a.rank - b.rank);
 
-      const globalSkillItems: TriggerCandidate[] = [];
+      const globalSkillRanked: Array<{ rank: number; candidate: TriggerCandidate }> = [];
       for (const gs of globalSkills) {
         if (seen.has(gs.name)) continue;
         seen.add(gs.name);
-        if (!q || gs.name.toLowerCase().includes(q) || gs.description.toLowerCase().includes(q)) {
-          globalSkillItems.push({
-            section: "Global skills",
+        const rank = rankTriggerMatch(q, [gs.name], [gs.description]);
+        if (rank === null) continue;
+        globalSkillRanked.push({
+          rank,
+          candidate: {
+            section: t("composer.trigger.section.globalSkills"),
             kind: "global_skill",
             key: `gskill:${gs.name}`,
             token: `$${gs.name}`,
             title: gs.name,
-            subtitle: gs.description || gs.rootLabel || "Global skill",
-            badge: "global",
-          });
-        }
+            subtitle: gs.description || gs.rootLabel || t("composer.trigger.globalSkillFallback"),
+            badge: t("composer.trigger.badge.global"),
+          },
+        });
       }
-      return [...repoSkillItems, ...globalSkillItems];
+      globalSkillRanked.sort((a, b) => a.rank - b.rank);
+
+      return [
+        ...repoSkillRanked.map((entry) => entry.candidate),
+        ...globalSkillRanked.map((entry) => entry.candidate),
+      ];
     };
 
     if (triggerState.trigger === "$") {
@@ -2231,28 +2535,36 @@ export function ChatComposer({
     if (triggerState.trigger === "@") {
       const attachmentItems: TriggerCandidate[] = attachments
         .filter((a) => a.status !== "error")
-        .filter((a) => !q || a.name.toLowerCase().includes(q))
-        .slice(0, 6)
         .map((a) => ({
-          section: "Staged attachments",
+          rank: rankTriggerMatch(q, [a.name]),
+          attachment: a,
+        }))
+        .filter(
+          (entry): entry is { rank: number; attachment: ComposerAttachmentItem } =>
+            entry.rank !== null,
+        )
+        .sort((a, b) => a.rank - b.rank)
+        .slice(0, 6)
+        .map(({ attachment: a }) => ({
+          section: t("composer.trigger.section.stagedAttachments"),
           kind: "attachment" as const,
           key: `att:${a.localId}`,
           token: `@${a.record?.id ?? a.localId}`,
           title: a.name,
-          subtitle: `${formatAttachmentSize(a.sizeBytes)} · inline citation`,
-          badge: a.kind === "image" ? "image" : "file",
+          subtitle: t("composer.trigger.inlineCitationSub", {
+            size: formatAttachmentSize(a.sizeBytes),
+          }),
+          badge:
+            a.kind === "image"
+              ? t("composer.trigger.badge.image")
+              : t("composer.trigger.badge.file"),
           attachment: a,
         }));
 
       const repoItems: TriggerCandidate[] = repos
-        .filter(
-          (r) =>
-            !q ||
-            r.slug.toLowerCase().includes(q) ||
-            r.name.toLowerCase().includes(q) ||
-            r.summary.toLowerCase().includes(q),
-        )
         .map((r) => {
+          const rank = rankTriggerMatch(q, [r.slug, r.name]);
+          if (rank === null) return null;
           const placement = classifyRepoPlacement(r, effectiveNodeId, nodes);
           const availabilityOrder =
             placement.placement === "local_checkout"
@@ -2265,21 +2577,26 @@ export function ChatComposer({
           const locationNote =
             nodes.length >= 2 && effectiveNode
               ? placement.placement === "local_checkout"
-                ? `On ${effectiveNode.name}`
+                ? t("composer.trigger.badge.onMachine", { name: effectiveNode.name })
                 : placement.placement === "bare_pool_cached"
-                  ? `Cached on ${effectiveNode.name}`
+                  ? t("composer.trigger.badge.cachedOnMachine", { name: effectiveNode.name })
                   : placement.placement === "remote_unprovisioned"
                     ? placement.primaryOwnerNode
-                      ? `On ${placement.primaryOwnerNode.name}`
-                      : "Remote"
+                      ? t("composer.trigger.badge.onMachine", {
+                          name: placement.primaryOwnerNode.name,
+                        })
+                      : t("composer.trigger.badge.remote")
                     : placement.primaryOwnerNode
-                      ? `Only on ${placement.primaryOwnerNode.name}`
-                      : "repo"
-              : "repo";
+                      ? t("composer.trigger.badge.onlyOnMachine", {
+                          name: placement.primaryOwnerNode.name,
+                        })
+                      : t("composer.trigger.badge.repo")
+              : t("composer.trigger.badge.repo");
           return {
+            rank,
             order: availabilityOrder,
             candidate: {
-              section: "Repositories",
+              section: t("composer.trigger.section.repositories"),
               kind: "repo" as const,
               key: `repo:${r.id}`,
               token: `@${r.slug}`,
@@ -2290,58 +2607,95 @@ export function ChatComposer({
             },
           };
         })
-        .sort((a, b) => a.order - b.order)
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+        .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.order - b.order))
         .map((item) => item.candidate);
 
       const taskItems: TriggerCandidate[] = tasks
-        .filter((t) => !(mode === "reply" && selectedTaskId && t.id === selectedTaskId))
-        .filter(
-          (t) =>
-            !q ||
-            t.id.toLowerCase().includes(q) ||
-            t.title.toLowerCase().includes(q) ||
-            t.status.toLowerCase().includes(q),
-        )
+        .filter((task) => !(mode === "reply" && selectedTaskId && task.id === selectedTaskId))
+        .map((task) => ({
+          rank: rankTriggerMatch(q, [task.title, task.id]),
+          task,
+        }))
+        .filter((entry): entry is { rank: number; task: TaskDetail } => entry.rank !== null)
+        .sort((a, b) => a.rank - b.rank)
         .slice(0, 5)
-        .map((t) => {
-          const shortTitle = t.title.length > 48 ? `${t.title.slice(0, 47).trimEnd()}…` : t.title;
+        .map(({ task }) => {
+          const shortTitle =
+            task.title.length > 48 ? `${task.title.slice(0, 47).trimEnd()}…` : task.title;
           return {
-            section: "Recent tasks",
+            section: t("composer.trigger.section.recentTasks"),
             kind: "task",
-            key: `task:${t.id}`,
-            token: `@${t.id}`,
+            key: `task:${task.id}`,
+            token: `@${task.id}`,
             title: shortTitle,
-            subtitle: t.id,
-            badge: t.status.replace(/_/g, " "),
+            subtitle: task.id,
+            badge: t("composer.trigger.taskStatus", { status: task.status }),
             taskTitle: shortTitle,
           };
         });
 
       const profileItems: TriggerCandidate[] = enabledProfiles
-        .filter(
-          (p) =>
-            !q ||
-            p.id.toLowerCase().includes(q) ||
-            p.name.toLowerCase().includes(q) ||
-            p.model.toLowerCase().includes(q) ||
-            p.description.toLowerCase().includes(q),
-        )
-        .map((p) => {
+        .map((p) => ({
+          rank: rankTriggerMatch(q, [p.name, p.id, p.model]),
+          profile: p,
+        }))
+        .filter((entry): entry is { rank: number; profile: AgentProfile } => entry.rank !== null)
+        .sort((a, b) => a.rank - b.rank)
+        .map(({ profile: p }) => {
           const optVals = Object.values(p.providerOptions).filter(Boolean);
           const spec = [p.model === "default" ? p.agentId : p.model, ...optVals].join(" · ");
           return {
-            section: "Orchestrator presets (delegate)",
+            section: t("composer.trigger.section.presets"),
             kind: "profile",
             key: `profile:${p.id}`,
             token: `@${p.id}`,
             title: p.name,
-            subtitle: p.description ? `Delegate · ${p.description}` : `Delegate · ${spec}`,
-            badge: p.readOnly ? "preset · RO" : "preset",
+            subtitle: t("composer.trigger.delegateSub", { detail: p.description || spec }),
+            badge: p.readOnly
+              ? t("composer.trigger.badge.presetReadOnly")
+              : t("composer.trigger.badge.preset"),
             profile: p,
           };
         });
 
-      return [...attachmentItems, ...repoItems, ...taskItems, ...profileItems].slice(0, 14);
+      const machineItems: TriggerCandidate[] =
+        nodes.length >= 2
+          ? sortedNodesForPicker
+              .filter((n) => n.status === "online" && n.id !== effectiveNodeId)
+              .map((n) => ({
+                rank: rankTriggerMatch(q, [n.name, n.id], [n.os, n.arch, ...n.tags]),
+                node: n,
+              }))
+              .filter((entry): entry is { rank: number; node: NodeRecord } => entry.rank !== null)
+              .sort((a, b) => a.rank - b.rank)
+              .map(({ node: n }) => {
+                const localCount = getNodeLocalRepoCount(n.id, repos);
+                const platform = `${n.os} ${n.arch}`;
+                const detail =
+                  localCount > 0
+                    ? `${platform} · ${t("common.units.repos", { count: localCount })}`
+                    : platform;
+                return {
+                  section: t("composer.trigger.section.machines"),
+                  kind: "machine",
+                  key: `machine:${n.id}`,
+                  token: `@${n.name}`,
+                  title: `@${n.name}`,
+                  subtitle: t("composer.trigger.delegateSub", { detail }),
+                  badge: t("composer.trigger.badge.machine"),
+                  node: n,
+                };
+              })
+          : [];
+
+      return [
+        ...attachmentItems,
+        ...repoItems,
+        ...machineItems,
+        ...profileItems,
+        ...taskItems,
+      ].slice(0, 14);
     }
 
     // "/" — Vael built-in commands + ACP native provider commands + Skills
@@ -2353,7 +2707,7 @@ export function ChatComposer({
     }> = [
       {
         name: "model",
-        subtitle: "Switch provider, model, thinking level, or mode",
+        subtitle: t("composer.trigger.cmd.model"),
         action: "model",
         available: enabledProviders.length > 0,
       },
@@ -2361,20 +2715,20 @@ export function ChatComposer({
         name: "mount",
         subtitle:
           mode === "draft"
-            ? "Pick repositories to pre-mount"
-            : "Mount another repository worktree into this task",
+            ? t("composer.trigger.cmd.mountDraft")
+            : t("composer.trigger.cmd.mountReply"),
         action: "mount",
         available: mode === "draft" ? repos.length > 0 : Boolean(onOpenMountPicker),
       },
       {
         name: "diff",
-        subtitle: "Toggle the side tool panel",
+        subtitle: t("composer.trigger.cmd.diff"),
         action: "diff",
         available: mode === "reply" && Boolean(onToggleInspector),
       },
       {
         name: "new",
-        subtitle: "Start a fresh Task draft",
+        subtitle: t("composer.trigger.cmd.new"),
         action: "new",
         available: mode === "reply",
       },
@@ -2382,9 +2736,17 @@ export function ChatComposer({
 
     const vaelCmdItems: TriggerCandidate[] = builtinCommands
       .filter((cmd) => cmd.available)
-      .filter((cmd) => !q || cmd.name.includes(q) || cmd.subtitle.toLowerCase().includes(q))
       .map((cmd) => ({
-        section: `${BRAND.name} commands`,
+        rank: rankTriggerMatch(q, [cmd.name], [cmd.subtitle]),
+        cmd,
+      }))
+      .filter(
+        (entry): entry is { rank: number; cmd: (typeof builtinCommands)[number] } =>
+          entry.rank !== null,
+      )
+      .sort((a, b) => a.rank - b.rank)
+      .map(({ cmd }) => ({
+        section: t("composer.trigger.section.brandCommands"),
         kind: "vael_cmd",
         key: `vcmd:${cmd.name}`,
         token: `/${cmd.name}`,
@@ -2395,20 +2757,21 @@ export function ChatComposer({
       }));
 
     const acpCmdItems: TriggerCandidate[] = (activeProvider?.commands ?? [])
-      .filter(
-        (cmd) =>
-          !q ||
-          cmd.name.toLowerCase().includes(q) ||
-          cmd.description.toLowerCase().includes(q) ||
-          (cmd.inputHint?.toLowerCase().includes(q) ?? false),
-      )
       .map((cmd) => ({
-        section: `${activeProvider?.name ?? "Provider"} commands`,
+        rank: rankTriggerMatch(q, [cmd.name], [cmd.description, cmd.inputHint ?? ""]),
+        cmd,
+      }))
+      .filter((entry): entry is NonNullable<typeof entry> & { rank: number } => entry.rank !== null)
+      .sort((a, b) => a.rank - b.rank)
+      .map(({ cmd }) => ({
+        section: t("composer.trigger.section.providerCommands", {
+          provider: activeProvider?.name ?? t("composer.model.providerFallback"),
+        }),
         kind: "acp_cmd",
         key: `acpcmd:${cmd.name}`,
         token: `/${cmd.name}`,
         title: cmd.inputHint ? `/${cmd.name} ${cmd.inputHint}` : `/${cmd.name}`,
-        subtitle: cmd.description || "Native provider slash command",
+        subtitle: cmd.description || t("composer.trigger.acpCmdFallback"),
         badge: "acp",
       }));
 
@@ -2431,6 +2794,8 @@ export function ChatComposer({
     effectiveNodeId,
     effectiveNode,
     nodes,
+    sortedNodesForPicker,
+    t,
   ]);
 
   const handleTriggerChange = useCallback((match: ComposerTriggerMatch | null) => {
@@ -2510,9 +2875,36 @@ export function ChatComposer({
         raw: `@${p.id}`,
         sigil: "@",
         name: p.name,
+        entityId: p.id,
         tooltip: p.description
-          ? `Delegate to preset ${p.name} (${p.agentId}/${p.model}) — ${p.description}`
-          : `Delegate to preset ${p.name} (${p.agentId}/${p.model})`,
+          ? t("composer.trigger.presetTooltipWithDesc", {
+              name: p.name,
+              agentId: p.agentId,
+              model: p.model,
+              description: p.description,
+            })
+          : t("composer.trigger.presetTooltip", {
+              name: p.name,
+              agentId: p.agentId,
+              model: p.model,
+            }),
+      });
+      requestAnimationFrame(() => editorRef.current?.focus());
+      return;
+    }
+
+    if (candidate.kind === "machine" && candidate.node) {
+      const n = candidate.node;
+      editorRef.current?.insertReference(currentMatch, {
+        kind: "machine",
+        raw: `@${n.name}`,
+        sigil: "@",
+        name: n.name,
+        entityId: n.id,
+        tooltip: t("composer.trigger.machineTooltip", {
+          name: n.name,
+          platform: `${n.os} ${n.arch}`,
+        }),
       });
       requestAnimationFrame(() => editorRef.current?.focus());
       return;
@@ -2537,6 +2929,7 @@ export function ChatComposer({
       raw: candidate.token,
       sigil,
       name,
+      entityId: refKind === "task" || refKind === "skill" ? candidate.token.slice(1) : undefined,
       tooltip:
         candidate.kind === "task"
           ? `${candidate.title} (${candidate.token.slice(1)})`
@@ -2545,33 +2938,21 @@ export function ChatComposer({
 
     if (candidate.kind === "repo" && candidate.repoSlugs) {
       if (mode === "draft") {
-        if (candidate.repoSlugs.length === 1 && candidate.repoSlugs[0]) {
-          const matchedRepo = repos.find((r) => r.slug === candidate.repoSlugs?.[0]);
-          const autoNode = resolveAutoFollowNodeForRepo({
-            selectedNodeId,
-            effectiveNodeId,
-            selectedRepos,
-            repo: matchedRepo,
-            nodes,
-          });
-          if (autoNode && matchedRepo) {
-            handleSelectTargetNode(autoNode.id);
-            toast.info(`Switched machine to ${autoNode.name} for @${matchedRepo.slug}`);
-          }
-        }
+        // Never silently switch the target device on @mention; staging surfaces an explicit
+        // 1-click switch banner when a repo only exists locally on another device.
         addInitialRepos(candidate.repoSlugs, { fromMention: true });
       } else if (mode === "reply") {
-        const mountedSlugs = new Set(mountedRepos.map((m) => m.mountSlug));
+        const mountedSlugsOnNode = new Set(nodeMountedRepos.map((m) => m.mountSlug));
         if (candidate.repoSlugs.length === 1 && candidate.repoSlugs[0]) {
           const single = candidate.repoSlugs[0];
-          if (mountedSlugs.has(single)) {
+          if (mountedSlugsOnNode.has(single)) {
             setCwdScope(`repos/${single}`);
           } else if (onRequestMountRepo) {
             void onRequestMountRepo(single);
           }
         } else if (onRequestMountRepo) {
           for (const slug of candidate.repoSlugs) {
-            if (!mountedSlugs.has(slug)) {
+            if (!mountedSlugsOnNode.has(slug)) {
               void onRequestMountRepo(slug);
             }
           }
@@ -2623,6 +3004,7 @@ export function ChatComposer({
       hasUploading ||
       hasFailed ||
       !activeProvider ||
+      awaitingExplicitModelChoice ||
       (activeRunId && isOptimisticRunId(activeRunId)) ||
       !targetSubmitHandler ||
       isTargetNodeOffline ||
@@ -2638,12 +3020,14 @@ export function ChatComposer({
       prompt: trimmed,
       attachmentIds: readyAttachmentIds,
       attachments: readyAttachments,
+      references:
+        editorReferences !== null ? buildPromptReferenceInputs(editorReferences) : undefined,
       agentId: activeProvider.id,
       model: selectedModel || "default",
       permissionMode: readOnlyMode ? "ask" : permissionMode,
       readOnly: readOnlyMode,
       providerOptions: optionValues,
-      cwdScope,
+      cwdScope: effectiveCwdScope,
       role: "lead",
       nodeId: effectiveNodeId || undefined,
       initialRepos: selectedRepos.map((slug) => {
@@ -2913,18 +3297,35 @@ export function ChatComposer({
     setAddRepoDialogOpen(true);
   }
 
-  const effectiveNodeLocalRepoCount = useMemo(
-    () => (effectiveNodeId ? getNodeLocalRepoCount(effectiveNodeId, repos) : 0),
-    [effectiveNodeId, repos],
+  const awaitingExplicitModelChoice = Boolean(
+    pendingNodeModelChoice &&
+      pendingNodeModelChoice.targetNodeId === effectiveNodeId &&
+      !isLoadingNodeAgents &&
+      enabledProviders.length > 0,
   );
+  const recommendedFallbackProvider = awaitingExplicitModelChoice
+    ? (activeProvider ?? enabledProviders[0] ?? null)
+    : null;
+  const recommendedFallbackModel = recommendedFallbackProvider
+    ? recommendedFallbackProvider.defaultModel || recommendedFallbackProvider.models[0] || "default"
+    : "default";
+  const recommendedFallbackLabel = recommendedFallbackProvider
+    ? resolveModelDisplayName(
+        recommendedFallbackProvider,
+        recommendedFallbackModel,
+        t("composer.model.providerDefault"),
+      )
+    : "";
 
-  const capsuleModelLabel = activeProvider
-    ? resolveModelDisplayName(activeProvider, selectedModel)
-    : isLoadingNodeAgents
-      ? "Loading models…"
-      : isProviderLocked
-        ? `${selectedAgentId} (disabled)`
-        : "Select model";
+  const capsuleModelLabel = awaitingExplicitModelChoice
+    ? t("composer.model.chooseForMachine")
+    : activeProvider
+      ? resolveModelDisplayName(activeProvider, selectedModel, t("composer.model.providerDefault"))
+      : isLoadingNodeAgents
+        ? t("composer.model.loading")
+        : isProviderLocked
+          ? t("composer.model.providerDisabled", { id: selectedAgentId })
+          : t("composer.model.select");
 
   const hasUploadingAttachments = attachments.some(
     (a) => a.status === "uploading" || a.status === "queued",
@@ -2943,6 +3344,7 @@ export function ChatComposer({
       !hasUploadingAttachments &&
       !hasErroredAttachments &&
       activeProvider &&
+      !awaitingExplicitModelChoice &&
       !activeRunId &&
       !isTargetNodeOffline &&
       !isTargetNodeDraining &&
@@ -2957,6 +3359,7 @@ export function ChatComposer({
       !hasUploadingAttachments &&
       !hasErroredAttachments &&
       activeProvider &&
+      !awaitingExplicitModelChoice &&
       !isTargetNodeOffline &&
       !isTargetNodeDraining &&
       !submitting &&
@@ -2966,13 +3369,13 @@ export function ChatComposer({
   const showQueuedTray = mode === "reply" && queuedMessages.length > 0;
   const pausedReasonText =
     queuePausedReason === "run_failed"
-      ? "Queue paused · previous run failed"
+      ? t("composer.queue.paused.runFailed")
       : queuePausedReason === "run_cancelled"
-        ? "Queue paused · run stopped"
+        ? t("composer.queue.paused.runCancelled")
         : queuePausedReason === "waiting_decision"
-          ? "Queue paused · waiting for your decision"
+          ? t("composer.queue.paused.waitingDecision")
           : queuePausedReason === "waiting_children"
-            ? "Queue paused · waiting for subagents"
+            ? t("composer.queue.paused.waitingChildren")
             : null;
 
   return (
@@ -2984,17 +3387,17 @@ export function ChatComposer({
         <div
           className={ws.mentionPopup}
           role="listbox"
-          aria-label="Composer commands, skills, and repository mentions"
+          aria-label={t("composer.trigger.popupAria")}
         >
           <div className={ws.mentionHeader}>
             <span className={ws.mentionModeBadge}>
               <span className={ws.mentionTriggerChar}>{triggerState.trigger}</span>
               <span>
                 {triggerState.trigger === "@"
-                  ? "Repos, tasks & presets"
+                  ? t("composer.trigger.header.at")
                   : triggerState.trigger === "/"
-                    ? "Commands & skills"
-                    : "Skills"}
+                    ? t("composer.trigger.header.slash")
+                    : t("composer.trigger.header.dollar")}
               </span>
             </span>
             <span className="mono" style={{ fontSize: 10 }}>
@@ -3007,11 +3410,11 @@ export function ChatComposer({
               <span>
                 {triggerState.trigger === "@"
                   ? repos.length === 0 && tasks.length === 0
-                    ? "No repositories or tasks yet."
-                    : "No matching repos, tasks, or presets."
+                    ? t("composer.trigger.empty.noReposOrTasks")
+                    : t("composer.trigger.empty.at")
                   : triggerState.trigger === "$"
-                    ? "No skills found in mounted repos or ~/.agents/skills."
-                    : "No matching commands or skills."}
+                    ? t("composer.trigger.empty.skills")
+                    : t("composer.trigger.empty.slash")}
               </span>
               {triggerState.trigger === "@" && repos.length === 0 && (
                 <button
@@ -3024,7 +3427,7 @@ export function ChatComposer({
                     openSettings("repos");
                   }}
                 >
-                  Open Repositories
+                  {t("composer.trigger.openRepositories")}
                 </button>
               )}
             </div>
@@ -3062,6 +3465,8 @@ export function ChatComposer({
                           <MessageSquare size={14} color="var(--ref-task-fg)" />
                         ) : cand.kind === "profile" ? (
                           <Layers size={14} color="var(--brand-gold)" />
+                        ) : cand.kind === "machine" ? (
+                          <Server size={13.5} color="var(--status-review)" />
                         ) : cand.kind === "repo_skill" || cand.kind === "global_skill" ? (
                           <Sparkles size={14} color="var(--ref-skill-prefix)" />
                         ) : (
@@ -3086,12 +3491,14 @@ export function ChatComposer({
         <section
           className={styles.queuedTray}
           data-paused={queuePausedReason ? "true" : "false"}
-          aria-label="Queued follow-up messages"
+          aria-label={t("composer.queue.trayAria")}
         >
           <div className={styles.queuedTrayHeader}>
             <span className={styles.queuedTrayTitle}>
               {pausedReasonText ??
-                (queuedMessages.length === 1 ? "Queued" : `Queued · ${queuedMessages.length}`)}
+                (queuedMessages.length === 1
+                  ? t("composer.queue.titleSingle")
+                  : t("composer.queue.titleCount", { count: queuedMessages.length }))}
             </span>
             <div className={styles.queuedTrayHeaderActions}>
               {queuePausedReason && onResumeQueue && (
@@ -3112,7 +3519,11 @@ export function ChatComposer({
                   }}
                 >
                   <Play size={10} />
-                  <span>{queueActionBusyId === "resume" ? "Sending…" : "Send next"}</span>
+                  <span>
+                    {queueActionBusyId === "resume"
+                      ? t("composer.actions.sending")
+                      : t("composer.queue.sendNext")}
+                  </span>
                 </button>
               )}
               {(queuePausedReason || queuedMessages.length >= 2) && onClearQueuedMessages && (
@@ -3131,7 +3542,9 @@ export function ChatComposer({
                     }
                   }}
                 >
-                  {queuedMessages.length >= 2 && !queuePausedReason ? "Clear all" : "Clear"}
+                  {queuedMessages.length >= 2 && !queuePausedReason
+                    ? t("composer.attachments.actions.clearAll")
+                    : t("common.actions.clear")}
                 </button>
               )}
             </div>
@@ -3152,8 +3565,8 @@ export function ChatComposer({
                   item.prompt.trim().length > 0
                     ? item.prompt.trim().replace(/\s+/g, " ")
                     : attachmentCount > 0
-                      ? `${attachmentCount} attached ${attachmentCount === 1 ? "file" : "files"}`
-                      : "(empty message)";
+                      ? t("composer.queue.attachedFiles", { count: attachmentCount })
+                      : t("composer.queue.emptyMessage");
                 return (
                   <m.div
                     key={item.id}
@@ -3178,7 +3591,10 @@ export function ChatComposer({
                         </span>
                       )}
                       {showModelDiff && (
-                        <span className={styles.queuedMetaChip} title={`Model: ${item.model}`}>
+                        <span
+                          className={styles.queuedMetaChip}
+                          title={t("composer.queue.modelTitle", { model: item.model })}
+                        >
                           {item.profileId ?? item.model}
                         </span>
                       )}
@@ -3193,8 +3609,8 @@ export function ChatComposer({
                           disabled={queueActionBusyId !== null || isOptimisticActiveRun}
                           title={
                             isLiveRemoteRun
-                              ? "Redirect current turn and run this immediately"
-                              : "Send this message immediately"
+                              ? t("composer.queue.steerTitle")
+                              : t("composer.queue.sendNowTitle")
                           }
                           onClick={async () => {
                             setQueueActionBusyId(item.id);
@@ -3208,7 +3624,13 @@ export function ChatComposer({
                           }}
                         >
                           <CornerDownRight size={11} />
-                          <span>{rowBusy ? "…" : isLiveRemoteRun ? "Steer" : "Send"}</span>
+                          <span>
+                            {rowBusy
+                              ? "…"
+                              : isLiveRemoteRun
+                                ? t("composer.actions.steer")
+                                : t("common.actions.send")}
+                          </span>
                         </button>
                       )}
                       {onEditQueuedMessage && (
@@ -3217,8 +3639,8 @@ export function ChatComposer({
                           className={styles.queuedActionBtn}
                           data-kind="icon"
                           disabled={queueActionBusyId !== null}
-                          aria-label="Edit queued message"
-                          title="Edit in composer"
+                          aria-label={t("composer.queue.editAria")}
+                          title={t("composer.queue.editTitle")}
                           onClick={async () => {
                             setQueueActionBusyId(item.id);
                             try {
@@ -3240,8 +3662,8 @@ export function ChatComposer({
                           className={styles.queuedActionBtn}
                           data-kind="icon"
                           disabled={queueActionBusyId !== null}
-                          aria-label="Remove queued message"
-                          title="Remove from queue"
+                          aria-label={t("composer.queue.removeAria")}
+                          title={t("composer.queue.removeTitle")}
                           onClick={async () => {
                             setQueueActionBusyId(item.id);
                             try {
@@ -3267,7 +3689,7 @@ export function ChatComposer({
 
       <section
         className={`${styles.composerSurface} ${attStyles.composerDropHost}`}
-        aria-label="Message composer"
+        aria-label={t("composer.surfaceAria")}
         data-dragging={isDraggingFiles ? "true" : "false"}
         data-has-tray={showQueuedTray ? "true" : "false"}
         onDragEnter={(e) => {
@@ -3310,188 +3732,113 @@ export function ChatComposer({
                 <Paperclip size={15} />
               </span>
               <span className={attStyles.dropScrimText}>
-                <span className={attStyles.dropScrimTitle}>Drop files to attach</span>
-                <span className={attStyles.dropScrimHint}>
-                  Images, code, documents, or pasted snippets
-                </span>
+                <span className={attStyles.dropScrimTitle}>{t("composer.dropScrim.title")}</span>
+                <span className={attStyles.dropScrimHint}>{t("composer.dropScrim.hint")}</span>
               </span>
             </div>
           </div>
         )}
-        {showDispatchBar && effectiveNode && (
-          <div
-            className={styles.dispatchBar}
-            data-targeted={isExplicitlyTargeted ? "true" : "false"}
-          >
-            <div className={styles.dispatchLeft}>
-              <span className={styles.dispatchLabel}>Run on</span>
-              <AdaptiveOverlay.Root open={nodePickerOpen} onOpenChange={setNodePickerOpen}>
-                <AdaptiveOverlay.Trigger
-                  className={styles.dispatchTrigger}
-                  aria-label="Choose target machine"
-                >
-                  <span
-                    className={styles.machineDot}
-                    data-state={getMachineBeaconState(effectiveNode)}
-                  />
-                  <span className={styles.dispatchMachineName}>{effectiveNode.name}</span>
-                  <ChevronDown size={11} className={styles.dispatchChevron} />
-                </AdaptiveOverlay.Trigger>
-                <AdaptiveOverlay.Content
-                  title="Run on machine"
-                  side="bottom"
-                  align="start"
-                  sideOffset={6}
-                  className={styles.dispatchPopup}
-                  initialFocus={skipTouchInitialFocus}
-                >
-                  <div className={styles.dispatchList}>
-                    {sortedNodesForPicker.map((node) => {
-                      const isSelected = node.id === effectiveNode.id;
-                      const isDefault = node.id === defaultOnlineNodeId;
-                      const localCount = getNodeLocalRepoCount(node.id, repos);
-                      const cachedNodeAgents = agentsByNode[node.id];
-                      const configuredCount = cachedNodeAgents
-                        ? cachedNodeAgents.filter((a) => a.configured && a.enabled).length
-                        : null;
-                      return (
-                        <button
-                          key={node.id}
-                          type="button"
-                          className={styles.dispatchOption}
-                          data-selected={isSelected ? "true" : "false"}
-                          data-offline={node.status === "offline" ? "true" : "false"}
-                          onClick={() => {
-                            handleSelectTargetNode(node.id);
-                            setNodePickerOpen(false);
-                          }}
-                        >
-                          <div className={styles.dispatchOptionTop}>
-                            <span className={styles.dispatchOptionIdentity}>
-                              <span
-                                className={styles.machineDot}
-                                data-state={getMachineBeaconState(node)}
-                              />
-                              <span className={styles.dispatchOptionName}>{node.name}</span>
-                            </span>
-                            <span className={styles.dispatchOptionRight}>
-                              {node.status === "offline" ? (
-                                <span className={styles.dispatchStatusMuted}>Offline</span>
-                              ) : node.status === "draining" ? (
-                                <span className={styles.dispatchStatusWarn}>Draining</span>
-                              ) : isDefault ? (
-                                <span className={styles.dispatchStatusMuted}>Default</span>
-                              ) : null}
-                              {isSelected && <Check size={13} color="var(--accent-interactive)" />}
-                            </span>
-                          </div>
-                          <div className={styles.dispatchOptionMeta}>
-                            <span>{getMachineTopologyLabel(node)}</span>
-                            <span>
-                              {localCount === 0
-                                ? "No local repos"
-                                : `${localCount} ${localCount === 1 ? "repo" : "repos"}`}
-                            </span>
-                            {configuredCount !== null && (
-                              <span>
-                                {configuredCount} {configuredCount === 1 ? "provider" : "providers"}
-                              </span>
-                            )}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div className={styles.dispatchFooter}>
-                    <button
-                      type="button"
-                      className={styles.dispatchManageBtn}
-                      onClick={() => {
-                        setNodePickerOpen(false);
-                        openSettings("nodes");
-                      }}
-                    >
-                      Manage machines
-                    </button>
-                  </div>
-                </AdaptiveOverlay.Content>
-              </AdaptiveOverlay.Root>
-            </div>
-
-            <div className={styles.dispatchReadout}>
-              <span>
-                {effectiveNodeLocalRepoCount === 0
-                  ? "No local repos"
-                  : `${effectiveNodeLocalRepoCount} local ${effectiveNodeLocalRepoCount === 1 ? "repo" : "repos"}`}
-              </span>
-              <span className={styles.dispatchArch}>
-                {effectiveNode.os} {effectiveNode.arch}
-              </span>
-            </div>
-          </div>
-        )}
-
-        {mode === "reply" && taskMachineMissing ? (
+        {mode === "reply" && taskMachineMissing && !selectedNodeId ? (
           <div className={styles.composerBanner} data-tone="error">
             <span className={ui.row} style={{ gap: 6 }}>
               <AlertCircle size={14} color="var(--status-failed)" />
-              This task&apos;s machine is no longer linked.
+              {t("composer.banner.machineMissing")}
             </span>
-            <button
-              type="button"
-              className={ui.btn}
-              style={{ padding: "4px 10px", fontSize: 12 }}
-              onClick={() => openSettings("nodes")}
-            >
-              Open Machines
-            </button>
-          </div>
-        ) : isTargetNodeOffline && effectiveNode ? (
-          <div className={styles.composerBanner} data-tone="error">
             <span className={ui.row} style={{ gap: 6 }}>
-              <AlertCircle size={14} color="var(--status-failed)" />
-              {isTargetNodeIncompatible
-                ? `${effectiveNode.name} has an incompatible protocol version. Update it in Machines.`
-                : mode === "draft"
-                  ? `${effectiveNode.name} is offline. Reconnect it or choose another machine to start.`
-                  : `${effectiveNode.name} is offline. Reconnect to send new messages.`}
-            </span>
-            {!isTargetNodeIncompatible && effectiveNode.connectionMode === "hub_outbound" ? (
-              <button
-                type="button"
-                className={ui.btn}
-                style={{ padding: "4px 10px", fontSize: 12 }}
-                disabled={reconnectingNode}
-                onClick={() => void handleReconnectTargetNode()}
-              >
-                <RefreshCw size={12} />
-                <span>{reconnectingNode ? "Reconnecting…" : "Reconnect"}</span>
-              </button>
-            ) : (
+              {alternativeOnlineNode && (
+                <button
+                  type="button"
+                  className={ui.btn}
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                  onClick={() => handleSelectTargetNode(alternativeOnlineNode.id)}
+                >
+                  {t("composer.machine.switchTo", { name: alternativeOnlineNode.name })}
+                </button>
+              )}
               <button
                 type="button"
                 className={ui.btn}
                 style={{ padding: "4px 10px", fontSize: 12 }}
                 onClick={() => openSettings("nodes")}
               >
-                View machine
+                {t("composer.banner.openMachines")}
               </button>
-            )}
+            </span>
+          </div>
+        ) : isTargetNodeOffline && effectiveNode ? (
+          <div className={styles.composerBanner} data-tone="error">
+            <span className={ui.row} style={{ gap: 6 }}>
+              <AlertCircle size={14} color="var(--status-failed)" />
+              {isTargetNodeIncompatible
+                ? t("composer.banner.machineIncompatible", { name: effectiveNode.name })
+                : mode === "draft"
+                  ? t("composer.banner.machineOfflineDraft", { name: effectiveNode.name })
+                  : t("composer.banner.machineOfflineReply", { name: effectiveNode.name })}
+            </span>
+            <span className={ui.row} style={{ gap: 6 }}>
+              {alternativeOnlineNode && (
+                <button
+                  type="button"
+                  className={ui.btn}
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                  onClick={() => handleSelectTargetNode(alternativeOnlineNode.id)}
+                >
+                  {t("composer.machine.switchTo", { name: alternativeOnlineNode.name })}
+                </button>
+              )}
+              {!isTargetNodeIncompatible && effectiveNode.connectionMode === "hub_outbound" ? (
+                <button
+                  type="button"
+                  className={ui.btn}
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                  disabled={reconnectingNode}
+                  onClick={() => void handleReconnectTargetNode()}
+                >
+                  <RefreshCw size={12} />
+                  <span>
+                    {reconnectingNode
+                      ? t("common.status.reconnecting")
+                      : t("composer.banner.reconnect")}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={ui.btn}
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                  onClick={() => openSettings("nodes")}
+                >
+                  {t("composer.banner.viewMachine")}
+                </button>
+              )}
+            </span>
           </div>
         ) : isTargetNodeDraining && effectiveNode ? (
           <div className={styles.composerBanner}>
             <span className={ui.row} style={{ gap: 6 }}>
               <AlertCircle size={14} color="var(--brand-gold)" />
-              {effectiveNode.name} is draining and not accepting new runs.
+              {t("composer.banner.machineDraining", { name: effectiveNode.name })}
             </span>
-            <button
-              type="button"
-              className={ui.btn}
-              style={{ padding: "4px 10px", fontSize: 12 }}
-              onClick={() => openSettings("nodes")}
-            >
-              Open Machines
-            </button>
+            <span className={ui.row} style={{ gap: 6 }}>
+              {alternativeOnlineNode && (
+                <button
+                  type="button"
+                  className={ui.btn}
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                  onClick={() => handleSelectTargetNode(alternativeOnlineNode.id)}
+                >
+                  {t("composer.machine.switchTo", { name: alternativeOnlineNode.name })}
+                </button>
+              )}
+              <button
+                type="button"
+                className={ui.btn}
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                onClick={() => openSettings("nodes")}
+              >
+                {t("composer.banner.openMachines")}
+              </button>
+            </span>
           </div>
         ) : (
           bootstrapped &&
@@ -3501,8 +3848,8 @@ export function ChatComposer({
               <span className={ui.row} style={{ gap: 6 }}>
                 <AlertCircle size={14} />
                 {nodes.length >= 2 && effectiveNode
-                  ? `No providers configured on ${effectiveNode.name}.`
-                  : "No coding agent provider is configured yet."}
+                  ? t("composer.banner.noProvidersOnMachine", { name: effectiveNode.name })
+                  : t("composer.banner.noProviders")}
               </span>
               <button
                 type="button"
@@ -3514,11 +3861,49 @@ export function ChatComposer({
                   })
                 }
               >
-                Configure providers
+                {t("composer.banner.configureProviders")}
               </button>
             </div>
           )
         )}
+
+        {awaitingExplicitModelChoice &&
+          effectiveNode &&
+          pendingNodeModelChoice &&
+          recommendedFallbackProvider && (
+            <div className={styles.composerBanner}>
+              <span style={{ fontSize: 12 }}>
+                {t("composer.banner.modelUnavailableOnMachine", {
+                  machine: effectiveNode.name,
+                  model: pendingNodeModelChoice.previousLabel,
+                })}
+              </span>
+              <span className={ui.row} style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className={ui.btn}
+                  style={{ padding: "3px 9px", fontSize: 11.5 }}
+                  onClick={() =>
+                    handleSelectProviderModel(
+                      recommendedFallbackProvider,
+                      recommendedFallbackModel,
+                      false,
+                    )
+                  }
+                >
+                  {t("composer.banner.useMachineModel", { model: recommendedFallbackLabel })}
+                </button>
+                <button
+                  type="button"
+                  className={`${ui.btn} ${ui.btnGhost}`}
+                  style={{ padding: "3px 8px", fontSize: 11.5 }}
+                  onClick={() => setPickerOpen(true)}
+                >
+                  {t("composer.model.select")}
+                </button>
+              </span>
+            </div>
+          )}
 
         {incompatibleStagedRepos.length > 0 &&
           effectiveNode &&
@@ -3530,23 +3915,31 @@ export function ChatComposer({
             return (
               <div className={styles.composerBanner}>
                 <span style={{ fontSize: 12 }}>
-                  {incompatibleStagedRepos.length === 1 ? (
-                    <>
-                      <span className="mono">{first.slug}</span> is only available on{" "}
-                      <strong>{first.ownerNodeName}</strong>.
-                    </>
-                  ) : sameOwner ? (
-                    <>
-                      <span className="mono">{first.slug}</span> and{" "}
-                      {incompatibleStagedRepos.length - 1} more are only available on{" "}
-                      <strong>{first.ownerNodeName}</strong>.
-                    </>
-                  ) : (
-                    <>
-                      {incompatibleStagedRepos.length} staged repositories are only available on
-                      other machines.
-                    </>
-                  )}
+                  {incompatibleStagedRepos.length === 1
+                    ? rich(
+                        "composer.banner.incompatibleSingle",
+                        { slug: first.slug, owner: first.ownerNodeName },
+                        {
+                          mono: (c) => <span className="mono">{c}</span>,
+                          strong: (c) => <strong>{c}</strong>,
+                        },
+                      )
+                    : sameOwner
+                      ? rich(
+                          "composer.banner.incompatibleSameOwner",
+                          {
+                            slug: first.slug,
+                            count: incompatibleStagedRepos.length - 1,
+                            owner: first.ownerNodeName,
+                          },
+                          {
+                            mono: (c) => <span className="mono">{c}</span>,
+                            strong: (c) => <strong>{c}</strong>,
+                          },
+                        )
+                      : t("composer.banner.incompatibleMultiple", {
+                          count: incompatibleStagedRepos.length,
+                        })}
                 </span>
                 <span className={ui.row} style={{ gap: 6 }}>
                   {sameOwner && (
@@ -3556,7 +3949,7 @@ export function ChatComposer({
                       style={{ padding: "3px 9px", fontSize: 11.5 }}
                       onClick={() => handleSelectTargetNode(first.ownerNodeId)}
                     >
-                      Switch to {first.ownerNodeName}
+                      {t("composer.machine.switchTo", { name: first.ownerNodeName })}
                     </button>
                   )}
                   <button
@@ -3575,7 +3968,9 @@ export function ChatComposer({
                       });
                     }}
                   >
-                    {incompatibleStagedRepos.length > 1 ? "Remove incompatible" : "Remove"}
+                    {incompatibleStagedRepos.length > 1
+                      ? t("composer.banner.removeIncompatible")
+                      : t("common.actions.remove")}
                   </button>
                 </span>
               </div>
@@ -3596,19 +3991,23 @@ export function ChatComposer({
             return (
               <div className={styles.composerBanner}>
                 <span style={{ fontSize: 12 }}>
-                  {isSingle ? (
-                    <>
-                      <span className="mono">{first.slug}</span> isn&apos;t on{" "}
-                      <strong>{effectiveNode.name}</strong> locally. It will clone from remote as a
-                      worktree.
-                    </>
-                  ) : (
-                    <>
-                      {unprovisionedCrossMachineRepos.length} repositories aren&apos;t on{" "}
-                      <strong>{effectiveNode.name}</strong> locally. They will clone from remote as
-                      worktrees.
-                    </>
-                  )}
+                  {isSingle
+                    ? rich(
+                        "composer.banner.unprovisionedSingle",
+                        { slug: first.slug, machine: effectiveNode.name },
+                        {
+                          mono: (c) => <span className="mono">{c}</span>,
+                          strong: (c) => <strong>{c}</strong>,
+                        },
+                      )
+                    : rich(
+                        "composer.banner.unprovisionedMultiple",
+                        {
+                          count: unprovisionedCrossMachineRepos.length,
+                          machine: effectiveNode.name,
+                        },
+                        { strong: (c) => <strong>{c}</strong> },
+                      )}
                 </span>
                 <span className={ui.row} style={{ gap: 6, flexWrap: "wrap" }}>
                   {sameOwner && (
@@ -3618,7 +4017,7 @@ export function ChatComposer({
                       style={{ padding: "3px 9px", fontSize: 11.5 }}
                       onClick={() => handleSelectTargetNode(first.ownerNodeId)}
                     >
-                      Switch to {first.ownerNodeName}
+                      {t("composer.machine.switchTo", { name: first.ownerNodeName })}
                     </button>
                   )}
                   {isSingle && effectiveNode.status === "online" && (
@@ -3628,15 +4027,15 @@ export function ChatComposer({
                       style={{ padding: "3px 9px", fontSize: 11.5 }}
                       onClick={() => openLinkRepoDialog(first.repo)}
                     >
-                      Link local folder
+                      {t("composer.repo.linkLocalFolder")}
                     </button>
                   )}
                   <button
                     type="button"
                     className={`${ui.btn} ${ui.btnGhost}`}
                     style={{ padding: "3px 6px", fontSize: 11.5 }}
-                    aria-label="Continue with remote worktree"
-                    title="Continue with remote worktree"
+                    aria-label={t("composer.banner.continueRemoteWorktree")}
+                    title={t("composer.banner.continueRemoteWorktree")}
                     onClick={() =>
                       confirmRemoteReposForCurrentNode(
                         unprovisionedCrossMachineRepos.map((item) => item.slug),
@@ -3653,8 +4052,11 @@ export function ChatComposer({
         {isProviderLocked && enabledProviders.length > 0 && (
           <div className={styles.composerBanner}>
             <span>
-              Previous provider <span className="mono">{selectedAgentId}</span> is currently
-              disabled. Pick an enabled provider below to continue.
+              {rich(
+                "composer.banner.providerLocked",
+                { id: selectedAgentId },
+                { mono: (c) => <span className="mono">{c}</span> },
+              )}
             </span>
           </div>
         )}
@@ -3677,8 +4079,10 @@ export function ChatComposer({
           minRows={mode === "draft" && !isCompact ? 3 : 2}
           catalog={promptCatalog}
           triggerOpen={Boolean(triggerState && triggerCandidates.length > 0)}
+          triggerVisible={Boolean(triggerState)}
           sendShortcut={sendShortcut}
-          onChange={setPrompt}
+          onChange={handleEditorChange}
+          onReferencesInit={setEditorReferences}
           onTriggerChange={handleTriggerChange}
           onTriggerNav={handleTriggerNav}
           onSubmit={handleEditorSubmit}
@@ -3688,15 +4092,18 @@ export function ChatComposer({
           placeholder={
             mode === "draft"
               ? isCompact
-                ? "Describe what to ship..."
-                : "Describe what to ship — paste images/files, @ repos, / commands, $ skills"
+                ? t("composer.placeholder.draftCompact")
+                : t("composer.placeholder.draft")
               : isLiveRemoteRun && supportsQueueAndSteer
                 ? isCompact
-                  ? "Queue a follow-up..."
-                  : `Queue a follow-up (${shortcutLabels.sendKey}), or press ${shortcutLabels.steerKey} to steer…`
+                  ? t("composer.placeholder.queueCompact")
+                  : t("composer.placeholder.queueWithShortcuts", {
+                      sendKey: shortcutLabels.sendKey,
+                      steerKey: shortcutLabels.steerKey,
+                    })
                 : isCompact
-                  ? "Follow up..."
-                  : "Follow up or paste images/files — @ repos, / commands, $ skills"
+                  ? t("composer.placeholder.replyCompact")
+                  : t("composer.placeholder.reply")
           }
         />
 
@@ -3759,7 +4166,10 @@ export function ChatComposer({
                 key={sug.repo.id}
                 type="button"
                 className={ws.ghostRepoChip}
-                title={`Add related repo ${sug.repo.slug} (${sug.badgeText})`}
+                title={t("composer.repoPicker.addRelatedTitle", {
+                  slug: sug.repo.slug,
+                  reason: sug.badgeText,
+                })}
                 onClick={() => addInitialRepos([sug.repo.slug])}
               >
                 <Plus size={11} />
@@ -3785,8 +4195,9 @@ export function ChatComposer({
             <AdaptiveOverlay.Root open={pickerOpen} onOpenChange={setPickerOpen}>
               <AdaptiveOverlay.Trigger
                 className={styles.agentCapsule}
+                data-attention={awaitingExplicitModelChoice ? "true" : undefined}
                 disabled={enabledProviders.length === 0}
-                aria-label="Configure provider, model, thinking level, and mode"
+                aria-label={t("composer.modelPicker.triggerAria")}
               >
                 <span className={styles.capsuleIdentity}>
                   <AgentIcon agent={activeProvider} size={15} showDegradedBadge />
@@ -3815,10 +4226,10 @@ export function ChatComposer({
                     <span
                       className={styles.capsuleGuard}
                       data-kind="ro"
-                      title="Hard read-only mode — blocks file edits and mutating tool calls"
+                      title={t("composer.permission.readOnlyTitle")}
                     >
                       <Lock size={11} />
-                      <span>RO</span>
+                      <span>{t("composer.permission.readOnlyShort")}</span>
                     </span>
                   </>
                 ) : activeProvider &&
@@ -3828,14 +4239,14 @@ export function ChatComposer({
                     <span
                       className={styles.capsuleGuard}
                       data-kind={permissionMode}
-                      title={PERMISSION_MODE_META[permissionMode].description}
+                      title={permissionMeta[permissionMode].description}
                     >
                       {permissionMode === "ask" ? (
                         <span className={styles.capsuleGuardDot} aria-hidden="true" />
                       ) : (
                         <Shield size={11} />
                       )}
-                      <span>{PERMISSION_MODE_META[permissionMode].shortLabel}</span>
+                      <span>{permissionMeta[permissionMode].shortLabel}</span>
                     </span>
                   </>
                 ) : null}
@@ -3844,7 +4255,7 @@ export function ChatComposer({
               </AdaptiveOverlay.Trigger>
 
               <AdaptiveOverlay.Content
-                title="Model & configuration"
+                title={t("composer.modelPicker.title")}
                 side="top"
                 align="start"
                 sideOffset={8}
@@ -3855,7 +4266,11 @@ export function ChatComposer({
               >
                 <div className={styles.pickerBody}>
                   {/* Left Vertical Provider Icon Rail */}
-                  <div className={styles.providerRail} role="tablist" aria-label="Providers">
+                  <div
+                    className={styles.providerRail}
+                    role="tablist"
+                    aria-label={t("composer.modelPicker.providersAria")}
+                  >
                     <div className={styles.railProviders}>
                       {enabledProviders.map((agent) => {
                         const isTabActive = activeRailTab === agent.id;
@@ -3879,7 +4294,7 @@ export function ChatComposer({
                     <button
                       type="button"
                       className={`${styles.railBtn} ${styles.railSettingsBtn}`}
-                      title="Manage providers"
+                      title={t("composer.modelPicker.manageProvidersTitle")}
                       onClick={() => {
                         setPickerOpen(false);
                         openSettings("providers", {
@@ -3899,7 +4314,13 @@ export function ChatComposer({
                         ref={searchInputRef}
                         type="text"
                         className={styles.pickerSearchInput}
-                        placeholder={`Search ${railProvider?.name ?? "models"}...`}
+                        placeholder={
+                          railProvider?.name
+                            ? t("composer.modelPicker.searchProviderPlaceholder", {
+                                provider: railProvider.name,
+                              })
+                            : t("composer.modelPicker.searchModelsPlaceholder")
+                        }
                         value={modelSearch}
                         onChange={(e) => {
                           setModelSearch(e.target.value);
@@ -3910,7 +4331,7 @@ export function ChatComposer({
                         <button
                           type="button"
                           className={styles.pickerSearchClear}
-                          aria-label="Clear search"
+                          aria-label={t("composer.modelPicker.clearSearchAria")}
                           onClick={() => {
                             setModelSearch("");
                             focusIfFinePointer(searchInputRef.current);
@@ -3923,7 +4344,7 @@ export function ChatComposer({
 
                     <div className={styles.modelList} role="listbox">
                       {filteredModels.length === 0 && !canOfferCustomModel ? (
-                        <div className={styles.modelEmpty}>No matching models</div>
+                        <div className={styles.modelEmpty}>{t("composer.modelPicker.empty")}</div>
                       ) : (
                         filteredModels.map((item, idx) => {
                           const isSelected =
@@ -3980,7 +4401,11 @@ export function ChatComposer({
                           <span className={styles.modelRowMain}>
                             <Plus size={13} color="var(--accent-interactive)" />
                             <span className={styles.modelRowName}>
-                              Use custom model <span className="mono">{trimmedQuery}</span>
+                              {rich(
+                                "composer.modelPicker.useCustomModel",
+                                { query: trimmedQuery },
+                                { mono: (c) => <span className="mono">{c}</span> },
+                              )}
                             </span>
                           </span>
                         </button>
@@ -4052,15 +4477,17 @@ export function ChatComposer({
                           )}
                           <div className={styles.acpModeCaption}>
                             {readOnlyMode
-                              ? "Read-only blocks all mutating tool calls."
+                              ? t("composer.modelPicker.modeCaption.readOnly")
                               : permissionMode === "full_auto" &&
                                   (optionValues[modeOption.id] ?? modeOption.currentValue) !==
                                     "plan"
-                                ? `${BRAND.name} auto-approves permission prompts from this mode.`
+                                ? t("composer.modelPicker.modeCaption.fullAuto")
                                 : (optionValues[modeOption.id] ?? modeOption.currentValue) ===
                                     "plan"
-                                  ? "Agent plans carefully before executing changes."
-                                  : `${BRAND.name} approval is ${PERMISSION_MODE_META[permissionMode].shortLabel}; tools may prompt.`}
+                                  ? t("composer.modelPicker.modeCaption.plan")
+                                  : t("composer.modelPicker.modeCaption.approvalMayPrompt", {
+                                      mode: permissionMeta[permissionMode].shortLabel,
+                                    })}
                           </div>
                         </div>
                       )}
@@ -4125,7 +4552,7 @@ export function ChatComposer({
                     <div className={styles.approvalGroup}>
                       <span className={styles.approvalLabel}>
                         <Shield size={12} />
-                        Approval
+                        {t("composer.permission.approvalLabel")}
                       </span>
                       <div className={styles.approvalPills}>
                         <button
@@ -4135,10 +4562,10 @@ export function ChatComposer({
                           data-kind="ro"
                           data-active={readOnlyMode ? "true" : "false"}
                           disabled={updatingLivePerm}
-                          title="Hard read-only mode — blocks file edits and mutating tool calls"
+                          title={t("composer.permission.readOnlyTitle")}
                           onClick={handleToggleReadOnly}
                         >
-                          <Lock size={10} /> Read-only
+                          <Lock size={10} /> {t("composer.permission.readOnly")}
                         </button>
                         {(["ask", "auto_edits", "full_auto"] as PermissionMode[]).map((m) => {
                           const active = !readOnlyMode && permissionMode === m;
@@ -4151,13 +4578,13 @@ export function ChatComposer({
                               data-kind={m}
                               data-active={active ? "true" : "false"}
                               disabled={updatingLivePerm}
-                              title={PERMISSION_MODE_META[m].description}
+                              title={permissionMeta[m].description}
                               onClick={() => void handlePermissionChange(m)}
                             >
                               {m === "ask" && (
                                 <span className={styles.approvalBtnDot} aria-hidden="true" />
                               )}
-                              {PERMISSION_MODE_META[m].shortLabel}
+                              {permissionMeta[m].shortLabel}
                             </button>
                           );
                         })}
@@ -4169,17 +4596,26 @@ export function ChatComposer({
                         <button
                           type="button"
                           className={styles.savePresetTrigger}
-                          title="Save current model, effort, and permissions as an Orchestrator preset"
+                          title={t("composer.preset.saveTitle")}
                           onClick={() => {
                             setSavePresetOpen((v) => !v);
                             if (!savePresetName) {
+                              const resolvedName = resolveModelDisplayName(
+                                activeProvider,
+                                selectedModel,
+                                t("composer.model.providerDefault"),
+                              );
                               setSavePresetName(
-                                `${resolveModelDisplayName(activeProvider, selectedModel)}${readOnlyMode ? " (RO)" : ""}`,
+                                readOnlyMode
+                                  ? t("composer.preset.defaultNameReadOnly", {
+                                      model: resolvedName,
+                                    })
+                                  : resolvedName,
                               );
                             }
                           }}
                         >
-                          <Plus size={11} /> Save preset
+                          <Plus size={11} /> {t("composer.preset.saveButton")}
                         </button>
                       )}
                     </div>
@@ -4214,14 +4650,12 @@ export function ChatComposer({
                             {activeRunPermissionLocked ? (
                               <>
                                 <Lock size={10} />
-                                <span>
-                                  Active run permissions are locked · changes apply to the next turn
-                                </span>
+                                <span>{t("composer.permission.liveReadOnlyLocked")}</span>
                               </>
                             ) : (
                               <>
                                 <span className={styles.scopeLiveDot} aria-hidden="true" />
-                                <span>Applies immediately to active run &amp; future turns</span>
+                                <span>{t("composer.permission.liveAppliesImmediately")}</span>
                               </>
                             )}
                           </span>
@@ -4232,8 +4666,9 @@ export function ChatComposer({
                       return (
                         <div className={styles.pickerFooterScope} data-tone="muted">
                           <span className={styles.scopeStatus}>
-                            Provider default:{" "}
-                            {PERMISSION_MODE_META[activeProvider.permissionMode].shortLabel}
+                            {t("composer.permission.providerDefault", {
+                              mode: permissionMeta[activeProvider.permissionMode].shortLabel,
+                            })}
                           </span>
                           <button
                             type="button"
@@ -4247,7 +4682,7 @@ export function ChatComposer({
                               })
                             }
                           >
-                            Reset
+                            {t("common.actions.reset")}
                           </button>
                         </div>
                       );
@@ -4261,7 +4696,7 @@ export function ChatComposer({
                     <input
                       type="text"
                       className={styles.savePresetInput}
-                      placeholder="Preset name (e.g. Fast Scan)"
+                      placeholder={t("composer.preset.namePlaceholder")}
                       value={savePresetName}
                       onChange={(e) => setSavePresetName(e.target.value)}
                       onKeyDown={(e) => {
@@ -4277,7 +4712,7 @@ export function ChatComposer({
                     <input
                       type="text"
                       className={styles.savePresetInput}
-                      placeholder="Use for (optional routing hint for lead)"
+                      placeholder={t("composer.preset.useForPlaceholder")}
                       value={savePresetUseFor}
                       onChange={(e) => setSavePresetUseFor(e.target.value)}
                       onKeyDown={(e) => {
@@ -4297,7 +4732,7 @@ export function ChatComposer({
                       disabled={savingPreset || !savePresetName.trim()}
                       onClick={() => void handleSaveCurrentAsPreset()}
                     >
-                      {savingPreset ? "Saving…" : "Save"}
+                      {savingPreset ? t("common.status.saving") : t("common.actions.save")}
                     </button>
                   </div>
                 )}
@@ -4312,7 +4747,7 @@ export function ChatComposer({
                 onClick={() => setAddRepoDialogOpen(true)}
               >
                 <FolderPlus size={12} />
-                <span>Add repo</span>
+                <span>{t("composer.repoPicker.addRepo")}</span>
               </button>
             )}
 
@@ -4329,11 +4764,13 @@ export function ChatComposer({
               >
                 <AdaptiveOverlay.Trigger
                   className={styles.contextTrigger}
-                  title={formatDraftRepoTriggerTitle(
+                  title={formatDraftRepoTriggerTitleLocalized(
                     repoSummaryForNode,
                     effectiveNode?.name ?? null,
                     selectedRepos.length,
                     nodes.length >= 2,
+                    t,
+                    format,
                   )}
                 >
                   {nodes.length >= 2 &&
@@ -4344,16 +4781,17 @@ export function ChatComposer({
                     <FolderGit2 size={12} />
                   )}
                   <span>
-                    {formatDraftRepoTriggerLabel(
+                    {formatDraftRepoTriggerLabelLocalized(
                       repoSummaryForNode,
                       selectedRepos.length,
                       nodes.length >= 2,
+                      t,
                     )}
                   </span>
                   <ChevronDown size={11} style={{ opacity: 0.65 }} />
                 </AdaptiveOverlay.Trigger>
                 <AdaptiveOverlay.Content
-                  title="Workspace repositories"
+                  title={t("composer.repoPicker.title")}
                   side="top"
                   align="start"
                   sideOffset={8}
@@ -4365,7 +4803,7 @@ export function ChatComposer({
                     <input
                       type="text"
                       className={ws.repoPickerSearchInput}
-                      placeholder="Filter repos..."
+                      placeholder={t("composer.repoPicker.filterPlaceholder")}
                       value={repoSearch}
                       onChange={(e) => setRepoSearch(e.target.value)}
                     />
@@ -4373,7 +4811,7 @@ export function ChatComposer({
                       <button
                         type="button"
                         className={styles.pickerSearchClear}
-                        aria-label="Clear filter"
+                        aria-label={t("composer.branch.clearFilterAria")}
                         onClick={() => setRepoSearch("")}
                       >
                         <X size={11} />
@@ -4385,7 +4823,7 @@ export function ChatComposer({
                     {draftRelatedSuggestions.length > 0 && !normalizedRepoSearch && (
                       <>
                         <div className={ws.repoPickerSection}>
-                          <span>Related to selection</span>
+                          <span>{t("composer.repoPicker.section.related")}</span>
                         </div>
                         {draftRelatedSuggestions.map((sug) => (
                           <button
@@ -4407,22 +4845,28 @@ export function ChatComposer({
                     )}
 
                     {filteredReposForPicker.length === 0 ? (
-                      <div className={ws.repoPickerEmpty}>No matching repositories.</div>
+                      <div className={ws.repoPickerEmpty}>{t("composer.repoPicker.empty")}</div>
                     ) : nodes.length >= 2 && effectiveNode ? (
                       <>
                         {!normalizedRepoSearch &&
                           isolatedReposForPicker.readyOnMachine.length === 0 &&
                           isolatedReposForPicker.remoteOnly.length === 0 && (
                             <div className={ws.repoPickerNote}>
-                              No repositories are linked on <strong>{effectiveNode.name}</strong>{" "}
-                              yet. Add a local folder below or pick a repository from another
-                              machine.
+                              {rich(
+                                "composer.repoPicker.noLinkedOnMachine",
+                                { machine: effectiveNode.name },
+                                { strong: (c) => <strong>{c}</strong> },
+                              )}
                             </div>
                           )}
                         {isolatedReposForPicker.readyOnMachine.length > 0 && (
                           <>
                             <div className={ws.repoPickerSection}>
-                              <span>On {effectiveNode.name}</span>
+                              <span>
+                                {t("composer.repoPicker.section.onMachine", {
+                                  name: effectiveNode.name,
+                                })}
+                              </span>
                               <span className="mono">
                                 {isolatedReposForPicker.readyOnMachine.length}
                               </span>
@@ -4458,7 +4902,9 @@ export function ChatComposer({
                                   </span>
                                   <span className={ws.repoPickerRight}>
                                     {!checked && isBareCached && (
-                                      <span className={ws.repoAvailHint}>Remote mirror</span>
+                                      <span className={ws.repoAvailHint}>
+                                        {t("composer.repoPicker.hint.remoteMirror")}
+                                      </span>
                                     )}
                                     {checked && (
                                       <Check size={13} color="var(--accent-interactive)" />
@@ -4473,7 +4919,7 @@ export function ChatComposer({
                         {isolatedReposForPicker.remoteOnly.length > 0 && (
                           <>
                             <div className={ws.repoPickerSection}>
-                              <span>Remote repositories</span>
+                              <span>{t("composer.repoPicker.section.remote")}</span>
                               <span className="mono">
                                 {isolatedReposForPicker.remoteOnly.length}
                               </span>
@@ -4508,7 +4954,9 @@ export function ChatComposer({
                                   </span>
                                   <span className={ws.repoPickerRight}>
                                     {!checked && (
-                                      <span className={ws.repoAvailHint}>Clone remote</span>
+                                      <span className={ws.repoAvailHint}>
+                                        {t("composer.repoPicker.hint.cloneRemote")}
+                                      </span>
                                     )}
                                     {checked && (
                                       <Check size={13} color="var(--accent-interactive)" />
@@ -4523,7 +4971,7 @@ export function ChatComposer({
                         {isolatedReposForPicker.onOtherMachines.length > 0 && (
                           <>
                             <div className={ws.repoPickerSection}>
-                              <span>On other machines</span>
+                              <span>{t("composer.repoPicker.section.otherMachines")}</span>
                               <span className="mono">
                                 {isolatedReposForPicker.onOtherMachines.length}
                               </span>
@@ -4582,7 +5030,7 @@ export function ChatComposer({
                     ) : (
                       <>
                         <div className={ws.repoPickerSection}>
-                          <span>Repositories</span>
+                          <span>{t("composer.trigger.section.repositories")}</span>
                           <span className="mono">{filteredReposForPicker.length}</span>
                         </div>
                         {filteredReposForPicker.map((r) => {
@@ -4612,24 +5060,35 @@ export function ChatComposer({
                       <div className={ws.repoSwitchConfirm}>
                         <div className={ws.repoSwitchConfirmHead}>
                           <div className={ws.repoSwitchConfirmText}>
-                            {pendingSwitchRepo.canCloneRemote ? (
-                              <>
-                                <span className="mono">{pendingSwitchRepo.repo.slug}</span> is
-                                checked out on <strong>{pendingSwitchRepo.ownerNodeName}</strong>,
-                                not locally on <strong>{effectiveNode.name}</strong>.
-                              </>
-                            ) : (
-                              <>
-                                <span className="mono">{pendingSwitchRepo.repo.slug}</span> is only
-                                available on <strong>{pendingSwitchRepo.ownerNodeName}</strong>.
-                                Switch machine to attach it?
-                              </>
-                            )}
+                            {pendingSwitchRepo.canCloneRemote
+                              ? rich(
+                                  "composer.repoPicker.switchConfirm.cloneable",
+                                  {
+                                    slug: pendingSwitchRepo.repo.slug,
+                                    owner: pendingSwitchRepo.ownerNodeName,
+                                    machine: effectiveNode.name,
+                                  },
+                                  {
+                                    mono: (c) => <span className="mono">{c}</span>,
+                                    strong: (c) => <strong>{c}</strong>,
+                                  },
+                                )
+                              : rich(
+                                  "composer.repoPicker.switchConfirm.ownerOnly",
+                                  {
+                                    slug: pendingSwitchRepo.repo.slug,
+                                    owner: pendingSwitchRepo.ownerNodeName,
+                                  },
+                                  {
+                                    mono: (c) => <span className="mono">{c}</span>,
+                                    strong: (c) => <strong>{c}</strong>,
+                                  },
+                                )}
                           </div>
                           <button
                             type="button"
                             className={ws.repoSwitchConfirmClose}
-                            aria-label="Close"
+                            aria-label={t("common.actions.close")}
                             onClick={() => setPendingSwitchRepo(null)}
                           >
                             <X size={12} />
@@ -4645,7 +5104,9 @@ export function ChatComposer({
                               addInitialRepos([pendingSwitchRepo.repo.slug]);
                             }}
                           >
-                            Switch to {pendingSwitchRepo.ownerNodeName}
+                            {t("composer.machine.switchTo", {
+                              name: pendingSwitchRepo.ownerNodeName,
+                            })}
                           </button>
                           {(pendingSwitchRepo.canCloneRemote ||
                             effectiveNode.status === "online") && (
@@ -4661,7 +5122,9 @@ export function ChatComposer({
                                     setPendingSwitchRepo(null);
                                   }}
                                 >
-                                  Clone on {effectiveNode.name}
+                                  {t("composer.repoPicker.cloneOnMachine", {
+                                    name: effectiveNode.name,
+                                  })}
                                 </button>
                               )}
                               {effectiveNode.status === "online" && (
@@ -4671,7 +5134,7 @@ export function ChatComposer({
                                   style={{ padding: "4px 9px", fontSize: 11.5, flex: 1 }}
                                   onClick={() => openLinkRepoDialog(pendingSwitchRepo.repo)}
                                 >
-                                  Link local folder
+                                  {t("composer.repo.linkLocalFolder")}
                                 </button>
                               )}
                             </div>
@@ -4689,7 +5152,7 @@ export function ChatComposer({
                         style={{ color: "var(--text-secondary)", fontSize: 11.5 }}
                         onClick={() => setSelectedRepos([])}
                       >
-                        Reset to Auto (mount on demand)
+                        {t("composer.repoPicker.resetToAuto")}
                       </button>
                     )}
 
@@ -4706,8 +5169,8 @@ export function ChatComposer({
                         <FolderPlus size={12} />
                         <span>
                           {nodes.length >= 2 && effectiveNode
-                            ? `Add repository on ${effectiveNode.name}...`
-                            : "Add repository..."}
+                            ? t("composer.repoPicker.addOnMachine", { name: effectiveNode.name })
+                            : t("composer.repoPicker.addRepository")}
                         </span>
                       </span>
                     </button>
@@ -4716,26 +5179,133 @@ export function ChatComposer({
               </AdaptiveOverlay.Root>
             )}
 
-            {mode === "reply" && mountedRepos.length > 0 && (
+            {mode === "reply" && nodeMountedRepos.length > 0 && (
               <VaelSelect
                 variant="pill"
-                ariaLabel="Working Directory Scope"
+                ariaLabel={t("composer.cwd.aria")}
                 prefix={<FolderGit2 size={12} />}
-                value={cwdScope}
+                value={effectiveCwdScope}
                 onChange={setCwdScope}
                 options={[
                   {
                     value: ".",
-                    label: "Workspace root",
-                    description: "Cross-repo coordination root with projected skills",
+                    label: t("composer.cwd.workspaceRoot"),
+                    description: t("composer.cwd.workspaceRootDesc"),
                   },
-                  ...mountedRepos.map((m) => ({
+                  ...nodeMountedRepos.map((m) => ({
                     value: `repos/${m.mountSlug}`,
                     label: `repos/${m.mountSlug}`,
-                    description: `Native repo cwd on ${m.branchName}`,
+                    description: t("composer.cwd.repoDesc", { branch: m.branchName }),
                   })),
                 ]}
               />
+            )}
+
+            {/* Quiet Tertiary Device Trigger (multi-device only; subordinate to Model & Scope) */}
+            {showNodeCapsule && effectiveNode && (
+              <AdaptiveOverlay.Root open={nodePickerOpen} onOpenChange={setNodePickerOpen}>
+                <AdaptiveOverlay.Trigger
+                  className={styles.nodeCapsule}
+                  data-targeted={isExplicitlyTargeted ? "true" : "false"}
+                  data-offline={isTargetNodeOffline ? "true" : "false"}
+                  aria-label={t("composer.dispatch.chooseMachineAria")}
+                  title={effectiveNode.name}
+                >
+                  <span
+                    className={styles.machineDot}
+                    data-state={getMachineBeaconState(effectiveNode)}
+                  />
+                  <span className={styles.nodeCapsuleName}>{effectiveNode.name}</span>
+                  <ChevronDown size={10} className={styles.nodeCapsuleChevron} />
+                </AdaptiveOverlay.Trigger>
+                <AdaptiveOverlay.Content
+                  title={t("composer.dispatch.pickerTitle")}
+                  side="top"
+                  align="start"
+                  sideOffset={8}
+                  className={styles.dispatchPopup}
+                  initialFocus={skipTouchInitialFocus}
+                >
+                  <div className={styles.dispatchList}>
+                    {sortedNodesForPicker.map((node) => {
+                      const isSelected = node.id === effectiveNode.id;
+                      const isDefault = node.id === defaultOnlineNodeId;
+                      const localCount = getNodeLocalRepoCount(node.id, repos);
+                      const cachedNodeAgents = agentsByNode[node.id];
+                      const configuredCount = cachedNodeAgents
+                        ? cachedNodeAgents.filter((a) => a.configured && a.enabled).length
+                        : null;
+                      return (
+                        <button
+                          key={node.id}
+                          type="button"
+                          className={styles.dispatchOption}
+                          data-selected={isSelected ? "true" : "false"}
+                          data-offline={node.status === "offline" ? "true" : "false"}
+                          onClick={() => {
+                            handleSelectTargetNode(node.id);
+                            setNodePickerOpen(false);
+                          }}
+                        >
+                          <div className={styles.dispatchOptionTop}>
+                            <span className={styles.dispatchOptionIdentity}>
+                              <span
+                                className={styles.machineDot}
+                                data-state={getMachineBeaconState(node)}
+                              />
+                              <span className={styles.dispatchOptionName}>{node.name}</span>
+                            </span>
+                            <span className={styles.dispatchOptionRight}>
+                              {node.status === "offline" ? (
+                                <span className={styles.dispatchStatusMuted}>
+                                  {t("common.status.offline")}
+                                </span>
+                              ) : node.status === "draining" ? (
+                                <span className={styles.dispatchStatusWarn}>
+                                  {t("composer.machine.status.draining")}
+                                </span>
+                              ) : isDefault ? (
+                                <span className={styles.dispatchStatusMuted}>
+                                  {t("composer.branch.role.default")}
+                                </span>
+                              ) : null}
+                              {isSelected && <Check size={13} color="var(--accent-interactive)" />}
+                            </span>
+                          </div>
+                          <div className={styles.dispatchOptionMeta}>
+                            <span>{getMachineTopologyLabelLocalized(node, t)}</span>
+                            <span className="mono">
+                              {node.os} {node.arch}
+                            </span>
+                            <span>
+                              {localCount === 0
+                                ? t("composer.dispatch.noLocalRepos")
+                                : t("common.units.repos", { count: localCount })}
+                            </span>
+                            {configuredCount !== null && (
+                              <span>
+                                {t("composer.dispatch.providerCount", { count: configuredCount })}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className={styles.dispatchFooter}>
+                    <button
+                      type="button"
+                      className={styles.dispatchManageBtn}
+                      onClick={() => {
+                        setNodePickerOpen(false);
+                        openSettings("nodes");
+                      }}
+                    >
+                      {t("composer.dispatch.manageMachines")}
+                    </button>
+                  </div>
+                </AdaptiveOverlay.Content>
+              </AdaptiveOverlay.Root>
             )}
 
             <input
@@ -4755,8 +5325,8 @@ export function ChatComposer({
               type="button"
               className={attStyles.attachTriggerBtn}
               data-has-attachments={attachments.length > 0 ? "true" : undefined}
-              aria-label="Attach images or files"
-              title="Attach images or files (or paste / drop)"
+              aria-label={t("composer.attach.aria")}
+              title={t("composer.attach.title")}
               disabled={submitting || busy}
               onClick={() => fileInputRef.current?.click()}
             >
@@ -4780,8 +5350,8 @@ export function ChatComposer({
                       <button
                         type="button"
                         className={styles.stopIconBtn}
-                        aria-label="Stop current run"
-                        title="Stop current run"
+                        aria-label={t("composer.actions.stopRunAria")}
+                        title={t("composer.actions.stopRunAria")}
                         disabled={stoppingRun}
                         onClick={async () => {
                           if (!activeRunId) return;
@@ -4801,7 +5371,7 @@ export function ChatComposer({
                           aria-hidden="true"
                         />
                         <span className={styles.stopLiveLabel}>
-                          {stoppingRun ? "Stopping…" : "Stop"}
+                          {stoppingRun ? t("composer.actions.stopping") : t("common.actions.stop")}
                         </span>
                       </button>
                       <span className={styles.composerActionsDivider} aria-hidden="true" />
@@ -4810,20 +5380,22 @@ export function ChatComposer({
                   <button
                     type="button"
                     className={styles.steerBtn}
-                    aria-label="Steer current run immediately"
-                    title={`Redirect current turn now (${shortcutLabels.steerTitle})`}
+                    aria-label={t("composer.actions.steerAria")}
+                    title={t("composer.actions.steerTitle", {
+                      shortcut: shortcutLabels.steerTitle,
+                    })}
                     disabled={!canQueueOrSteer}
                     onClick={() => void submitMessage("steer", "pointer")}
                   >
                     <CornerDownRight size={13} strokeWidth={2.15} aria-hidden="true" />
-                    <span>Steer</span>
+                    <span>{t("composer.actions.steer")}</span>
                     <span className={styles.actionKbd}>{shortcutLabels.steerKey}</span>
                   </button>
                   <button
                     type="button"
                     className={styles.sendBtn}
-                    aria-label="Queue follow-up message"
-                    title={`Send automatically when the current turn finishes (${shortcutLabels.sendTitle})`}
+                    aria-label={t("composer.actions.queueAria")}
+                    title={t("composer.actions.queueTitle", { shortcut: shortcutLabels.sendTitle })}
                     disabled={!canQueueOrSteer}
                     onClick={() => void submitMessage("queue", "pointer")}
                   >
@@ -4833,43 +5405,64 @@ export function ChatComposer({
                       className={styles.sendGlyph}
                       aria-hidden="true"
                     />
-                    <span className={styles.sendBtnLabel}>Queue</span>
+                    <span className={styles.sendBtnLabel}>{t("composer.actions.queue")}</span>
                     <span className={styles.actionKbd}>{shortcutLabels.sendKey}</span>
                   </button>
                 </m.div>
               ) : activeRunId && onCancelRun ? (
-                <m.button
+                <m.div
                   key="actions-stop"
-                  type="button"
-                  className={styles.stopBtn}
                   initial={{ opacity: 0, scale: 0.94 }}
                   animate={{ opacity: 1, scale: 1 }}
                   exit={{ opacity: 0, scale: 0.94 }}
                   transition={VAEL_SPRING_SNAPPY}
-                  aria-label={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
-                  title={isOptimisticActiveRun ? "Sending message" : "Stop current run"}
-                  disabled={stoppingRun || isOptimisticActiveRun}
-                  onClick={async () => {
-                    if (isOptimisticActiveRun) return;
-                    setStoppingRun(true);
-                    try {
-                      await onCancelRun(activeRunId);
-                    } finally {
-                      setStoppingRun(false);
-                    }
-                  }}
+                  style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
                 >
-                  <Square
-                    size={10}
-                    fill="currentColor"
-                    strokeWidth={1.5}
-                    className={styles.stopGlyph}
-                    aria-hidden="true"
-                  />
-                  <span className={styles.sendBtnLabel}>
-                    {isOptimisticActiveRun ? "Sending…" : stoppingRun ? "Stopping…" : "Stop"}
-                  </span>
-                </m.button>
+                  {isLiveRemoteRun && supportsQueueAndSteer && !isCompact && (
+                    <span className={styles.liveFollowUpHint}>
+                      {t("composer.actions.typeToQueueOrSteer")}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className={styles.stopBtn}
+                    aria-label={
+                      isOptimisticActiveRun
+                        ? t("composer.actions.sendingMessageAria")
+                        : t("composer.actions.stopRunAria")
+                    }
+                    title={
+                      isOptimisticActiveRun
+                        ? t("composer.actions.sendingMessageAria")
+                        : t("composer.actions.stopRunAria")
+                    }
+                    disabled={stoppingRun || isOptimisticActiveRun}
+                    onClick={async () => {
+                      if (isOptimisticActiveRun) return;
+                      setStoppingRun(true);
+                      try {
+                        await onCancelRun(activeRunId);
+                      } finally {
+                        setStoppingRun(false);
+                      }
+                    }}
+                  >
+                    <Square
+                      size={10}
+                      fill="currentColor"
+                      strokeWidth={1.5}
+                      className={styles.stopGlyph}
+                      aria-hidden="true"
+                    />
+                    <span className={styles.sendBtnLabel}>
+                      {isOptimisticActiveRun
+                        ? t("composer.actions.sending")
+                        : stoppingRun
+                          ? t("composer.actions.stopping")
+                          : t("common.actions.stop")}
+                    </span>
+                  </button>
+                </m.div>
               ) : (
                 <m.button
                   key="actions-send"
@@ -4879,8 +5472,18 @@ export function ChatComposer({
                   animate={{ opacity: 1, scale: 1 }}
                   exit={{ opacity: 0, scale: 0.94 }}
                   transition={VAEL_SPRING_SNAPPY}
-                  aria-label={mode === "draft" ? "Start task" : "Send message"}
-                  title={`${mode === "draft" ? "Start task" : "Send message"} (${shortcutLabels.sendTitle})`}
+                  aria-label={
+                    mode === "draft"
+                      ? t("composer.actions.startTask")
+                      : t("composer.actions.sendMessage")
+                  }
+                  title={
+                    mode === "draft"
+                      ? t("composer.actions.startTaskTitle", { shortcut: shortcutLabels.sendTitle })
+                      : t("composer.actions.sendMessageTitle", {
+                          shortcut: shortcutLabels.sendTitle,
+                        })
+                  }
                   disabled={!canSend}
                   onClick={() => void submitMessage("default", "pointer")}
                 >
@@ -4891,7 +5494,11 @@ export function ChatComposer({
                     aria-hidden="true"
                   />
                   <span className={styles.sendBtnLabel}>
-                    {submitting ? "Sending..." : mode === "draft" ? "Start" : "Send"}
+                    {submitting
+                      ? t("composer.actions.sending")
+                      : mode === "draft"
+                        ? t("common.actions.start")
+                        : t("common.actions.send")}
                   </span>
                   {!submitting && (
                     <span className={styles.actionKbd}>{shortcutLabels.sendKey}</span>

@@ -1,4 +1,5 @@
 import { Dialog as BaseDialog } from "@base-ui/react/dialog";
+import { useT } from "@vael/i18n/react";
 import { X } from "lucide-react";
 import type { ReactNode } from "react";
 import styles from "./dialog.module.css";
@@ -28,8 +29,10 @@ export function Dialog({
   children,
   footer,
   maxWidth,
-  closeLabel = "Close dialog",
+  closeLabel,
 }: DialogProps) {
+  const { t } = useT();
+  const effectiveCloseLabel = closeLabel ?? t("common.dialog.closeAria");
   return (
     <BaseDialog.Root open={open} onOpenChange={onOpenChange}>
       <BaseDialog.Portal>
@@ -40,7 +43,7 @@ export function Dialog({
               {eyebrow && <div className={styles.eyebrow}>{eyebrow}</div>}
               <BaseDialog.Title className={styles.title}>{title}</BaseDialog.Title>
             </div>
-            <BaseDialog.Close className={styles.closeBtn} aria-label={closeLabel}>
+            <BaseDialog.Close className={styles.closeBtn} aria-label={effectiveCloseLabel}>
               <X size={14} />
             </BaseDialog.Close>
           </div>

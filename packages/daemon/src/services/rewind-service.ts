@@ -126,55 +126,89 @@ export class RewindService extends ControlPlaneService {
       .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
       .all();
 
+    // Load the latest checkpoint for this task so unchanged mounts can reuse their previous
+    // snapshot commit & ref idempotently instead of creating duplicate Git refs every turn.
+    const latestCkptRow = this.ctx.db
+      .select()
+      .from(runCheckpoints)
+      .where(eq(runCheckpoints.taskId, taskId))
+      .orderBy(desc(runCheckpoints.createdAt), desc(runCheckpoints.id))
+      .get();
+    const prevByMountId = new Map<string, RunCheckpointRepoSnapshot>();
+    if (latestCkptRow) {
+      for (const snap of this.mapCheckpointRow(latestCkptRow).repos) {
+        if (!snap.skippedReason && snap.treeSha && snap.snapshotCommitSha && snap.refName) {
+          prevByMountId.set(snap.mountId, snap);
+        }
+      }
+    }
+
     const byNode = new Map<string, NodeCheckpointMountSpec[]>();
     for (const m of mounted) {
       const list = byNode.get(m.nodeId) ?? [];
+      const prev = prevByMountId.get(m.id);
       list.push({
         mountId: m.id,
         mountSlug: m.mountSlug,
         nodeId: m.nodeId,
         worktreePath: m.worktreePath,
         branchName: m.branchName,
+        ...(prev?.treeSha && prev.snapshotCommitSha && prev.refName
+          ? {
+              previousSnapshot: {
+                headSha: prev.headSha,
+                treeSha: prev.treeSha,
+                snapshotCommitSha: prev.snapshotCommitSha,
+                refName: prev.refName,
+                ...(prev.submodules && prev.submodules.length > 0
+                  ? { submodules: prev.submodules }
+                  : {}),
+              },
+            }
+          : {}),
       });
       byNode.set(m.nodeId, list);
     }
 
-    const snapshots: RunCheckpointRepoSnapshot[] = [];
-    for (const [nodeId, mounts] of byNode.entries()) {
-      if (options?.shouldPersist && !options.shouldPersist()) {
-        return {
-          id: checkpointId,
-          taskId,
-          runId,
-          kind,
-          repos: snapshots,
-          createdAt: Date.now(),
-        };
-      }
-      const exec = this.ctx.executors.get(nodeId);
-      const supportsCheckpoints =
-        Boolean(exec?.captureCheckpoint) &&
-        this.services.nodes.hasNodeCapability(nodeId, "checkpoints.rewind.v1");
-      if (exec?.captureCheckpoint && supportsCheckpoints) {
-        const res = await exec.captureCheckpoint({ taskId, checkpointId, mounts });
-        snapshots.push(...res.repos);
-      } else {
-        for (const m of mounts) {
-          snapshots.push({
-            mountId: m.mountId,
-            mountSlug: m.mountSlug,
-            nodeId: m.nodeId,
-            worktreePath: m.worktreePath,
-            branchName: m.branchName,
-            headSha: null,
-            treeSha: null,
-            snapshotCommitSha: null,
-            refName: null,
-            skippedReason: exec ? "unsupported_node" : "node_offline",
-          });
-        }
-      }
+    if (options?.shouldPersist && !options.shouldPersist()) {
+      return {
+        id: checkpointId,
+        taskId,
+        runId,
+        kind,
+        repos: [],
+        createdAt: Date.now(),
+      };
     }
+
+    const perNodeSnapshots = await Promise.all(
+      [...byNode.entries()].map(async ([nodeId, mounts]): Promise<RunCheckpointRepoSnapshot[]> => {
+        if (options?.shouldPersist && !options.shouldPersist()) {
+          return [];
+        }
+        const exec = this.ctx.executors.get(nodeId);
+        const supportsCheckpoints =
+          Boolean(exec?.captureCheckpoint) &&
+          this.services.nodes.hasNodeCapability(nodeId, "checkpoints.rewind.v1");
+        if (exec?.captureCheckpoint && supportsCheckpoints) {
+          const res = await exec.captureCheckpoint({ taskId, checkpointId, mounts });
+          return res.repos;
+        }
+        return mounts.map((m) => ({
+          mountId: m.mountId,
+          mountSlug: m.mountSlug,
+          nodeId: m.nodeId,
+          worktreePath: m.worktreePath,
+          branchName: m.branchName,
+          headSha: null,
+          treeSha: null,
+          snapshotCommitSha: null,
+          refName: null,
+          skippedReason: exec ? "unsupported_node" : "node_offline",
+        }));
+      }),
+    );
+    const snapshots = perNodeSnapshots.flat();
 
     this.services.tasks.recordMountHeadShas(
       snapshots.map((s) => ({ mountId: s.mountId, headSha: s.headSha })),
@@ -206,8 +240,10 @@ export class RewindService extends ControlPlaneService {
   }
 
   /**
-   * Returns true only when every superseded run never reached provider dispatch, guaranteeing
-   * that the existing warm ACP session on the node is completely untouched and safe to reuse.
+   * Returns true only when every superseded run never started executing a prompt turn on the
+   * provider, guaranteeing that the existing warm ACP session on the node is completely untouched
+   * and safe to reuse (e.g. cancelled before dispatch/start, or failed during ACP option validation
+   * before `session/prompt`).
    */
   private areSupersededRunsUndispatched(
     syncedUntilSeq: number,
@@ -216,7 +252,7 @@ export class RewindService extends ControlPlaneService {
     if (supersededRuns.length === 0) return false;
     const transcriptMap = this.ctx.getRunTranscriptJsonMap(supersededRuns);
     for (const r of supersededRuns) {
-      if (r.dispatchedAt !== null) return false;
+      if (r.startedAt !== null) return false;
       if (r.lastNodeEventSeq > 0) return false;
       if (r.status !== "cancelled" && r.status !== "failed") return false;
       if (r.providerCursorBefore) return false;
@@ -732,6 +768,7 @@ export class RewindService extends ControlPlaneService {
         cwdScope: effectiveCwdScope,
         prompt: input.prompt,
         attachmentIds: input.attachmentIds,
+        references: input.references,
         permissionMode: effectivePermissionMode,
         readOnly: target.readOnly === 1,
         providerOptions: effectiveProviderOptions,
@@ -757,6 +794,11 @@ export class RewindService extends ControlPlaneService {
             .update(taskRewinds)
             .set({ replacementRunId })
             .where(eq(taskRewinds.id, rewindId))
+            .run();
+          this.ctx.db
+            .update(tasks)
+            .set({ titleOriginLocked: 0 })
+            .where(eq(tasks.id, task.id))
             .run();
 
           if (!target.parentRunId) {
@@ -1040,6 +1082,11 @@ export class RewindService extends ControlPlaneService {
           .update(taskRewinds)
           .set({ undoneAt: now })
           .where(eq(taskRewinds.id, rewindId))
+          .run();
+        this.ctx.db
+          .update(tasks)
+          .set({ titleOriginLocked: 0 })
+          .where(eq(tasks.id, row.taskId))
           .run();
 
         this.ctx.insertEventInTx({

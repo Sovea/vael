@@ -1,7 +1,11 @@
+import { useT } from "@vael/i18n/react";
 import type { TaskAttentionTone } from "@vael/shared";
 import { ArrowLeft, PanelLeft } from "lucide-react";
 import { useEffect, useMemo } from "react";
-import { SETTINGS_NAV_BY_ID, SETTINGS_NAV_ITEMS } from "../lib/settings-directory.js";
+import {
+  getLocalizedSettingsNavById,
+  getLocalizedSettingsNavItems,
+} from "../lib/settings-directory.js";
 import { useVaelStore } from "../store/vael-store.js";
 import layout from "../styles/layout.module.css";
 import styles from "../styles/settings-shell.module.css";
@@ -30,6 +34,7 @@ export function SettingsView({
   sidebarAlertTone?: TaskAttentionTone | null;
   onToggleSidebar?: () => void;
 }) {
+  const { t } = useT();
   const settingsTab = useVaelStore((s) => s.settingsTab);
   const openSettings = useVaelStore((s) => s.openSettings);
   const setNav = useVaelStore((s) => s.setNav);
@@ -57,7 +62,9 @@ export function SettingsView({
     }
   }, [onlineNodeIdsKey, loadAgentsForNode]);
 
-  const activeNav = SETTINGS_NAV_BY_ID[settingsTab];
+  const settingsNavItems = useMemo(() => getLocalizedSettingsNavItems(t), [t]);
+  const settingsNavById = useMemo(() => getLocalizedSettingsNavById(t), [t]);
+  const activeNav = settingsNavById[settingsTab];
   const showDesktopBar = sidebarCollapsed;
 
   return (
@@ -72,8 +79,8 @@ export function SettingsView({
             <button
               type="button"
               className={layout.sidebarToggleBtn}
-              title="Show settings menu (⌘B)"
-              aria-label="Show settings menu"
+              title={t("settings.sidebar.showMenuTitle")}
+              aria-label={t("settings.sidebar.showMenu")}
               onClick={onToggleSidebar}
             >
               <PanelLeft size={15} />
@@ -91,7 +98,7 @@ export function SettingsView({
             className={`${ui.btn} ${ui.btnGhost}`}
             onClick={() => setNav("tasks")}
           >
-            <ArrowLeft size={14} /> Tasks
+            <ArrowLeft size={14} /> {t("settings.sidebar.backToTasks")}
           </button>
           <span className={styles.stageBarCrumb}>{activeNav.label}</span>
         </div>
@@ -105,8 +112,8 @@ export function SettingsView({
       )}
 
       {/* Mobile quick category strip */}
-      <nav className={styles.mobileStrip} aria-label="Settings sections">
-        {SETTINGS_NAV_ITEMS.map((item) => {
+      <nav className={styles.mobileStrip} aria-label={t("settings.sidebar.sectionsAria")}>
+        {settingsNavItems.map((item) => {
           const active = settingsTab === item.id;
           const hasAlert =
             (item.id === "bots" && botRequests > 0) ||

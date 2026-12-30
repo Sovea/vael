@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import { BRAND, defaultHubUrl } from "@vael/shared";
 import { Check, ChevronRight, Copy, Eye, EyeOff, Loader2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -8,6 +9,7 @@ import ui from "../styles/ui.module.css";
 import { ThemeMenuTrigger, VaelBrandMark } from "./ThemeControls.js";
 
 export function HubAuthGate() {
+  const { t, rich } = useT();
   const hubAuthStatus = useVaelStore((s) => s.hubAuthStatus);
   const theme = useVaelStore((s) => s.theme);
   const themePreference = useVaelStore((s) => s.themePreference);
@@ -46,7 +48,7 @@ export function HubAuthGate() {
     if (res.ok) {
       setVerified(true);
     } else {
-      setError(res.error ?? "Token rejected by hub.");
+      setError(res.error ?? t("fleet.authGate.tokenRejected"));
     }
     setSubmitting(false);
   }
@@ -62,6 +64,9 @@ export function HubAuthGate() {
   }
 
   const tone = verified ? "verified" : isMismatch ? "mismatch" : "required";
+  const inlineCodeTags = {
+    code: (children: React.ReactNode) => <span className={styles.inlineCode}>{children}</span>,
+  };
 
   return (
     <div className={styles.page}>
@@ -94,18 +99,16 @@ export function HubAuthGate() {
                 <span>{origin}</span>
               </div>
               <h1 className={styles.title}>
-                {isMismatch ? "Saved token rejected" : "Connect to remote hub"}
+                {isMismatch ? t("fleet.authGate.titleMismatch") : t("fleet.authGate.titleRequired")}
               </h1>
               <p className={styles.lead}>
-                {isMismatch
-                  ? `The token stored in this browser does not match this ${BRAND.name} hub. Paste the current bearer token from the server to reconnect.`
-                  : "This hub is bound to a non-loopback address and requires a bearer token. The token stays in this browser only and is never placed in URLs."}
+                {isMismatch ? t("fleet.authGate.leadMismatch") : t("fleet.authGate.leadRequired")}
               </p>
             </div>
 
             <form className={styles.form} onSubmit={handleSubmit}>
               <label htmlFor="vael-hub-token-input" className={styles.fieldLabel}>
-                Bearer token
+                {t("fleet.authGate.bearerTokenLabel")}
               </label>
               <div className={styles.inputWrap}>
                 <input
@@ -131,7 +134,9 @@ export function HubAuthGate() {
                 <button
                   type="button"
                   className={styles.revealBtn}
-                  aria-label={revealed ? "Hide token" : "Show token"}
+                  aria-label={
+                    revealed ? t("fleet.authGate.hideToken") : t("fleet.authGate.showToken")
+                  }
                   onClick={() => setRevealed((v) => !v)}
                 >
                   {revealed ? <EyeOff size={14} /> : <Eye size={14} />}
@@ -153,14 +158,15 @@ export function HubAuthGate() {
                 >
                   {verified ? (
                     <>
-                      <Check size={14} /> Connected
+                      <Check size={14} /> {t("fleet.authGate.connected")}
                     </>
                   ) : submitting ? (
                     <>
-                      <Loader2 size={14} className={styles.spinIcon} /> Verifying...
+                      <Loader2 size={14} className={styles.spinIcon} />{" "}
+                      {t("fleet.authGate.verifying")}
                     </>
                   ) : (
-                    "Verify and connect"
+                    t("fleet.authGate.verifyAndConnect")
                   )}
                 </button>
 
@@ -173,7 +179,7 @@ export function HubAuthGate() {
                       setError(null);
                     }}
                   >
-                    Clear saved token
+                    {t("fleet.authGate.clearSavedToken")}
                   </button>
                 )}
               </div>
@@ -181,10 +187,9 @@ export function HubAuthGate() {
           </section>
 
           <section className={styles.guide}>
-            <h2 className={styles.guideTitle}>Where to find the token</h2>
+            <h2 className={styles.guideTitle}>{t("fleet.authGate.guideTitle")}</h2>
             <p className={styles.guideText}>
-              On the machine running <span className={styles.inlineCode}>{BRAND.daemonBin}</span>,
-              read the generated token file or run the CLI helper:
+              {rich("fleet.authGate.guideText", undefined, inlineCodeTags)}
             </p>
             <div className={styles.cmdRow}>
               <pre className={styles.cmdCode}>{catCmd}</pre>
@@ -194,7 +199,7 @@ export function HubAuthGate() {
                 onClick={() => void copyCommand("cat", catCmd)}
               >
                 {copiedCmd === "cat" ? <Check size={13} /> : <Copy size={13} />}
-                {copiedCmd === "cat" ? "Copied" : "Copy"}
+                {copiedCmd === "cat" ? t("common.actions.copied") : t("common.actions.copy")}
               </button>
             </div>
             <div className={styles.cmdRow}>
@@ -205,38 +210,28 @@ export function HubAuthGate() {
                 onClick={() => void copyCommand("cli", cliCmd)}
               >
                 {copiedCmd === "cli" ? <Check size={13} /> : <Copy size={13} />}
-                {copiedCmd === "cli" ? "Copied" : "Copy"}
+                {copiedCmd === "cli" ? t("common.actions.copied") : t("common.actions.copy")}
               </button>
             </div>
             <p className={styles.guideText}>
-              You can also check the <span className={styles.inlineCode}>{BRAND.daemonBin}</span>{" "}
-              startup log for{" "}
-              <span className={styles.inlineCode}>[{BRAND.daemonBin} security]</span>.
+              {rich("fleet.authGate.guideLogHint", undefined, inlineCodeTags)}
             </p>
 
             <details className={styles.disclosure}>
               <summary className={styles.disclosureSummary}>
                 <ChevronRight size={14} className={styles.disclosureChevron} aria-hidden="true" />
-                <span>
-                  Started with {BRAND.envPrefix}AUTH_TOKEN, --token, or a custom data directory?
-                </span>
+                <span>{t("fleet.authGate.disclosureSummary", { envPrefix: BRAND.envPrefix })}</span>
               </summary>
               <div className={styles.disclosureBody}>
                 <span>
-                  When <span className={styles.inlineCode}>{BRAND.envPrefix}AUTH_TOKEN</span> or{" "}
-                  <span className={styles.inlineCode}>--token</span> was passed on startup, paste
-                  that exact value above.
+                  {rich(
+                    "fleet.authGate.disclosureAuthToken",
+                    { envPrefix: BRAND.envPrefix },
+                    inlineCodeTags,
+                  )}
                 </span>
-                <span>
-                  If you used <span className={styles.inlineCode}>--data-dir &lt;path&gt;</span>,
-                  the generated file is stored at{" "}
-                  <span className={styles.inlineCode}>&lt;path&gt;/auth.token</span>.
-                </span>
-                <span>
-                  Once signed in, pair remote execution machines directly from{" "}
-                  <span className={styles.inlineCode}>Settings → Machines</span> using a one-time
-                  pairing code (no hub master token needed).
-                </span>
+                <span>{rich("fleet.authGate.disclosureDataDir", undefined, inlineCodeTags)}</span>
+                <span>{rich("fleet.authGate.disclosurePairing", undefined, inlineCodeTags)}</span>
               </div>
             </details>
           </section>

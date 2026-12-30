@@ -1,5 +1,6 @@
 import type {
   CounselRecord,
+  PendingElicitationRequest,
   PendingPermissionRequest,
   ReviewRecord,
   RunRecord,
@@ -9,6 +10,7 @@ import { isSideRunTrigger } from "./domain.js";
 
 export type TaskAttentionKind =
   | "permission"
+  | "elicitation"
   | "decision"
   | "stagnation"
   | "failed"
@@ -26,9 +28,14 @@ export type TaskAttentionTier = "blocked" | "results";
 export type TaskAttentionTone = "approval" | "decision" | "failed" | "active";
 
 export interface TaskAttentionAnchor {
-  kind: "permission" | "decision" | "review" | "counsel" | "run";
+  kind: "permission" | "elicitation" | "decision" | "review" | "counsel" | "run";
   id: string;
   runId?: string | null;
+}
+
+export interface TaskAttentionI18nMeta {
+  readonly key: string;
+  readonly params?: Readonly<Record<string, string | number>>;
 }
 
 export interface TaskAttentionReason {
@@ -39,8 +46,12 @@ export interface TaskAttentionReason {
   explicit: boolean;
   /** Concise single-line "Why now" explanation for sidebar rows, focus bar, and triage view. */
   whyNow: string | null;
+  /** Optional structured i18n payload for rendering `whyNow` in the active UI locale. */
+  whyNowI18n?: TaskAttentionI18nMeta | null;
   /** Secondary context detail line for the triage overview. */
   detail: string | null;
+  /** Optional structured i18n payload for rendering `detail` in the active UI locale. */
+  detailI18n?: TaskAttentionI18nMeta | null;
   /** Target element inside TaskDetailView for smooth jump-and-highlight focus. */
   anchor: TaskAttentionAnchor | null;
 }
@@ -81,8 +92,21 @@ export const TASK_ATTENTION_META: Readonly<Record<TaskAttentionKind, TaskAttenti
     reviewActionLabel: "Review approval",
     formatPhase: (count) => (count > 1 ? `${count} approvals` : "Needs approval"),
   },
-  decision: {
+  elicitation: {
     priority: 1,
+    tier: "blocked",
+    tone: "decision",
+    countsForBadge: true,
+    shortLabel: "Input",
+    cssColorVar: "var(--status-decision)",
+    cssBgVar: "var(--status-decision-bg)",
+    paletteHint: "needs input",
+    singleBannerTitle: "Input needed",
+    reviewActionLabel: "Answer question",
+    formatPhase: (count) => (count > 1 ? `${count} questions` : "Needs input"),
+  },
+  decision: {
+    priority: 2,
     tier: "blocked",
     tone: "decision",
     countsForBadge: true,
@@ -96,7 +120,7 @@ export const TASK_ATTENTION_META: Readonly<Record<TaskAttentionKind, TaskAttenti
       count > 1 ? `${count} decisions` : explicit ? "1 decision" : "Needs decision",
   },
   stagnation: {
-    priority: 2,
+    priority: 3,
     tier: "blocked",
     tone: "failed",
     countsForBadge: false,
@@ -109,7 +133,7 @@ export const TASK_ATTENTION_META: Readonly<Record<TaskAttentionKind, TaskAttenti
     formatPhase: (count) => `Stagnated (${count} fails)`,
   },
   failed: {
-    priority: 3,
+    priority: 4,
     tier: "blocked",
     tone: "failed",
     countsForBadge: false,
@@ -122,7 +146,7 @@ export const TASK_ATTENTION_META: Readonly<Record<TaskAttentionKind, TaskAttenti
     formatPhase: () => "Failed",
   },
   review_blocking: {
-    priority: 4,
+    priority: 5,
     tier: "results",
     tone: "failed",
     countsForBadge: false,
@@ -135,7 +159,7 @@ export const TASK_ATTENTION_META: Readonly<Record<TaskAttentionKind, TaskAttenti
     formatPhase: (count) => (count > 1 ? `${count} blocking reviews` : "Blocking review"),
   },
   counsel_ready: {
-    priority: 5,
+    priority: 6,
     tier: "results",
     tone: "active",
     countsForBadge: false,
@@ -148,7 +172,7 @@ export const TASK_ATTENTION_META: Readonly<Record<TaskAttentionKind, TaskAttenti
     formatPhase: (count) => (count > 1 ? `${count} counsels ready` : "Counsel ready"),
   },
   review_issues: {
-    priority: 6,
+    priority: 7,
     tier: "results",
     tone: "approval",
     countsForBadge: false,
@@ -170,6 +194,7 @@ export interface TaskAttentionSummary {
   tier: TaskAttentionTier | null;
   totalCount: number;
   permissionCount: number;
+  elicitationCount: number;
   decisionCount: number;
   /** Active attention reasons ordered from highest urgency to lowest. */
   reasons: TaskAttentionReason[];
@@ -182,6 +207,7 @@ export interface TaskAttentionSummary {
 export type TaskAttentionInput = Pick<TaskDetail, "status"> & {
   decisions?: TaskDetail["decisions"];
   pendingPermissions?: TaskDetail["pendingPermissions"];
+  pendingElicitations?: TaskDetail["pendingElicitations"];
   reviews?: TaskDetail["reviews"];
   counsels?: TaskDetail["counsels"];
   runs?: TaskDetail["runs"];
@@ -289,6 +315,7 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
       tier: null,
       totalCount: 0,
       permissionCount: 0,
+      elicitationCount: 0,
       decisionCount: 0,
       reasons: [],
       primaryKind: null,
@@ -298,6 +325,8 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
 
   const pendingPerms = task.pendingPermissions ?? [];
   const permissionCount = pendingPerms.length;
+  const pendingElicitations = task.pendingElicitations ?? [];
+  const elicitationCount = pendingElicitations.length;
   const pendingDecisions = (task.decisions ?? []).filter((d) => d.status === "pending");
   const pendingDecisionRows = pendingDecisions.length;
   const decisionCount =
@@ -313,28 +342,66 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
   if (permissionCount > 0) {
     const first = pendingPerms[0];
     const cmdHint = first ? extractPermissionCommandHint(first) : null;
-    const toolLabel = clipLine(first?.toolTitle, 64) ?? "Tool approval";
+    const rawToolTitle = clipLine(first?.toolTitle, 64);
+    const toolLabel = rawToolTitle ?? "Tool approval";
     reasons.push({
       kind: "permission",
       tier: "blocked",
       count: permissionCount,
       explicit: true,
       whyNow: cmdHint ? `${toolLabel}: ${cmdHint}` : toolLabel,
+      whyNowI18n: rawToolTitle
+        ? null
+        : cmdHint
+          ? null
+          : { key: "tasks.attention.permission.toolFallback" },
       detail: cmdHint
         ? `${toolLabel} is waiting on live approval`
         : "Live agent run waiting on approval",
+      detailI18n: cmdHint
+        ? { key: "tasks.attention.permission.detailWithTool", params: { tool: toolLabel } }
+        : { key: "tasks.attention.permission.detailDefault" },
       anchor: first ? { kind: "permission", id: first.requestId, runId: first.runId } : null,
+    });
+  }
+
+  if (elicitationCount > 0) {
+    const first: PendingElicitationRequest | undefined = pendingElicitations[0];
+    const headline =
+      clipLine(first?.title, 110) ??
+      firstMeaningfulLine(first?.message, 110) ??
+      clipLine(first?.fields[0]?.title, 110);
+    const detail =
+      first?.title && first.message
+        ? firstMeaningfulLine(first.message, 140)
+        : first?.description
+          ? firstMeaningfulLine(first.description, 140)
+          : first?.fields[0]?.title && first.fields[0].title !== headline
+            ? clipLine(first.fields[0].title, 140)
+            : null;
+    reasons.push({
+      kind: "elicitation",
+      tier: "blocked",
+      count: elicitationCount,
+      explicit: true,
+      whyNow: headline ?? "Waiting for your input",
+      whyNowI18n: headline ? null : { key: "tasks.attention.elicitation.whyNowFallback" },
+      detail: detail ?? "Live agent run waiting for your answer",
+      detailI18n: detail ? null : { key: "tasks.attention.elicitation.detailDefault" },
+      anchor: first ? { kind: "elicitation", id: first.requestId, runId: first.runId } : null,
     });
   }
 
   if (decisionCount > 0) {
     const first = pendingDecisions[0];
+    const decisionTitle = clipLine(first?.title, 110);
     reasons.push({
       kind: "decision",
       tier: "blocked",
       count: decisionCount,
       explicit: pendingDecisionRows > 0,
-      whyNow: clipLine(first?.title, 110) ?? "Waiting for your decision",
+      whyNow: decisionTitle ?? "Waiting for your decision",
+      whyNowI18n: decisionTitle ? null : { key: "tasks.attention.decision.whyNowFallback" },
       detail: firstMeaningfulLine(first?.contextMd, 140),
       anchor: first ? { kind: "decision", id: first.id, runId: first.runId } : null,
     });
@@ -354,7 +421,9 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
         count: streak,
         explicit: true,
         whyNow: `${streak} consecutive failed runs`,
+        whyNowI18n: { key: "tasks.attention.stagnation.whyNow", params: { count: streak } },
         detail: errSummary ?? "Repeated failures without recovery",
+        detailI18n: errSummary ? null : { key: "tasks.attention.stagnation.detailFallback" },
         anchor: failedRun ? { kind: "run", id: failedRun.id, runId: failedRun.id } : null,
       });
     } else {
@@ -364,7 +433,14 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
         count: 1,
         explicit: Boolean(failedRun),
         whyNow: errSummary ?? "Latest run failed",
+        whyNowI18n: errSummary ? null : { key: "tasks.attention.failed.whyNowFallback" },
         detail: failedRun?.interruptedReason ? `Interrupted: ${failedRun.interruptedReason}` : null,
+        detailI18n: failedRun?.interruptedReason
+          ? {
+              key: "tasks.attention.failed.interruptedDetail",
+              params: { reason: failedRun.interruptedReason },
+            }
+          : null,
         anchor: failedRun ? { kind: "run", id: failedRun.id, runId: failedRun.id } : null,
       });
     }
@@ -382,6 +458,9 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
       count: blockingReviews.length,
       explicit: true,
       whyNow: first ? `${first.mountSlug} · blocking findings` : "Blocking review findings",
+      whyNowI18n: first
+        ? { key: "tasks.attention.reviewBlocking.whyNow", params: { mountSlug: first.mountSlug } }
+        : { key: "tasks.attention.reviewBlocking.whyNowFallback" },
       detail: firstMeaningfulLine(first?.findings, 140),
       anchor: first ? { kind: "review", id: first.id, runId: first.runId } : null,
     });
@@ -400,6 +479,7 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
         answeredCount > 0
           ? `${answeredCount} adviser${answeredCount === 1 ? "" : "s"} replied`
           : "Counsel answers ready",
+      whyNowI18n: { key: "tasks.attention.counselReady.whyNow", params: { count: answeredCount } },
       detail: clipLine(first?.question, 140),
       anchor: first ? { kind: "counsel", id: first.id, runId: first.targetRunId } : null,
     });
@@ -413,6 +493,9 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
       count: issueReviews.length,
       explicit: true,
       whyNow: first ? `${first.mountSlug} · review notes` : "Review notes ready",
+      whyNowI18n: first
+        ? { key: "tasks.attention.reviewIssues.whyNow", params: { mountSlug: first.mountSlug } }
+        : { key: "tasks.attention.reviewIssues.whyNowFallback" },
       detail: firstMeaningfulLine(first?.findings, 140),
       anchor: first ? { kind: "review", id: first.id, runId: first.runId } : null,
     });
@@ -433,6 +516,7 @@ export function deriveTaskAttention(task: TaskAttentionInput): TaskAttentionSumm
     tier: primaryReason?.tier ?? null,
     totalCount,
     permissionCount,
+    elicitationCount,
     decisionCount,
     reasons,
     primaryKind,
@@ -518,7 +602,10 @@ export function countAttentionBadge(tasks: readonly TaskAttentionInput[]): numbe
   for (const task of tasks) {
     const attention = deriveTaskAttention(task);
     if (!attention.needsAttention) continue;
-    total += attention.permissionCount + (attention.decisionCount > 0 ? 1 : 0);
+    total +=
+      attention.permissionCount +
+      attention.elicitationCount +
+      (attention.decisionCount > 0 ? 1 : 0);
   }
   return total;
 }

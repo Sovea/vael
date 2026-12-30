@@ -423,7 +423,8 @@ export class BotService extends ControlPlaneService {
       clientId: string;
       actorId: string;
       endedAt: number | null;
-      transcript: string | null;
+      transcriptJson: string;
+      compactBlob: Buffer | null;
     };
     const rows = this.ctx.sqlite
       .prepare<{ taskId: string }, Row>(`
@@ -440,7 +441,8 @@ export class BotService extends ControlPlaneService {
                original.prompt, original.created_at AS createdAt, latest.status,
                latest.ended_at AS endedAt,
                CASE WHEN latest.status = 'completed'
-                    THEN COALESCE(stored.transcript_json, latest.transcript_json) END AS transcript
+                    THEN COALESCE(NULLIF(stored.transcript_json, ''), latest.transcript_json, '') ELSE '' END AS transcriptJson,
+               CASE WHEN latest.status = 'completed' THEN stored.compact_blob END AS compactBlob
         FROM leads
         JOIN integration_turns t ON t.id = leads.turn_id AND t.task_id = @taskId
         JOIN events started ON started.seq = leads.first_seq AND started.run_id = t.first_run_id
@@ -453,11 +455,13 @@ export class BotService extends ControlPlaneService {
       .iterate({ taskId });
 
     const turns: BotConversationTurn[] = [];
-    for (const { id, clientId, actorId, prompt, createdAt, status, endedAt, transcript } of rows) {
+    for (const row of rows) {
+      const { id, clientId, actorId, prompt, createdAt, status, endedAt } = row;
       if (botConversationId(origin.connectionId, clientId, actorId) !== origin.conversationId)
         continue;
       const turn: BotConversationTurn = { id, prompt, createdAt, status };
       if (endedAt !== null) turn.completedAt = endedAt;
+      const transcript = this.ctx.decodeHotTranscriptRow(row);
       if (transcript) {
         const parsed = RunTranscriptSchema.safeParse(parseJsonRecord(transcript)).data;
         const reply = integrationReply(parsed ?? null);

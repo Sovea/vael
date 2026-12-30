@@ -1,42 +1,68 @@
 import { Toast as BaseToast } from "@base-ui/react/toast";
+import { useT } from "@vael/i18n/react";
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, Loader2, X } from "lucide-react";
 import type { ReactNode } from "react";
 import styles from "./toast.module.css";
 
 export type ToastTone = "info" | "success" | "warning" | "error" | "loading";
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
+export interface ToastOptions {
+  description?: ReactNode;
+  timeout?: number;
+  id?: string;
+  action?: ToastAction;
+}
+
 export const vaelToastManager = BaseToast.createToastManager();
 
-function addTypedToast(
-  type: ToastTone,
-  title: ReactNode,
-  options?: { description?: ReactNode; timeout?: number; id?: string },
-): string {
-  return vaelToastManager.add({
+function addTypedToast(type: ToastTone, title: ReactNode, options?: ToastOptions): string {
+  let createdId = options?.id;
+  const action = options?.action;
+  const id = vaelToastManager.add({
     id: options?.id,
     type,
     title,
     description: options?.description,
-    timeout: options?.timeout ?? (type === "error" ? 5200 : 3200),
+    timeout: options?.timeout ?? (type === "error" ? 5200 : action ? 5200 : 3200),
     priority: type === "error" ? "high" : "low",
+    ...(action
+      ? {
+          actionProps: {
+            children: action.label,
+            onClick: () => {
+              if (createdId) {
+                vaelToastManager.close(createdId);
+              }
+              action.onClick();
+            },
+          },
+        }
+      : {}),
   });
+  createdId = id;
+  return id;
 }
 
 /**
  * Global imperative toast helper usable from any component or store callback.
  */
 export const toast = {
-  info(title: ReactNode, description?: ReactNode) {
-    return addTypedToast("info", title, { description });
+  info(title: ReactNode, description?: ReactNode, options?: Omit<ToastOptions, "description">) {
+    return addTypedToast("info", title, { ...options, description });
   },
-  success(title: ReactNode, description?: ReactNode) {
-    return addTypedToast("success", title, { description });
+  success(title: ReactNode, description?: ReactNode, options?: Omit<ToastOptions, "description">) {
+    return addTypedToast("success", title, { ...options, description });
   },
-  warning(title: ReactNode, description?: ReactNode) {
-    return addTypedToast("warning", title, { description });
+  warning(title: ReactNode, description?: ReactNode, options?: Omit<ToastOptions, "description">) {
+    return addTypedToast("warning", title, { ...options, description });
   },
-  error(title: ReactNode, description?: ReactNode) {
-    return addTypedToast("error", title, { description });
+  error(title: ReactNode, description?: ReactNode, options?: Omit<ToastOptions, "description">) {
+    return addTypedToast("error", title, { ...options, description });
   },
   loading(title: ReactNode, description?: ReactNode) {
     return addTypedToast("loading", title, { description, timeout: 0 });
@@ -103,6 +129,7 @@ function ToastToneIcon({ tone }: { tone: string | undefined }) {
 }
 
 function VaelToastStack() {
+  const { t } = useT();
   const { toasts } = BaseToast.useToastManager();
 
   return (
@@ -121,7 +148,8 @@ function VaelToastStack() {
                 {item.title && <BaseToast.Title className={styles.title} />}
                 {item.description && <BaseToast.Description className={styles.description} />}
               </div>
-              <BaseToast.Close className={styles.close} aria-label="Dismiss notification">
+              {item.actionProps && <BaseToast.Action className={styles.action} />}
+              <BaseToast.Close className={styles.close} aria-label={t("common.toast.dismissAria")}>
                 <X size={13} />
               </BaseToast.Close>
             </BaseToast.Content>

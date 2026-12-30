@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import type { TaskRepoRecord } from "@vael/shared";
 import { ArrowRightLeft, ChevronLeft, PanelRight, RefreshCw, Terminal, Trash2 } from "lucide-react";
 import { useState } from "react";
@@ -44,6 +45,7 @@ export function MountedRepoActions({
   onRetargeted: () => void;
   onClose: () => void;
 }) {
+  const { t } = useT();
   const [view, setView] = useState<"actions" | "retarget">("actions");
   const [fetchOnSwitch, setFetchOnSwitch] = useState(defaultFetchRemote);
   const [busy, setBusy] = useState(false);
@@ -65,6 +67,8 @@ export function MountedRepoActions({
     setStatusInfo(null);
     try {
       const { result } = await vaelApi.retargetMount(taskId, mount.mountSlug, {
+        mountId: mount.id,
+        nodeId: mount.nodeId,
         baseRef: targetBaseRef,
         mode: "auto",
         fetchRemote,
@@ -73,8 +77,16 @@ export function MountedRepoActions({
       switchView("actions");
       setStatusInfo(
         result.strategyUsed === "rebase"
-          ? `Rebased ${result.aheadCountBefore} commit${result.aheadCountBefore === 1 ? "" : "s"} onto ${result.baseRef}.`
-          : `Now based on ${result.baseRef}${result.headSha ? ` (${result.headSha})` : ""}.`,
+          ? t("tasks.mount.actions.rebasedInfo", {
+              count: result.aheadCountBefore,
+              baseRef: result.baseRef,
+            })
+          : result.headSha
+            ? t("tasks.mount.actions.retargetedInfoWithSha", {
+                baseRef: result.baseRef,
+                sha: result.headSha,
+              })
+            : t("tasks.mount.actions.retargetedInfo", { baseRef: result.baseRef }),
       );
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : String(err));
@@ -92,10 +104,10 @@ export function MountedRepoActions({
         excludeTaskId={taskId}
         fetchRemote={fetchOnSwitch}
         onFetchRemoteChange={setFetchOnSwitch}
-        fetchToggleLabel="Fetch latest on switch"
+        fetchToggleLabel={t("tasks.mount.actions.fetchOnSwitch")}
         busy={busy}
         externalError={statusError}
-        backLabel="Back"
+        backLabel={t("common.actions.back")}
         onBack={() => {
           setStatusError(null);
           switchView("actions");
@@ -112,7 +124,7 @@ export function MountedRepoActions({
         <div className={ws.mobileWorkspaceHead}>
           <button type="button" className={ws.mobileWorkspaceBackBtn} onClick={onBack}>
             <ChevronLeft size={13} />
-            <span>{backLabel ?? "Back"}</span>
+            <span>{backLabel ?? t("common.actions.back")}</span>
           </button>
         </div>
       )}
@@ -123,30 +135,29 @@ export function MountedRepoActions({
           </span>
           {mount.discoveredSkills.length > 0 && (
             <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              {mount.discoveredSkills.length} skill
-              {mount.discoveredSkills.length > 1 ? "s" : ""}
+              {t("tasks.mount.actions.skillsCount", { count: mount.discoveredSkills.length })}
             </span>
           )}
         </div>
         <div className={ws.mountMetaGrid}>
-          <span className={ws.mountMetaKey}>Mode</span>
+          <span className={ws.mountMetaKey}>{t("tasks.mount.actions.mode")}</span>
           <span className={ws.mountMetaVal}>
-            {isDirect ? "Local directory" : "Isolated worktree"}
+            {isDirect ? t("tasks.mount.actions.modeDirect") : t("tasks.mount.actions.modeWorktree")}
           </span>
-          <span className={ws.mountMetaKey}>Branch</span>
+          <span className={ws.mountMetaKey}>{t("tasks.mount.actions.branch")}</span>
           <span className={`${ws.mountMetaVal} mono`} title={mount.branchName}>
             {mount.branchName}
           </span>
           {isDirect ? (
             <>
-              <span className={ws.mountMetaKey}>Path</span>
+              <span className={ws.mountMetaKey}>{t("tasks.mount.actions.path")}</span>
               <span className={`${ws.mountMetaVal} mono`} title={mount.worktreePath}>
                 {mount.worktreePath}
               </span>
             </>
           ) : (
             <>
-              <span className={ws.mountMetaKey}>Based on</span>
+              <span className={ws.mountMetaKey}>{t("tasks.mount.actions.basedOn")}</span>
               <span
                 className={`${ws.mountMetaVal} ${isCustomBase ? ws.mountMetaValCustom : ""} mono`}
                 title={mount.baseRef}
@@ -178,7 +189,7 @@ export function MountedRepoActions({
             }}
           >
             <span className={ui.row} style={{ gap: 8 }}>
-              <ArrowRightLeft size={12} /> Switch base branch…
+              <ArrowRightLeft size={12} /> {t("tasks.mount.actions.switchBase")}
             </span>
           </button>
           {mount.baseRef && (
@@ -190,7 +201,9 @@ export function MountedRepoActions({
             >
               <span className={ui.row} style={{ gap: 8 }}>
                 <RefreshCw size={12} />
-                {busy ? "Syncing…" : `Sync with latest ${shortBase}`}
+                {busy
+                  ? t("tasks.mount.actions.syncing")
+                  : t("tasks.mount.actions.syncWithLatest", { branch: shortBase })}
               </span>
             </button>
           )}
@@ -207,7 +220,7 @@ export function MountedRepoActions({
           }}
         >
           <span className={ui.row} style={{ gap: 8 }}>
-            <Terminal size={12} /> Focus reply in repos/{mount.mountSlug}
+            <Terminal size={12} /> {t("tasks.mount.actions.focusReply", { slug: mount.mountSlug })}
           </span>
         </button>
       )}
@@ -220,7 +233,7 @@ export function MountedRepoActions({
         }}
       >
         <span className={ui.row} style={{ gap: 8 }}>
-          <PanelRight size={12} /> Inspect diff
+          <PanelRight size={12} /> {t("tasks.mount.actions.inspectDiff")}
         </span>
       </button>
       {!isClosed && (
@@ -236,7 +249,11 @@ export function MountedRepoActions({
         >
           <span className={ui.row} style={{ gap: 8 }}>
             <Trash2 size={12} />
-            {unmounting ? "Unmounting..." : isDirect ? "Detach local repo" : "Unmount worktree"}
+            {unmounting
+              ? t("tasks.mount.actions.unmounting")
+              : isDirect
+                ? t("tasks.mount.actions.detachLocal")
+                : t("tasks.mount.actions.unmountWorktree")}
           </span>
         </button>
       )}
@@ -269,6 +286,7 @@ export function MountedRepoChip({
   onUnmount: () => void;
   onRetargeted: () => void;
 }) {
+  const { t } = useT();
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<"actions" | "retarget">("actions");
 
@@ -291,8 +309,14 @@ export function MountedRepoChip({
         data-custom-base={isCustomBase ? "true" : "false"}
         title={
           isDirect
-            ? `Local directory (${mount.worktreePath}) — branch ${mount.branchName}`
-            : `Worktree branch ${mount.branchName} — based on ${mount.baseRef}`
+            ? t("tasks.mount.actions.directTooltip", {
+                path: mount.worktreePath,
+                branch: mount.branchName,
+              })
+            : t("tasks.mount.actions.worktreeTooltip", {
+                branch: mount.branchName,
+                baseRef: mount.baseRef,
+              })
         }
       >
         <span className={ws.mountLiveDot} aria-hidden="true" />
@@ -301,7 +325,9 @@ export function MountedRepoChip({
           {isDirect ? (
             <span className={ws.mountBaseTag} data-custom-base="false">
               <span className={ws.mountSlash}>/</span>
-              {mount.branchName && mount.branchName !== "HEAD" ? mount.branchName : "local"}
+              {mount.branchName && mount.branchName !== "HEAD"
+                ? mount.branchName
+                : t("tasks.mount.event.localChip")}
             </span>
           ) : (
             shortBase && (
@@ -315,7 +341,11 @@ export function MountedRepoChip({
         {runningWorkerAlias && <span className={ws.mountWorkerTag}>{runningWorkerAlias}</span>}
       </AdaptiveOverlay.Trigger>
       <AdaptiveOverlay.Content
-        title={view === "retarget" ? `Switch branch · ${mount.mountSlug}` : mount.mountSlug}
+        title={
+          view === "retarget"
+            ? t("tasks.mount.actions.switchBranchTitle", { slug: mount.mountSlug })
+            : mount.mountSlug
+        }
         side="bottom"
         align="start"
         sideOffset={6}

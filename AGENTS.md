@@ -4,9 +4,13 @@ This file defines engineering standards, architectural invariants, and workflow 
 
 ---
 
-## 1. Language & Documentation Policy
+## 1. Language, Documentation & Internationalization (i18n) Policy
 
-- **English only across the repository**: All documentation (`README.md`, `AGENTS.md`, `docs/**`), code comments, identifiers, UI copy, error messages, test descriptions, and commit messages MUST be written in clear, idiomatic English.
+- **English canonical source**: All documentation (`README.md`, `AGENTS.md`, `docs/**`), code comments, identifiers, structured logs, wire protocol events, LLM orchestrator prompts, test descriptions, commit messages, and canonical source UI copy (`packages/i18n/src/locales/en/*.ts`) MUST be written in clear, idiomatic English.
+- **Localized message catalogs (`@vael/i18n`)**: Non-English UI translations live exclusively under `packages/i18n/src/locales/<locale>/*.json` (currently `zh-CN`).
+  - Never hardcode `"Vael"` / `"vaeld"` inside translation strings; use `{brand}` / `{cli}` / `{daemonBin}` / `{nodeBin}` interpolation so branded builds work in every locale.
+  - Follow `docs/i18n-glossary.md` for domain terminology consistency.
+  - Whenever adding or updating user-facing copy, add the key to `en/*.ts` and all shipped target locale JSON files in alphabetical order, and run `pnpm i18n:check` alongside the verification suite.
 
 ---
 

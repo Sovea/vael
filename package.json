@@ -25,7 +25,7 @@
     "daemon",
     "vael"
   ],
-  "packageManager": "pnpm@12.4.1",
+  "packageManager": "pnpm@12.31.0",
   "engines": {
     "node": ">=22.0.0"
   },
@@ -39,6 +39,8 @@
     "test:watch": "vitest",
     "lint": "biome check .",
     "format": "biome check --write .",
+    "i18n:check": "tsx scripts/i18n-check.mjs",
+    "i18n:sort": "tsx scripts/i18n-check.mjs --sort",
     "vael": "tsx packages/cli/src/bin.ts",
     "vaeld": "tsx packages/daemon/src/bin.ts",
     "vael-node": "tsx packages/node/src/bin.ts",

@@ -1,4 +1,8 @@
-import { extractCitedAttachmentIds } from "./prompt-tokens.js";
+import {
+  type ComposerInlineReference,
+  extractCitedAttachmentIds,
+  extractCitedAttachmentIdsFromReferences,
+} from "./prompt-tokens.js";
 
 export type AutoCitedAttachmentState = "pending_insert" | "synced";
 
@@ -20,17 +24,22 @@ export interface AttachmentCitationSyncPlan {
 
 /**
  * Computes bidirectional synchronization actions between inline `@att_...` / `@loc_...` citations
- * in the composer prompt and attachments that were auto-cited on paste.
+ * in the composer and attachments that were auto-cited on paste.
  *
+ * - Prefers structured `editorReferences` read directly from the Lexical AST so typing ASCII
+ *   or IME composition text immediately before an inline chip never triggers false soft-deletes.
+ * - Falls back to regex extraction over `prompt` only when `editorReferences` is unavailable.
  * - Attachments uploaded via picker/drop/bulk-paste are never placed in `autoCitedMap` and
  *   therefore remain unaffected when inline references are edited or removed.
  * - Auto-cited paste attachments start as `"pending_insert"` until Lexical commits the inserted
- *   token into `prompt`, preventing premature removal on the render immediately after paste.
+ *   node, preventing premature removal on the render immediately after paste.
  * - Removing all inline citations for a `"synced"` auto-cited attachment schedules a soft-delete
  *   so Undo (`Ctrl+Z`) or Cut+Paste (`Ctrl+X` → `Ctrl+V`) within the grace window restores it.
  */
 export function computeAttachmentCitationSync(input: {
   readonly prompt: string;
+  /** Structured inline ReferenceNodes from Lexical AST (source of truth when mounted). */
+  readonly editorReferences?: ReadonlyArray<Pick<ComposerInlineReference, "kind" | "raw">> | null;
   readonly activeAttachments: readonly TrackableAttachmentIdentity[];
   readonly autoCitedMap: ReadonlyMap<string, AutoCitedAttachmentState>;
   readonly softDeletedAttachments: readonly TrackableAttachmentIdentity[];
@@ -57,7 +66,10 @@ export function computeAttachmentCitationSync(input: {
     allCandidates.push({ id: att.recordId, localId: att.localId });
   }
 
-  const citedIds = extractCitedAttachmentIds(input.prompt, allCandidates);
+  const citedIds =
+    input.editorReferences != null
+      ? extractCitedAttachmentIdsFromReferences(input.editorReferences, allCandidates)
+      : extractCitedAttachmentIds(input.prompt, allCandidates);
 
   for (const [localId, state] of input.autoCitedMap.entries()) {
     const active = activeByLocalId.get(localId);

@@ -323,4 +323,57 @@ describe("task-attention", () => {
     ]);
     expect(count).toBe(3);
   });
+
+  it("surfaces pending run elicitations as blocked attention and counts them toward OS badges", () => {
+    const summary = deriveTaskAttention({
+      status: "active",
+      decisions: [],
+      pendingPermissions: [],
+      pendingElicitations: [
+        {
+          requestId: "elc_1",
+          taskId: "tsk_1",
+          runId: "run_1",
+          nodeId: "node_local",
+          mode: "form",
+          title: "Choose database",
+          message: "Which database engine should be used?",
+          fields: [],
+          createdAt: 1000,
+        },
+      ],
+    });
+
+    expect(summary.needsAttention).toBe(true);
+    expect(summary.isBlocked).toBe(true);
+    expect(summary.tier).toBe("blocked");
+    expect(summary.elicitationCount).toBe(1);
+    expect(summary.primaryKind).toBe("elicitation");
+    expect(summary.primaryReason?.whyNow).toBe("Choose database");
+    expect(summary.primaryReason?.anchor).toEqual({
+      kind: "elicitation",
+      id: "elc_1",
+      runId: "run_1",
+    });
+    expect(formatAttentionPhase(summary)).toBe("Needs input");
+    expect(
+      countAttentionBadge([
+        {
+          status: "active",
+          pendingElicitations: [
+            {
+              requestId: "elc_1",
+              taskId: "tsk_1",
+              runId: "run_1",
+              nodeId: "node_local",
+              mode: "form",
+              message: "Question",
+              fields: [],
+              createdAt: 1000,
+            },
+          ],
+        },
+      ]),
+    ).toBe(1);
+  });
 });

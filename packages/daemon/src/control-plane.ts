@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createSyncTranslator } from "@vael/i18n/sync";
 import {
   LEGACY_LOCAL_NODE_ID,
   LocalInProcessNode,
@@ -18,6 +19,10 @@ import type {
   AuthSessionState,
   BrowseDirectoryInput,
   BrowseDirectoryResult,
+  ClientSyncDelta,
+  ClientSyncMode,
+  ClientSyncSelectedTaskDelta,
+  ClientSyncStaleDomains,
   CloneRepoInput,
   CloseTaskInput,
   ConnectNodeInput,
@@ -31,8 +36,12 @@ import type {
   EnqueueMessageInput,
   ExchangeHubPairingCodeInput,
   ExchangeHubPairingCodeResult,
+  ForkTaskInput,
+  ForkTaskResult,
   GlobalSettings,
+  GlobalSettingsPatch,
   GlobalSkillRecord,
+  HubDrainStatus,
   HubPairingCodeRecord,
   ListTaskFilesInput,
   MountGitStatus,
@@ -48,6 +57,7 @@ import type {
   NodeProxyConfig,
   NodeProxyTestInput,
   NodeProxyTestResult,
+  NodePruneMergedBranchesResult,
   NodeReadTaskFileRawResult,
   NodeReadTaskFileResult,
   NodeRecord,
@@ -59,6 +69,7 @@ import type {
   OrchestratorPreview,
   OrchestratorStats,
   OutboxCommandRecord,
+  PendingElicitationRequest,
   PendingPermissionRequest,
   ProbeNodeEndpointsInput,
   ProbeNodeEndpointsResponse,
@@ -84,6 +95,7 @@ import type {
   RespondAuthElicitationInput,
   RespondDecisionInput,
   RespondPermissionInput,
+  RespondRunElicitationInput,
   RetargetTaskMountInput,
   ReviewRecord,
   RewindRunInput,
@@ -97,7 +109,9 @@ import type {
   StartRunInput,
   SteerTaskInput,
   SupersedeDecisionInput,
+  SystemStorageReport,
   TaskDetail,
+  TaskForkSummaryResult,
   TaskRepoDiff,
   TaskRepoRecord,
   TaskRewindRecord,
@@ -118,6 +132,8 @@ import { BRAND, readBrandEnv, VaelError } from "@vael/shared";
 import type Database from "better-sqlite3";
 import type { Logger } from "pino";
 import {
+  type CompactVaelDatabaseOptions,
+  type CompactVaelDatabaseResult,
   findExistingInProcessNodeId,
   getSchemaStatus,
   type RemapNodeIdResult,
@@ -172,6 +188,7 @@ export class VaelControlPlane {
   private readonly initOptions: ControlPlaneOptions;
 
   private outboxTimer: ReturnType<typeof setInterval> | null = null;
+  private dbMaintenanceTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: ControlPlaneOptions) {
     this.initOptions = { ...options };
@@ -225,6 +242,7 @@ export class VaelControlPlane {
           nodeId: resolvedLocalNodeId,
           dataDir: this.dataDir,
           enableMockAgent: options.enableMockAgent,
+          logger: this.ctx.logger.child({ component: "local-node" }),
         });
       }
       this.ctx.enableMockAgent =
@@ -232,7 +250,21 @@ export class VaelControlPlane {
         (localExecutor.descriptor.agents.includes("mock") ||
           readBrandEnv("ENABLE_MOCK_AGENT") === "1");
       this.ctx.localNodeId = localExecutor.descriptor.id;
-      this.services.nodes.registerNodeExecutor(localExecutor);
+      if (
+        "setFallbackHandoffResolver" in localExecutor &&
+        typeof localExecutor.setFallbackHandoffResolver === "function"
+      ) {
+        (
+          localExecutor as {
+            setFallbackHandoffResolver: (
+              fn: (runId: string, dispatchId: string) => string | null,
+            ) => void;
+          }
+        ).setFallbackHandoffResolver((runId, dispatchId) =>
+          this.getRunFallbackHandoff(runId, dispatchId),
+        );
+      }
+      this.services.nodes.registerNodeExecutor(localExecutor, { preserveHubMetadata: true });
     }
   }
 
@@ -250,6 +282,10 @@ export class VaelControlPlane {
 
   get bots() {
     return this.services.bots;
+  }
+
+  getRunFallbackHandoff(runId: string, dispatchId: string): string | null {
+    return this.services.runs.getRunFallbackHandoff(runId, dispatchId);
   }
 
   remapNodeId(fromNodeId: string, toNodeId: string): RemapNodeIdResult {
@@ -299,6 +335,32 @@ export class VaelControlPlane {
     this.ctx.setHubDraining(draining);
   }
 
+  setHubDrainRestartHandler(
+    handler:
+      | ((info: { reason: "restart" | "update"; targetVersion: string | null }) => void)
+      | null,
+  ): void {
+    this.ctx.setHubDrainRestartHandler(handler);
+  }
+
+  getHubDrainStatus(): HubDrainStatus {
+    return this.ctx.getHubDrainStatus();
+  }
+
+  scheduleHubDrainRestart(options: {
+    reason: "restart" | "update";
+    targetVersion?: string | null;
+    waitForIdle?: boolean;
+    triggerExit?: boolean;
+    onReady?: () => void;
+  }): HubDrainStatus {
+    return this.ctx.scheduleHubDrainRestart(options);
+  }
+
+  cancelHubDrainRestart(): HubDrainStatus {
+    return this.ctx.cancelHubDrainRestart();
+  }
+
   setHubUrl(url: string): void {
     this.ctx.setHubUrl(url);
   }
@@ -323,6 +385,19 @@ export class VaelControlPlane {
       }, this.ctx.outboxPollIntervalMs);
       this.outboxTimer.unref();
     }
+
+    if (!this.dbMaintenanceTimer) {
+      this.dbMaintenanceTimer = setInterval(() => {
+        if (!this.sqlite.open) return;
+        try {
+          this.sqlite.pragma("wal_checkpoint(PASSIVE)");
+          this.sqlite.pragma("incremental_vacuum(256)");
+        } catch {
+          // Best-effort background maintenance.
+        }
+      }, 15 * 60_000);
+      this.dbMaintenanceTimer.unref();
+    }
   }
 
   stop(): void {
@@ -331,6 +406,10 @@ export class VaelControlPlane {
       this.outboxTimer = null;
     }
     this.services.bots.stop();
+    if (this.dbMaintenanceTimer) {
+      clearInterval(this.dbMaintenanceTimer);
+      this.dbMaintenanceTimer = null;
+    }
     this.services.titles.dispose();
     this.services.nodes.dispose();
     this.services.runRecovery.dispose();
@@ -373,10 +452,22 @@ export class VaelControlPlane {
     return { removed: this.pushService.removeSubscription(endpoint) };
   }
 
+  updatePushLocale(endpoint: string, locale: string): { updated: boolean } {
+    return { updated: this.pushService.updateSubscriptionLocale(endpoint, locale) };
+  }
+
   sendTestPush(): Promise<PushTestResult> {
+    const enTr = createSyncTranslator("en", BRAND);
     return this.pushService.sendNotification({
-      title: `${BRAND.name} — Push notifications active`,
-      body: `Background alerts are connected. Tap to return to ${BRAND.name}.`,
+      title: enTr.t("push.test.title"),
+      body: enTr.t("push.test.body"),
+      localize: (locale) => {
+        const tr = createSyncTranslator(locale, BRAND);
+        return {
+          title: tr.t("push.test.title"),
+          body: tr.t("push.test.body"),
+        };
+      },
       tag: `${BRAND.cli}-test`,
       badgeCount: this.ctx.computeAttentionBadgeCount(),
       url: "/",
@@ -385,6 +476,18 @@ export class VaelControlPlane {
 
   getLatestEventSeq(): number {
     return this.ctx.getLatestEventSeq();
+  }
+
+  getSyncEpoch(): string {
+    return this.ctx.getSyncEpoch();
+  }
+
+  rotateSyncEpoch(): string {
+    return this.ctx.rotateSyncEpoch();
+  }
+
+  countEventsSince(sinceSeq: number): number {
+    return this.ctx.countEventsSince(sinceSeq);
   }
 
   issueRunToken(claims: RunTokenClaims, token?: string): string {
@@ -494,6 +597,10 @@ export class VaelControlPlane {
     return this.services.nodes.setNodeDraining(nodeId);
   }
 
+  setNodeOnline(nodeId: string): NodeRecord {
+    return this.services.nodes.setNodeOnline(nodeId);
+  }
+
   drainNode(nodeId: string, input?: NodeDrainRequest): Promise<NodeDrainResult> {
     return this.services.nodes.drainNode(nodeId, input);
   }
@@ -526,7 +633,7 @@ export class VaelControlPlane {
     return this.services.agents.undoAutomaticLead();
   }
 
-  updateSettings(patch: Partial<GlobalSettings>): GlobalSettings {
+  updateSettings(patch: GlobalSettingsPatch): GlobalSettings {
     return this.services.agents.updateSettings(patch);
   }
 
@@ -650,6 +757,10 @@ export class VaelControlPlane {
     id: string;
   } {
     return this.services.repos.deleteRepo(repoIdOrSlug);
+  }
+
+  removeRepoLocation(repoIdOrSlug: string, nodeId: string): RepoWithLocations {
+    return this.services.repos.removeRepoLocation(repoIdOrSlug, nodeId);
   }
 
   getRepo(repoIdOrSlug: string): RepoWithLocations {
@@ -818,6 +929,20 @@ export class VaelControlPlane {
     return this.services.runs.respondRunPermission(runId, requestId, response);
   }
 
+  listPendingElicitations(taskId?: string): PendingElicitationRequest[] {
+    return this.services.runs.listPendingElicitations(taskId);
+  }
+
+  respondRunElicitation(
+    runId: string,
+    requestId: string,
+    response: RespondRunElicitationInput,
+  ): Promise<{
+    ok: boolean;
+  }> {
+    return this.services.runs.respondRunElicitation(runId, requestId, response);
+  }
+
   updateRunPermissionMode(
     runId: string,
     input: UpdateRunPermissionModeInput,
@@ -825,8 +950,13 @@ export class VaelControlPlane {
     return this.services.runs.updateRunPermissionMode(runId, input);
   }
 
-  unmountTaskRepo(taskId: string, mountSlug: string, deleteBranch?: boolean): Promise<void> {
-    return this.services.tasks.unmountTaskRepo(taskId, mountSlug, deleteBranch);
+  unmountTaskRepo(
+    taskId: string,
+    mountSlug: string,
+    deleteBranch?: boolean,
+    options?: { mountId?: string; nodeId?: string },
+  ): Promise<void> {
+    return this.services.tasks.unmountTaskRepo(taskId, mountSlug, deleteBranch, options);
   }
 
   listProfiles(options?: { enabledOnly?: boolean }): AgentProfile[] {
@@ -861,7 +991,7 @@ export class VaelControlPlane {
   }
 
   startReview(taskId: string, input: StartReviewInput): Promise<ReviewRecord> {
-    return this.services.reviews.startManualReview(taskId, input.mountSlug);
+    return this.services.reviews.startManualReview(taskId, input.mountSlug, input.mountId);
   }
 
   handReviewToLead(reviewId: string): Promise<ReviewRecord> {
@@ -1070,6 +1200,15 @@ export class VaelControlPlane {
     this.services.runs.handleNodePermissionRequest(_nodeId, runId, dispatchId, req);
   }
 
+  handleNodeElicitationRequest(
+    _nodeId: string,
+    runId: string,
+    dispatchId: string,
+    req: PendingElicitationRequest,
+  ): void {
+    this.services.runs.handleNodeElicitationRequest(_nodeId, runId, dispatchId, req);
+  }
+
   reattachRunsForNode(
     nodeId: string,
     reportedRuns: NodeManagedRunSummary[],
@@ -1092,8 +1231,211 @@ export class VaelControlPlane {
     return this.services.runs.getRunToolCall(runId, toolId);
   }
 
-  getRunLiveSnapshot(runId: string): Promise<RunLiveSnapshot> {
-    return this.services.runs.getRunLiveSnapshot(runId);
+  getRunLiveSnapshot(
+    runId: string,
+    options?: { sinceStreamSeq?: number },
+  ): Promise<RunLiveSnapshot> {
+    return this.services.runs.getRunLiveSnapshot(runId, options);
+  }
+
+  /**
+   * Builds a coalesced, entity-level catch-up delta from `lastSeq` to the current committed
+   * frontier plus live in-memory state (`pendingPermissions` and incremental `liveRuns` ops).
+   *
+   * Immune to pruned detail events and sparse `seq` gaps because it summarizes distinct changed
+   * entities directly from SQLite rather than replaying every intermediate event frame.
+   */
+  async buildClientSyncDelta(input: {
+    lastSeq: number;
+    syncEpoch?: string | null;
+    selectedTaskId?: string | null;
+    liveRunCursors?: Readonly<Record<string, number>> | null;
+  }): Promise<{
+    mode: ClientSyncMode;
+    latestSeq: number;
+    syncEpoch: string;
+    pendingPermissions: PendingPermissionRequest[];
+    pendingElicitations: PendingElicitationRequest[];
+    delta?: ClientSyncDelta;
+  }> {
+    const syncEpoch = this.ctx.getSyncEpoch();
+    const latestSeq = this.ctx.getLatestEventSeq();
+    const pendingPermissions = this.services.runs.listPendingPermissions();
+    const pendingElicitations = this.services.runs.listPendingElicitations();
+
+    const lastSeq =
+      typeof input.lastSeq === "number" && Number.isFinite(input.lastSeq)
+        ? Math.max(0, Math.floor(input.lastSeq))
+        : 0;
+
+    // Cold start, epoch mismatch (e.g. Hub bundle import), or cursor ahead of DB -> full resync.
+    if (
+      lastSeq <= 0 ||
+      lastSeq > latestSeq ||
+      (typeof input.syncEpoch === "string" &&
+        input.syncEpoch.length > 0 &&
+        input.syncEpoch !== syncEpoch)
+    ) {
+      return { mode: "full_resync", latestSeq, syncEpoch, pendingPermissions, pendingElicitations };
+    }
+
+    const changes = lastSeq < latestSeq ? this.ctx.listEventChangesSince(lastSeq) : [];
+
+    const DETAIL_TYPES = new Set(["run.tool_use", "run.tool_result", "run.delta"]);
+    const SELECTED_TASK_RUN_ONLY_EVENTS = new Set([
+      "task.created",
+      "task.updated",
+      "task.queue.updated",
+      "run.started",
+      "run.completed",
+      "run.failed",
+      "run.cancelled",
+      "run.suspended",
+      "run.waiting_children",
+      "run.children_settled",
+      "run.permission_mode_updated",
+    ]);
+    const MAX_DELTA_CHANGED_TASKS = 100;
+
+    const deletedTaskIds = new Set<string>();
+    const changedTaskIds = new Set<string>();
+    const selectedTaskId = input.selectedTaskId?.trim() || null;
+    const selectedTaskChangedRunIds = new Set<string>();
+    let selectedTaskDetailInvalidated = false;
+    const staleDomains: ClientSyncStaleDomains = {};
+
+    for (const row of changes) {
+      if (row.type === "task.deleted") {
+        const deletedId = row.deletedTaskId ?? row.taskId;
+        if (deletedId) deletedTaskIds.add(deletedId);
+        staleDomains.repos = true;
+        continue;
+      }
+
+      if (row.type.startsWith("repo.")) {
+        staleDomains.repos = true;
+      } else if (row.type === "task.closed" || row.type === "task.reopened") {
+        staleDomains.repos = true;
+      } else if (row.type.startsWith("node.")) {
+        staleDomains.nodes = true;
+      } else if (row.type.startsWith("agent.")) {
+        staleDomains.agents = true;
+      } else if (row.type.startsWith("profile.")) {
+        staleDomains.profiles = true;
+      } else if (row.type === "settings.updated") {
+        staleDomains.settings = true;
+      }
+
+      if (DETAIL_TYPES.has(row.type)) continue;
+
+      if (row.taskId) {
+        changedTaskIds.add(row.taskId);
+        if (selectedTaskId && row.taskId === selectedTaskId) {
+          if (row.runId) {
+            selectedTaskChangedRunIds.add(row.runId);
+          }
+          if (!SELECTED_TASK_RUN_ONLY_EVENTS.has(row.type)) {
+            selectedTaskDetailInvalidated = true;
+          }
+        }
+      }
+    }
+
+    for (const deletedId of deletedTaskIds) {
+      changedTaskIds.delete(deletedId);
+    }
+
+    if (changedTaskIds.size > MAX_DELTA_CHANGED_TASKS) {
+      return { mode: "full_resync", latestSeq, syncEpoch, pendingPermissions, pendingElicitations };
+    }
+
+    const liveRuns: RunLiveSnapshot[] = [];
+    if (input.liveRunCursors && typeof input.liveRunCursors === "object") {
+      const entries = Object.entries(input.liveRunCursors).slice(0, 16);
+      for (const [runId, cursor] of entries) {
+        if (!runId || typeof cursor !== "number" || !Number.isFinite(cursor)) continue;
+        try {
+          const snap = await this.services.runs.getRunLiveSnapshot(runId, {
+            sinceStreamSeq: cursor,
+          });
+          // Omit no-op incremental acks so idle reconnects transfer minimal bytes.
+          if (snap.live && snap.incremental && (snap.ops?.length ?? 0) === 0) {
+            continue;
+          }
+          liveRuns.push(snap);
+        } catch {
+          // Run may have been deleted or retracted while disconnected
+        }
+      }
+    }
+
+    const hasStaleDomains = Object.values(staleDomains).some(Boolean);
+    const hasEntityChanges = changedTaskIds.size > 0 || deletedTaskIds.size > 0 || hasStaleDomains;
+
+    if (!hasEntityChanges) {
+      return {
+        mode: "up_to_date",
+        latestSeq,
+        syncEpoch,
+        pendingPermissions,
+        pendingElicitations,
+        ...(liveRuns.length > 0
+          ? {
+              delta: {
+                changedTasks: [],
+                deletedTaskIds: [],
+                staleDomains: {},
+                liveRuns,
+              },
+            }
+          : {}),
+      };
+    }
+
+    const changedTasks: TaskDetail[] = [];
+    const summaryById = new Map<string, TaskDetail>();
+    for (const taskId of changedTaskIds) {
+      try {
+        const summary = this.services.tasks.getTask(taskId, { summary: true });
+        changedTasks.push(summary);
+        summaryById.set(taskId, summary);
+      } catch {
+        // Task was deleted between queries
+        deletedTaskIds.add(taskId);
+      }
+    }
+
+    let selectedTask: ClientSyncSelectedTaskDelta | undefined;
+    if (
+      selectedTaskId &&
+      !deletedTaskIds.has(selectedTaskId) &&
+      (changedTaskIds.has(selectedTaskId) || selectedTaskChangedRunIds.size > 0)
+    ) {
+      const updatedRuns = this.services.runs.getRunsByIds([...selectedTaskChangedRunIds], {
+        compactTools: true,
+      });
+      selectedTask = {
+        taskId: selectedTaskId,
+        taskSummary: summaryById.get(selectedTaskId),
+        updatedRuns,
+        detailInvalidated: selectedTaskDetailInvalidated,
+      };
+    }
+
+    return {
+      mode: "delta",
+      latestSeq,
+      syncEpoch,
+      pendingPermissions,
+      pendingElicitations,
+      delta: {
+        changedTasks,
+        deletedTaskIds: [...deletedTaskIds],
+        ...(selectedTask ? { selectedTask } : {}),
+        staleDomains,
+        ...(liveRuns.length > 0 ? { liveRuns } : {}),
+      },
+    };
   }
 
   /**
@@ -1308,6 +1650,18 @@ export class VaelControlPlane {
     return this.services.tasks.deleteTask(taskId, input);
   }
 
+  previewTaskForkSummary(taskId: string): Promise<TaskForkSummaryResult> {
+    return this.services.tasks.previewTaskForkSummary(taskId);
+  }
+
+  forkTask(taskId: string, input: ForkTaskInput): Promise<ForkTaskResult> {
+    return this.services.tasks.forkTask(taskId, input);
+  }
+
+  retractRun(runId: string): Promise<{ retracted: true; task: TaskDetail }> {
+    return this.services.runs.retractRun(runId);
+  }
+
   registerProcessGroup(input: {
     taskId: string;
     nodeId?: string;
@@ -1347,5 +1701,17 @@ export class VaelControlPlane {
     limit?: number;
   }): VaelEvent[] {
     return this.ctx.listEvents(opts);
+  }
+
+  getSystemStorageReport(): Promise<SystemStorageReport> {
+    return this.services.storage.getSystemStorageReport();
+  }
+
+  compactDatabase(options?: CompactVaelDatabaseOptions): CompactVaelDatabaseResult {
+    return this.services.storage.compactDatabase(options);
+  }
+
+  pruneNodeMergedBranches(nodeId: string): Promise<NodePruneMergedBranchesResult> {
+    return this.services.storage.pruneNodeMergedBranches(nodeId);
   }
 }

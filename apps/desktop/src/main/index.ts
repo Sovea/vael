@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { createService, type MainService } from "@sovea/electron-ipc-service/main";
 import { createRuntime } from "@sovea/mirel/main";
+import { isLocalePreference, resolveLocale } from "@vael/i18n";
+import { createSyncTranslator } from "@vael/i18n/sync";
 import { BRAND } from "@vael/shared";
 import {
   app,
@@ -90,10 +92,20 @@ app.on("before-quit", () => {
   isQuitting = true;
 });
 
+function getDesktopTranslator(localePreference: string) {
+  const resolved = resolveLocale(
+    isLocalePreference(localePreference) ? localePreference : "system",
+    [app.getLocale()],
+  );
+  return createSyncTranslator(resolved, BRAND);
+}
+
 function installApplicationMenu(handlers: {
+  localePreference: string;
   onNewWindow: () => void;
   onOpenLauncher: () => void;
 }): void {
+  const { t } = getDesktopTranslator(handlers.localePreference);
   const isMac = process.platform === "darwin";
   const template: MenuItemConstructorOptions[] = [
     ...(isMac
@@ -115,15 +127,15 @@ function installApplicationMenu(handlers: {
         ]
       : []),
     {
-      label: "File",
+      label: t("desktop.menu.file"),
       submenu: [
         {
-          label: "New Window",
+          label: t("desktop.menu.file.newWindow"),
           accelerator: "CommandOrControl+N",
           click: () => handlers.onNewWindow(),
         },
         {
-          label: "Switch Hub / Launcher…",
+          label: t("desktop.menu.file.switchHub"),
           accelerator: "CommandOrControl+Shift+H",
           click: () => handlers.onOpenLauncher(),
         },
@@ -132,7 +144,7 @@ function installApplicationMenu(handlers: {
       ],
     },
     {
-      label: "Edit",
+      label: t("desktop.menu.edit"),
       submenu: [
         { role: "undo" },
         { role: "redo" },
@@ -144,7 +156,7 @@ function installApplicationMenu(handlers: {
       ],
     },
     {
-      label: "View",
+      label: t("desktop.menu.view"),
       submenu: [
         { role: "reload" },
         { role: "forceReload" },
@@ -158,7 +170,7 @@ function installApplicationMenu(handlers: {
       ],
     },
     {
-      label: "Window",
+      label: t("desktop.menu.window"),
       submenu: [
         { role: "minimize" },
         { role: "zoom" },
@@ -178,7 +190,12 @@ app.whenReady().then(async () => {
   const persisted = configStore.load();
   nativeTheme.themeSource = persisted.prefs.theme;
   const keychainStore = new HubKeychainStore(userDataDir, safeStorage);
-  const certTrustStore = new CertTrustStore(userDataDir);
+  let storesRef: ReturnType<typeof createDesktopStores> | null = null;
+  const getDesktopLocale = () => {
+    const raw = storesRef?.prefsStore.getState().locale ?? persisted.prefs.locale;
+    return resolveLocale(isLocalePreference(raw) ? raw : "system", [app.getLocale()]);
+  };
+  const certTrustStore = new CertTrustStore(userDataDir, { getLocale: getDesktopLocale });
 
   const initialHubs = persisted.hubs.map((hub) => {
     const proxyHeaderNames = keychainStore.getHubProxyHeaderNames(hub.id);
@@ -209,13 +226,14 @@ app.whenReady().then(async () => {
     const headers = effectiveHubId
       ? (keychainStore.getHubProxyHeaders(effectiveHubId) ?? undefined)
       : undefined;
-    return probeHubHealth(url, { signal, fetchFn, headers });
+    return probeHubHealth(url, { signal, fetchFn, headers, locale: getDesktopLocale() });
   };
 
   const probeLocalViaSession = (signal?: AbortSignal) =>
     probeLocalHub({
       signal,
       fetchFn: sessionManager.createFetchForHub(LOCAL_HUB_ID),
+      locale: getDesktopLocale(),
     });
 
   const sidecarPaths = locateSidecarRuntime({
@@ -226,9 +244,8 @@ app.whenReady().then(async () => {
     sidecar: sidecarPaths,
     probeLocalFn: probeLocalViaSession,
     probeHubFn: (url, signal) => probeHubViaSession(url, signal),
+    getLocale: getDesktopLocale,
   });
-
-  let storesRef: ReturnType<typeof createDesktopStores> | null = null;
 
   const getTrustedHubOrigins = (): ReadonlySet<string> => {
     const origins = new Set<string>();
@@ -266,8 +283,17 @@ app.whenReady().then(async () => {
     onThemeChange: (nextTheme) => {
       nativeTheme.themeSource = nextTheme;
     },
+    onLocaleChange: (nextLocale) => {
+      rebuildAppMenu?.(nextLocale);
+      try {
+        ipcRef?.broadcast("localeChanged", nextLocale);
+      } catch {
+        // Ignore broadcast errors before windows are ready
+      }
+    },
   });
   storesRef = stores;
+  let rebuildAppMenu: ((localePreference: string) => void) | null = null;
 
   let ipcRef: MainService<DesktopIpcSchema> | null = null;
   const preloadPath = path.resolve(import.meta.dirname, "../preload/index.cjs");
@@ -435,6 +461,7 @@ app.whenReady().then(async () => {
   registerDesktopIpcHandlers({
     ipc,
     stores,
+    getSystemLocale: () => app.getLocale(),
     probeHub: (url, signal, hubId) => probeHubViaSession(url, signal, hubId),
     probeLocal: (signal) => probeLocalViaSession(signal),
     authenticateHub: (hub, webContentsId) => authenticateHubInteractive(hub, webContentsId),
@@ -512,12 +539,13 @@ app.whenReady().then(async () => {
         signal,
       });
       const parent = windowManager.getWindowByWebContentsId(webContentsId);
+      const { t: tSave } = getDesktopTranslator(stores.prefsStore.getState().locale);
       const saveOptions = {
-        title: `Export ${BRAND.name} Hub Bundle`,
+        title: tSave("desktop.dialog.exportBundle.title"),
         defaultPath: `${BRAND.cli}-hub-${new Date().toISOString().slice(0, 10)}.${BRAND.cli}-hub`,
         filters: [
           {
-            name: `${BRAND.name} Hub Bundle`,
+            name: tSave("desktop.dialog.exportBundle.filterName"),
             extensions: BRAND.cli === "vael" ? ["vael-hub"] : [`${BRAND.cli}-hub`, "vael-hub"],
           },
         ],
@@ -615,8 +643,9 @@ app.whenReady().then(async () => {
     },
     pickLocalDirectory: async (webContentsId, options) => {
       const parent = windowManager.getWindowByWebContentsId(webContentsId);
+      const { t: tDir } = getDesktopTranslator(stores.prefsStore.getState().locale);
       const dialogOptions = {
-        title: options?.title ?? `Select Folder — ${BRAND.name}`,
+        title: options?.title ?? `${tDir("desktop.dialog.pickDirectory.title")} — ${BRAND.name}`,
         properties: ["openDirectory" as const],
       };
       const result = parent
@@ -667,15 +696,19 @@ app.whenReady().then(async () => {
     },
   });
 
-  installApplicationMenu({
-    onNewWindow: () => {
-      void openNewWindowForHub();
-    },
-    onOpenLauncher: () => {
-      stores.hubsStore.actions.setActiveHub(stores.hubsStore.getState().activeHubId, "launcher");
-      void windowManager.openLauncherInWindow();
-    },
-  });
+  rebuildAppMenu = (localePreference: string) => {
+    installApplicationMenu({
+      localePreference,
+      onNewWindow: () => {
+        void openNewWindowForHub();
+      },
+      onOpenLauncher: () => {
+        stores.hubsStore.actions.setActiveHub(stores.hubsStore.getState().activeHubId, "launcher");
+        void windowManager.openLauncherInWindow();
+      },
+    });
+  };
+  rebuildAppMenu(stores.prefsStore.getState().locale);
 
   try {
     const ok = globalShortcut.register(DEFAULT_GLOBAL_SHORTCUT, () => {

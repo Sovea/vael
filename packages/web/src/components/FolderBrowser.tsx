@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import type { BrowseDirectoryResult } from "@vael/shared";
 import {
   ArrowUp,
@@ -34,6 +35,7 @@ export function FolderBrowser({
   onDirectoryLoaded,
   onQuickSelect,
 }: FolderBrowserProps) {
+  const { t } = useT();
   const [data, setData] = useState<BrowseDirectoryResult | null>(null);
   const [pathInput, setPathInput] = useState(initialPath ?? "");
   const [filterText, setFilterText] = useState("");
@@ -120,8 +122,8 @@ export function FolderBrowser({
         <button
           type="button"
           className={styles.iconBtn}
-          title="Parent directory"
-          aria-label="Parent directory"
+          title={t("fleet.folderBrowser.parentDirectory")}
+          aria-label={t("fleet.folderBrowser.parentDirectory")}
           disabled={loading || !data?.parentPath}
           onClick={() => {
             if (data?.parentPath) void loadPath(data.parentPath);
@@ -132,8 +134,8 @@ export function FolderBrowser({
         <button
           type="button"
           className={styles.iconBtn}
-          title="Home directory"
-          aria-label="Home directory"
+          title={t("fleet.folderBrowser.homeDirectory")}
+          aria-label={t("fleet.folderBrowser.homeDirectory")}
           disabled={loading}
           onClick={() => void loadPath(data?.homeDir)}
         >
@@ -147,7 +149,7 @@ export function FolderBrowser({
             onChange={(e) => setPathInput(e.target.value)}
             placeholder="~/dev"
             spellCheck={false}
-            aria-label="Directory path"
+            aria-label={t("fleet.folderBrowser.directoryPathAria")}
           />
         </form>
 
@@ -155,8 +157,12 @@ export function FolderBrowser({
           type="button"
           className={styles.iconBtn}
           data-active={showHidden ? "true" : "false"}
-          title={showHidden ? "Hide dot-folders" : "Show hidden folders"}
-          aria-label={showHidden ? "Hide dot-folders" : "Show hidden folders"}
+          title={
+            showHidden ? t("fleet.folderBrowser.hideHidden") : t("fleet.folderBrowser.showHidden")
+          }
+          aria-label={
+            showHidden ? t("fleet.folderBrowser.hideHidden") : t("fleet.folderBrowser.showHidden")
+          }
           disabled={loading}
           onClick={handleToggleHidden}
         >
@@ -165,8 +171,8 @@ export function FolderBrowser({
         <button
           type="button"
           className={styles.iconBtn}
-          title="Refresh directory"
-          aria-label="Refresh directory"
+          title={t("fleet.folderBrowser.refreshDirectory")}
+          aria-label={t("fleet.folderBrowser.refreshDirectory")}
           disabled={loading}
           onClick={() => void loadPath(data?.currentPath ?? pathInput)}
         >
@@ -180,15 +186,17 @@ export function FolderBrowser({
         <div className={ui.row} style={{ gap: 6 }}>
           {data?.isGitRepo ? (
             <span className={ui.badge} data-tone="active">
-              <FolderGit2 size={11} /> Git repository
+              <FolderGit2 size={11} /> {t("fleet.folderBrowser.gitRepoBadge")}
             </span>
           ) : (
             <span className={ui.badge} data-tone="closed">
-              <Folder size={11} /> Folder
+              <Folder size={11} /> {t("fleet.folderBrowser.folderBadge")}
             </span>
           )}
           <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-            {loading ? "Loading..." : `${data?.entries.length ?? 0} folders`}
+            {loading
+              ? t("common.status.loading")
+              : t("fleet.folderBrowser.folderCount", { count: data?.entries.length ?? 0 })}
           </span>
         </div>
 
@@ -197,20 +205,20 @@ export function FolderBrowser({
             className={styles.filterInput}
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
-            placeholder="Filter folders..."
-            aria-label="Filter folders"
+            placeholder={t("fleet.folderBrowser.filterPlaceholder")}
+            aria-label={t("fleet.folderBrowser.filterAria")}
           />
         )}
       </div>
 
       <div className={styles.list} data-compact={compact ? "true" : "false"}>
         {loading && !data ? (
-          <div className={styles.emptyRow}>Loading directory...</div>
+          <div className={styles.emptyRow}>{t("fleet.folderBrowser.loadingDirectory")}</div>
         ) : filteredEntries.length === 0 ? (
           <div className={styles.emptyRow}>
             {filterText.trim()
-              ? `No folders match "${filterText.trim()}".`
-              : "No subdirectories in this folder."}
+              ? t("fleet.folderBrowser.noMatch", { query: filterText.trim() })
+              : t("fleet.folderBrowser.empty")}
           </div>
         ) : (
           filteredEntries.map((entry) => (
@@ -236,7 +244,7 @@ export function FolderBrowser({
                     className={styles.quickSelectBtn}
                     onClick={() => onQuickSelect(entry.path)}
                   >
-                    {quickSelectLabel ?? "Add"}
+                    {quickSelectLabel ?? t("common.actions.add")}
                   </button>
                 )}
                 <ChevronRight size={12} color="var(--text-muted)" />

@@ -8,6 +8,8 @@ import type {
   CreateTerminalInput,
   DeleteTaskInput,
   DiscoveredSkill,
+  ForkTaskInput,
+  ForkTaskResult,
   LegacyDirectMount,
   ListTaskFilesInput,
   MountGitStatus,
@@ -32,6 +34,7 @@ import type {
   RepoWithLocations,
   RetargetTaskMountInput,
   TaskDetail,
+  TaskForkSummaryResult,
   TaskRecord,
   TaskRepoDiff,
   TaskRepoRecord,
@@ -75,6 +78,7 @@ import {
   taskRewinds,
   tasks,
 } from "../db/index.js";
+import { buildFullProviderHandoff } from "../handoff.js";
 import { isClosedTaskStatus, isTerminalRunStatus, terminalRunPatch } from "../run-lifecycle.js";
 import { ControlPlaneService } from "./base.js";
 import type { MountTaskRepoDetailedResult } from "./support.js";
@@ -264,6 +268,7 @@ export class TaskService extends ControlPlaneService {
           cwdScope: effectiveCwdScope,
           prompt: launchPrompt,
           attachmentIds: input.attachmentIds,
+          references: input.references,
           permissionMode: input.permissionMode,
           readOnly: input.readOnly,
           providerOptions: input.providerOptions ?? {},
@@ -563,6 +568,7 @@ export class TaskService extends ControlPlaneService {
 
     const taskDecisions = this.services.decisions.listDecisions(taskId);
     const pendingPermissions = this.services.runs.listPendingPermissions(taskId);
+    const pendingElicitations = this.services.runs.listPendingElicitations(taskId);
 
     const countConsecutiveFailures = (
       orderedDescRows: ReadonlyArray<{
@@ -679,6 +685,7 @@ export class TaskService extends ControlPlaneService {
         runs: summaryRuns,
         decisions: taskDecisions.filter((d) => d.status === "pending"),
         pendingPermissions,
+        pendingElicitations,
         artifacts: [],
         rewinds: [],
         reviews: pendingReviews,
@@ -814,6 +821,7 @@ export class TaskService extends ControlPlaneService {
       runs: taskRuns,
       decisions: taskDecisions,
       pendingPermissions,
+      pendingElicitations,
       artifacts: taskArtifacts,
       rewinds: activeRewinds,
       reviews: this.services.reviews.listReviews(taskId),
@@ -1102,22 +1110,9 @@ export class TaskService extends ControlPlaneService {
         }
 
         let mountId = createPrefixedId("mnt");
-        let initialHeadSha: string | null = null;
-        if (executor.getMountGitStatus) {
-          try {
-            const st = await executor.getMountGitStatus({
-              mountId,
-              mountSlug,
-              nodeId: targetNodeId,
-              worktreePath: mountResult.worktreePath,
-              branchName: mountResult.branchName,
-              baseRef: mountResult.baseRef,
-            });
-            initialHeadSha = st.headSha ?? null;
-          } catch {
-            // Best-effort HEAD capture at mount time
-          }
-        }
+        // Reuse the HEAD SHA already captured by `mountRepo` instead of triggering a redundant
+        // full-tree `git status` scan inside the task lock right after checkout.
+        const initialHeadSha: string | null = mountResult.headSha ?? null;
         const mountedAt = refs.mountedAt ?? Date.now();
 
         this.ctx.uow.run(() => {
@@ -1727,7 +1722,8 @@ export class TaskService extends ControlPlaneService {
         .where(
           and(
             eq(taskRepos.taskId, taskId),
-            eq(taskRepos.mountSlug, mountSlug),
+            input.mountId ? eq(taskRepos.id, input.mountId) : eq(taskRepos.mountSlug, mountSlug),
+            input.nodeId ? eq(taskRepos.nodeId, input.nodeId) : undefined,
             eq(taskRepos.status, "mounted"),
           ),
         )
@@ -1984,15 +1980,24 @@ export class TaskService extends ControlPlaneService {
     }
   }
 
-  async unmountTaskRepo(taskId: string, mountSlug: string, deleteBranch = false): Promise<void> {
-    return this.ctx.withTaskLock(taskId, async () => {
+  async unmountTaskRepo(
+    taskId: string,
+    mountSlug: string,
+    deleteBranch = false,
+    options?: { mountId?: string; nodeId?: string },
+  ): Promise<void> {
+    // Phase 1 (short task lock): look up active mount and resolve executor.
+    const prepared = await this.ctx.withTaskLock(taskId, async () => {
       const mount = this.ctx.db
         .select()
         .from(taskRepos)
         .where(
           and(
             eq(taskRepos.taskId, taskId),
-            eq(taskRepos.mountSlug, mountSlug),
+            options?.mountId
+              ? eq(taskRepos.id, options.mountId)
+              : eq(taskRepos.mountSlug, mountSlug),
+            options?.nodeId ? eq(taskRepos.nodeId, options.nodeId) : undefined,
             eq(taskRepos.status, "mounted"),
           ),
         )
@@ -2003,33 +2008,38 @@ export class TaskService extends ControlPlaneService {
           `Mounted repo '${mountSlug}' not found on task '${taskId}'`,
         );
       }
-
       const sourceGitDir = this.services.repos.resolveSourceGitDir(mount.nodeId, mount.repoId);
       const executor = this.services.nodes.getOnlineExecutor(mount.nodeId);
       const mountMode: MountMode = mount.mountMode === "direct" ? "direct" : "worktree";
-      await executor.unmountRepo({
-        taskId,
-        repoId: mount.repoId,
-        sourceGitDir,
-        worktreePath: mount.worktreePath,
-        branchName: mount.branchName,
-        mountMode,
-        deleteBranch: mountMode === "direct" ? false : deleteBranch,
-      });
+      return { mount, sourceGitDir, executor, mountMode };
+    });
 
+    // Phase 2 (outside task lock): dispose worktree / unlink direct mount on the node.
+    await prepared.executor.unmountRepo({
+      taskId,
+      repoId: prepared.mount.repoId,
+      sourceGitDir: prepared.sourceGitDir,
+      worktreePath: prepared.mount.worktreePath,
+      branchName: prepared.mount.branchName,
+      mountMode: prepared.mountMode,
+      deleteBranch: prepared.mountMode === "direct" ? false : deleteBranch,
+    });
+
+    // Phase 3 (short task lock): record unmounted state atomically.
+    await this.ctx.withTaskLock(taskId, async () => {
       const now = Date.now();
       this.ctx.uow.run(() => {
         this.ctx.db
           .update(taskRepos)
           .set({ status: "unmounted", unmountedAt: now })
-          .where(eq(taskRepos.id, mount.id))
+          .where(eq(taskRepos.id, prepared.mount.id))
           .run();
         this.ctx.db.update(tasks).set({ updatedAt: now }).where(eq(tasks.id, taskId)).run();
         this.ctx.insertEventInTx({
           taskId,
-          nodeId: mount.nodeId,
+          nodeId: prepared.mount.nodeId,
           type: "task.repo.unmounted",
-          payload: { mountId: mount.id, mountSlug, branchName: mount.branchName },
+          payload: { mountId: prepared.mount.id, mountSlug, branchName: prepared.mount.branchName },
           now,
         });
       });
@@ -2205,6 +2215,7 @@ export class TaskService extends ControlPlaneService {
   // --- Close & Burn-After-Use GC ---
 
   async closeTask(taskId: string, input: CloseTaskInput): Promise<TaskDetail> {
+    const closeStartedAt = Date.now();
     return this.ctx.withTaskLock(taskId, async () => {
       const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
       if (!task) {
@@ -2215,19 +2226,64 @@ export class TaskService extends ControlPlaneService {
       }
 
       // Guard against silently discarding uncommitted worktree edits when completing a task.
-      // Direct local mounts point to the user's own checkout and are never deleted on close.
+      // Direct local mounts point to the user's own checkout and are never scanned or deleted on close.
+      const dirtyCheckStartedAt = Date.now();
+      let dirtyCheckMs = 0;
+      let verifiedCleanAt: number | undefined;
       if (input.mode === "completed" && !input.force) {
-        const mountedRows = this.ctx.db
-          .select({ id: taskRepos.id, mountMode: taskRepos.mountMode })
+        const mountedWorktrees = this.ctx.db
+          .select()
           .from(taskRepos)
-          .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+          .where(
+            and(
+              eq(taskRepos.taskId, taskId),
+              eq(taskRepos.status, "mounted"),
+              ne(taskRepos.mountMode, "direct"),
+            ),
+          )
+          .orderBy(asc(taskRepos.mountedAt))
           .all();
-        const worktreeMountIds = new Set(
-          mountedRows.filter((m) => m.mountMode !== "direct").map((m) => m.id),
-        );
-        const statuses =
-          worktreeMountIds.size > 0
-            ? (await this.getTaskGitStatus(taskId)).filter((s) => worktreeMountIds.has(s.mountId))
+        const statuses: MountGitStatus[] =
+          mountedWorktrees.length > 0
+            ? await Promise.all(
+                mountedWorktrees.map(async (mount) => {
+                  const executor = this.ctx.executors.get(mount.nodeId);
+                  const nodeRow = this.ctx.db
+                    .select()
+                    .from(nodes)
+                    .where(eq(nodes.id, mount.nodeId))
+                    .get();
+                  if (
+                    !executor ||
+                    !nodeRow ||
+                    nodeRow.status !== "online" ||
+                    !executor.getMountGitStatus
+                  ) {
+                    return {
+                      mountId: mount.id,
+                      mountSlug: mount.mountSlug,
+                      nodeId: mount.nodeId,
+                      branchName: mount.branchName,
+                      baseRef: mount.baseRef,
+                      dirtyFilesCount: 0,
+                      stagedCount: 0,
+                      untrackedCount: 0,
+                      aheadCount: 0,
+                      hasUpstream: false,
+                      headSha: null,
+                      error: `Execution node '${mount.nodeId}' is offline`,
+                    };
+                  }
+                  return executor.getMountGitStatus({
+                    mountId: mount.id,
+                    mountSlug: mount.mountSlug,
+                    nodeId: mount.nodeId,
+                    worktreePath: mount.worktreePath,
+                    branchName: mount.branchName,
+                    baseRef: mount.baseRef,
+                  });
+                }),
+              )
             : [];
         const unknownMounts = statuses.filter((s) => s.error != null);
         if (unknownMounts.length > 0) {
@@ -2249,9 +2305,13 @@ export class TaskService extends ControlPlaneService {
             { dirtyMounts },
           );
         }
+        if (mountedWorktrees.length > 0) {
+          verifiedCleanAt = Date.now();
+        }
+        dirtyCheckMs = Date.now() - dirtyCheckStartedAt;
       }
 
-      // Cancel any in-flight runs first
+      // Cancel any in-flight runs in parallel first
       const liveRuns = this.ctx.db
         .select()
         .from(runs)
@@ -2268,16 +2328,30 @@ export class TaskService extends ControlPlaneService {
           ),
         )
         .all();
-      for (const r of liveRuns) {
-        this.services.runs.clearPendingPermissionsForRun(r.id);
-        this.services.runs.revokeTokensForRun(r.id);
-        const exec = this.ctx.executors.get(r.nodeId);
-        if (exec) {
-          await exec.cancelRun(r.id);
+      await Promise.all(
+        liveRuns.map(async (r) => {
+          this.services.runs.clearPendingPermissionsForRun(r.id);
+          this.services.runs.clearPendingElicitationsForRun(r.id);
+          this.services.runs.revokeTokensForRun(r.id);
+          const exec = this.ctx.executors.get(r.nodeId);
+          if (exec) {
+            await exec.cancelRun(r.id);
+          }
+        }),
+      );
+
+      // Close active task terminals BEFORE moving/removing worktrees so shell processes release
+      // directory handles cleanly (critical on Windows and prevents busy-handle retries).
+      await Promise.allSettled(
+        [...this.ctx.executors.values()].map((executor) => executor.closeTaskTerminals?.(taskId)),
+      );
+      for (const [sid, route] of this.terminalSessionRoutes.entries()) {
+        if (route.taskId === taskId) {
+          this.terminalSessionRoutes.delete(sid);
         }
       }
 
-      // Best-effort prune of hidden checkpoint refs before worktrees are removed
+      // Best-effort parallel prune of hidden checkpoint refs before worktrees are removed
       const mountedForPrune = this.ctx.db
         .select()
         .from(taskRepos)
@@ -2289,12 +2363,14 @@ export class TaskService extends ControlPlaneService {
         list.push(m.worktreePath);
         pruneByNode.set(m.nodeId, list);
       }
-      for (const [nodeId, worktreePaths] of pruneByNode.entries()) {
-        const execForPrune = this.ctx.executors.get(nodeId);
-        if (execForPrune?.pruneTaskCheckpoints && worktreePaths.length > 0) {
-          await execForPrune.pruneTaskCheckpoints({ taskId, worktreePaths }).catch(() => {});
-        }
-      }
+      await Promise.all(
+        [...pruneByNode.entries()].map(async ([nodeId, worktreePaths]) => {
+          const execForPrune = this.ctx.executors.get(nodeId);
+          if (execForPrune?.pruneTaskCheckpoints && worktreePaths.length > 0) {
+            await execForPrune.pruneTaskCheckpoints({ taskId, worktreePaths }).catch(() => {});
+          }
+        }),
+      );
 
       const now = Date.now();
 
@@ -2354,20 +2430,39 @@ export class TaskService extends ControlPlaneService {
         for (const nodeId of nodeIds) {
           const nodeMounts = mounts
             .filter((m) => m.nodeId === nodeId)
-            .map((m) => ({
-              repoId: m.repoId,
-              sourceGitDir: this.services.repos.resolveSourceGitDir(nodeId, m.repoId),
-              worktreePath: m.worktreePath,
-              branchName: m.branchName,
-              mountMode: m.mountMode === "direct" ? ("direct" as const) : ("worktree" as const),
-            }));
+            .map((m) => {
+              const repoRow = this.ctx.db
+                .select({ defaultBranch: repos.defaultBranch })
+                .from(repos)
+                .where(eq(repos.id, m.repoId))
+                .get();
+              return {
+                repoId: m.repoId,
+                sourceGitDir: this.services.repos.resolveSourceGitDir(nodeId, m.repoId),
+                worktreePath: m.worktreePath,
+                branchName: m.branchName,
+                baseRef: m.baseRef,
+                defaultBranch: repoRow?.defaultBranch ?? null,
+                mountMode: m.mountMode === "direct" ? ("direct" as const) : ("worktree" as const),
+              };
+            });
           const nodePgids = pgs.filter((p) => p.nodeId === nodeId).map((p) => p.pgid);
+
+          const effectiveBranchPolicy =
+            input.branchCleanupPolicy ??
+            (input.mode === "killed" && input.deleteBranches
+              ? "delete_all"
+              : input.mode === "completed"
+                ? "prune_merged"
+                : "keep");
 
           const payload: NodeCleanupTaskRequest = {
             taskId,
             mode: input.mode,
             force: input.force,
             deleteBranches: input.deleteBranches,
+            branchCleanupPolicy: effectiveBranchPolicy,
+            ...(verifiedCleanAt !== undefined ? { verifiedCleanAt } : {}),
             mounts: nodeMounts,
             pgids: nodePgids,
           };
@@ -2395,23 +2490,25 @@ export class TaskService extends ControlPlaneService {
         return [...nodeIds];
       });
 
-      // Flush under each node's outbox lock: a post-commit kick may already be delivering the
-      // cleanup command, and callers expect cleanup to have been attempted when this returns.
-      for (const nodeId of cleanupNodeIds) {
-        await this.services.outbox.flushNodeOutbox(nodeId);
-      }
-      for (const executor of this.ctx.executors.values()) {
-        try {
-          await executor.closeTaskTerminals?.(taskId);
-        } catch {
-          // Non-fatal: task cleanup also reaps terminal processes
-        }
-      }
-      for (const [sid, route] of this.terminalSessionRoutes.entries()) {
-        if (route.taskId === taskId) {
-          this.terminalSessionRoutes.delete(sid);
-        }
-      }
+      // Flush each node's task-scoped outbox lane in parallel so unrelated tasks on the same node
+      // never head-of-line block archiving, and callers see consistent unmounted/port-released state.
+      const flushStartedAt = Date.now();
+      await Promise.all(
+        cleanupNodeIds.map((nodeId) => this.services.outbox.flushNodeOutbox(nodeId, { taskId })),
+      );
+      const flushMs = Date.now() - flushStartedAt;
+      this.ctx.logger.info(
+        {
+          taskId,
+          mode: input.mode,
+          force: Boolean(input.force),
+          cleanupNodeCount: cleanupNodeIds.length,
+          dirtyCheckMs,
+          flushMs,
+          totalMs: Date.now() - closeStartedAt,
+        },
+        "Closed task",
+      );
       return this.getTask(taskId);
     });
   }
@@ -2421,6 +2518,7 @@ export class TaskService extends ControlPlaneService {
     restoredMounts: ReopenTaskRestoredMount[];
     skippedMounts: ReopenTaskSkippedMount[];
   }> {
+    const reopenStartedAt = Date.now();
     return this.ctx.withTaskLock(taskId, async () => {
       const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
       if (!task) {
@@ -2518,41 +2616,97 @@ export class TaskService extends ControlPlaneService {
         }
       }
 
-      const restoredMounts: ReopenTaskRestoredMount[] = [];
-      const skippedMounts: ReopenTaskSkippedMount[] = [];
+      type RestoreOutcome =
+        | { kind: "restored"; mount: ReopenTaskRestoredMount }
+        | { kind: "skipped"; mount: ReopenTaskSkippedMount };
 
-      for (const m of mountsToRestore) {
-        const mountMode: MountMode = m.mountMode === "direct" ? "direct" : "worktree";
-        const repoRow = this.ctx.db
-          .select({ id: repos.id })
-          .from(repos)
-          .where(eq(repos.id, m.repoId))
-          .get();
-        if (!repoRow) {
-          skippedMounts.push({
-            mountSlug: m.mountSlug,
-            repoId: m.repoId,
-            mountMode,
-            branchName: m.branchName,
-            reason: "repo_removed",
-            message: `Repository '${m.mountSlug}' is no longer registered.`,
-          });
-          continue;
-        }
+      const restoreOutcomes = await Promise.all(
+        mountsToRestore.map(async (m): Promise<RestoreOutcome> => {
+          const mountMode: MountMode = m.mountMode === "direct" ? "direct" : "worktree";
+          const repoRow = this.ctx.db
+            .select({ id: repos.id })
+            .from(repos)
+            .where(eq(repos.id, m.repoId))
+            .get();
+          if (!repoRow) {
+            return {
+              kind: "skipped",
+              mount: {
+                mountSlug: m.mountSlug,
+                repoId: m.repoId,
+                mountMode,
+                branchName: m.branchName,
+                reason: "repo_removed",
+                message: `Repository '${m.mountSlug}' is no longer registered.`,
+              },
+            };
+          }
 
-        if (!this.ctx.executors.has(m.nodeId)) {
-          skippedMounts.push({
-            mountSlug: m.mountSlug,
-            repoId: m.repoId,
-            mountMode,
-            branchName: m.branchName,
-            reason: "node_offline",
-            message: `Machine '${m.nodeId}' is offline.`,
-          });
-          continue;
-        }
+          if (!this.ctx.executors.has(m.nodeId)) {
+            return {
+              kind: "skipped",
+              mount: {
+                mountSlug: m.mountSlug,
+                repoId: m.repoId,
+                mountMode,
+                branchName: m.branchName,
+                reason: "node_offline",
+                message: `Machine '${m.nodeId}' is offline.`,
+              },
+            };
+          }
 
-        if (mountMode === "direct") {
+          if (mountMode === "direct") {
+            try {
+              const detailed = await this.mountTaskRepoDetailed(
+                taskId,
+                {
+                  repoRef: m.repoId,
+                  nodeId: m.nodeId,
+                  mountSlug: m.mountSlug,
+                  fetchRemote: false,
+                },
+                { preferredMountMode: "direct", skipTitleRefinement: true },
+              );
+              return {
+                kind: "restored",
+                mount: {
+                  mountSlug: detailed.mount.mountSlug,
+                  repoId: detailed.mount.repoId,
+                  mountMode: detailed.mount.mountMode,
+                  branchName: detailed.mount.branchName,
+                  fallbackReason: detailed.mountModeFallbackReason ?? null,
+                },
+              };
+            } catch (err) {
+              return {
+                kind: "skipped",
+                mount: {
+                  mountSlug: m.mountSlug,
+                  repoId: m.repoId,
+                  mountMode,
+                  branchName: m.branchName,
+                  reason: "mount_failed",
+                  message: err instanceof Error ? err.message : String(err),
+                },
+              };
+            }
+          }
+
+          if (previousStatus === "killed") {
+            return {
+              kind: "skipped",
+              mount: {
+                mountSlug: m.mountSlug,
+                repoId: m.repoId,
+                mountMode,
+                branchName: m.branchName,
+                reason: "branch_discarded",
+                message: `Temporary branch '${m.branchName}' was discarded when the task was closed.`,
+              },
+            };
+          }
+
           try {
             const detailed = await this.mountTaskRepoDetailed(
               taskId,
@@ -2560,74 +2714,58 @@ export class TaskService extends ControlPlaneService {
                 repoRef: m.repoId,
                 nodeId: m.nodeId,
                 mountSlug: m.mountSlug,
+                mountMode: "worktree",
+                baseRef: m.baseRef,
                 fetchRemote: false,
               },
-              { preferredMountMode: "direct", skipTitleRefinement: true },
+              { existingBranchName: m.branchName, skipTitleRefinement: true },
             );
-            restoredMounts.push({
-              mountSlug: detailed.mount.mountSlug,
-              repoId: detailed.mount.repoId,
-              mountMode: detailed.mount.mountMode,
-              branchName: detailed.mount.branchName,
-              fallbackReason: detailed.mountModeFallbackReason ?? null,
-            });
+            return {
+              kind: "restored",
+              mount: {
+                mountSlug: detailed.mount.mountSlug,
+                repoId: detailed.mount.repoId,
+                mountMode: detailed.mount.mountMode,
+                branchName: detailed.mount.branchName,
+                fallbackReason: null,
+              },
+            };
           } catch (err) {
-            skippedMounts.push({
-              mountSlug: m.mountSlug,
-              repoId: m.repoId,
-              mountMode,
-              branchName: m.branchName,
-              reason: "mount_failed",
-              message: err instanceof Error ? err.message : String(err),
-            });
+            const isMissing = err instanceof VaelError && err.code === "NOT_FOUND";
+            return {
+              kind: "skipped",
+              mount: {
+                mountSlug: m.mountSlug,
+                repoId: m.repoId,
+                mountMode,
+                branchName: m.branchName,
+                reason: isMissing ? "branch_missing" : "mount_failed",
+                message: err instanceof Error ? err.message : String(err),
+              },
+            };
           }
-          continue;
-        }
+        }),
+      );
 
-        if (previousStatus === "killed") {
-          skippedMounts.push({
-            mountSlug: m.mountSlug,
-            repoId: m.repoId,
-            mountMode,
-            branchName: m.branchName,
-            reason: "branch_discarded",
-            message: `Temporary branch '${m.branchName}' was discarded when the task was closed.`,
-          });
-          continue;
-        }
-
-        try {
-          const detailed = await this.mountTaskRepoDetailed(
-            taskId,
-            {
-              repoRef: m.repoId,
-              nodeId: m.nodeId,
-              mountSlug: m.mountSlug,
-              mountMode: "worktree",
-              baseRef: m.baseRef,
-              fetchRemote: false,
-            },
-            { existingBranchName: m.branchName, skipTitleRefinement: true },
-          );
-          restoredMounts.push({
-            mountSlug: detailed.mount.mountSlug,
-            repoId: detailed.mount.repoId,
-            mountMode: detailed.mount.mountMode,
-            branchName: detailed.mount.branchName,
-            fallbackReason: null,
-          });
-        } catch (err) {
-          const isMissing = err instanceof VaelError && err.code === "NOT_FOUND";
-          skippedMounts.push({
-            mountSlug: m.mountSlug,
-            repoId: m.repoId,
-            mountMode,
-            branchName: m.branchName,
-            reason: isMissing ? "branch_missing" : "mount_failed",
-            message: err instanceof Error ? err.message : String(err),
-          });
+      const restoredMounts: ReopenTaskRestoredMount[] = [];
+      const skippedMounts: ReopenTaskSkippedMount[] = [];
+      for (const outcome of restoreOutcomes) {
+        if (outcome.kind === "restored") {
+          restoredMounts.push(outcome.mount);
+        } else {
+          skippedMounts.push(outcome.mount);
         }
       }
+
+      this.ctx.logger.info(
+        {
+          taskId,
+          restoredCount: restoredMounts.length,
+          skippedCount: skippedMounts.length,
+          totalMs: Date.now() - reopenStartedAt,
+        },
+        "Reopened task",
+      );
 
       return {
         task: this.getTask(taskId),
@@ -2664,20 +2802,23 @@ export class TaskService extends ControlPlaneService {
           ),
         )
         .all();
-      for (const r of liveRuns) {
-        this.services.runs.clearPendingPermissionsForRun(r.id);
-        this.services.runs.revokeTokensForRun(r.id);
-        const exec = this.ctx.executors.get(r.nodeId);
-        if (exec) {
-          await exec.cancelRun(r.id).catch(() => {});
-        }
-        this.services.runs.releaseRunResources(r);
-      }
+      await Promise.all(
+        liveRuns.map(async (r) => {
+          this.services.runs.clearPendingPermissionsForRun(r.id);
+          this.services.runs.clearPendingElicitationsForRun(r.id);
+          this.services.runs.revokeTokensForRun(r.id);
+          const exec = this.ctx.executors.get(r.nodeId);
+          if (exec) {
+            await exec.cancelRun(r.id).catch(() => {});
+          }
+          this.services.runs.releaseRunResources(r);
+        }),
+      );
 
-      // Close terminals on every executor
-      for (const executor of this.ctx.executors.values()) {
-        await executor.closeTaskTerminals?.(taskId).catch(() => {});
-      }
+      // Close terminals on every executor in parallel
+      await Promise.allSettled(
+        [...this.ctx.executors.values()].map((executor) => executor.closeTaskTerminals?.(taskId)),
+      );
       for (const [sid, route] of this.terminalSessionRoutes.entries()) {
         if (route.taskId === taskId) {
           this.terminalSessionRoutes.delete(sid);
@@ -2701,19 +2842,21 @@ export class TaskService extends ControlPlaneService {
         .where(and(eq(processGroups.taskId, taskId), eq(processGroups.alive, 1)))
         .all();
 
-      // Best-effort prune hidden checkpoint refs before removing worktrees
+      // Best-effort parallel prune of hidden checkpoint refs before removing worktrees
       const pruneByNode = new Map<string, string[]>();
       for (const m of activeMounts) {
         const list = pruneByNode.get(m.nodeId) ?? [];
         list.push(m.worktreePath);
         pruneByNode.set(m.nodeId, list);
       }
-      for (const [nodeId, worktreePaths] of pruneByNode.entries()) {
-        const execForPrune = this.ctx.executors.get(nodeId);
-        if (execForPrune?.pruneTaskCheckpoints && worktreePaths.length > 0) {
-          await execForPrune.pruneTaskCheckpoints({ taskId, worktreePaths }).catch(() => {});
-        }
-      }
+      await Promise.all(
+        [...pruneByNode.entries()].map(async ([nodeId, worktreePaths]) => {
+          const execForPrune = this.ctx.executors.get(nodeId);
+          if (execForPrune?.pruneTaskCheckpoints && worktreePaths.length > 0) {
+            await execForPrune.pruneTaskCheckpoints({ taskId, worktreePaths }).catch(() => {});
+          }
+        }),
+      );
 
       const cleanupNodeIds = new Set<string>();
       for (const m of allMounts) cleanupNodeIds.add(m.nodeId);
@@ -2723,38 +2866,40 @@ export class TaskService extends ControlPlaneService {
       if (this.ctx.executors.has(this.ctx.localNodeId)) cleanupNodeIds.add(this.ctx.localNodeId);
 
       const offlineCleanups: Array<{ nodeId: string; payload: NodeCleanupTaskRequest }> = [];
-      for (const nodeId of cleanupNodeIds) {
-        const nodeMounts = activeMounts
-          .filter((m) => m.nodeId === nodeId)
-          .map((m) => ({
-            repoId: m.repoId,
-            sourceGitDir: this.services.repos.resolveSourceGitDir(nodeId, m.repoId),
-            worktreePath: m.worktreePath,
-            branchName: m.branchName,
-            mountMode: m.mountMode === "direct" ? ("direct" as const) : ("worktree" as const),
-          }));
-        const nodePgids = pgs.filter((p) => p.nodeId === nodeId).map((p) => p.pgid);
-        const payload: NodeCleanupTaskRequest = {
-          taskId,
-          mode: "killed",
-          force: input.force,
-          deleteBranches: input.deleteBranches,
-          removeTaskDir: true,
-          mounts: nodeMounts,
-          pgids: nodePgids,
-        };
-        const exec = this.ctx.executors.get(nodeId);
-        if (exec) {
-          await exec.cleanupTask(payload).catch((err) => {
-            this.ctx.logger.warn(
-              { err, taskId, nodeId },
-              "Failed to clean up task directory during delete",
-            );
-          });
-        } else if (nodeMounts.length > 0 || nodePgids.length > 0) {
-          offlineCleanups.push({ nodeId, payload });
-        }
-      }
+      await Promise.all(
+        [...cleanupNodeIds].map(async (nodeId) => {
+          const nodeMounts = activeMounts
+            .filter((m) => m.nodeId === nodeId)
+            .map((m) => ({
+              repoId: m.repoId,
+              sourceGitDir: this.services.repos.resolveSourceGitDir(nodeId, m.repoId),
+              worktreePath: m.worktreePath,
+              branchName: m.branchName,
+              mountMode: m.mountMode === "direct" ? ("direct" as const) : ("worktree" as const),
+            }));
+          const nodePgids = pgs.filter((p) => p.nodeId === nodeId).map((p) => p.pgid);
+          const payload: NodeCleanupTaskRequest = {
+            taskId,
+            mode: "killed",
+            force: input.force,
+            deleteBranches: input.deleteBranches,
+            removeTaskDir: true,
+            mounts: nodeMounts,
+            pgids: nodePgids,
+          };
+          const exec = this.ctx.executors.get(nodeId);
+          if (exec) {
+            await exec.cleanupTask(payload).catch((err) => {
+              this.ctx.logger.warn(
+                { err, taskId, nodeId },
+                "Failed to clean up task directory during delete",
+              );
+            });
+          } else if (nodeMounts.length > 0 || nodePgids.length > 0) {
+            offlineCleanups.push({ nodeId, payload });
+          }
+        }),
+      );
 
       const attachmentPaths = this.ctx.db
         .select({ storageRelPath: attachments.storageRelPath })
@@ -3116,5 +3261,258 @@ export class TaskService extends ControlPlaneService {
 
     await this.services.decisions.recoverContinuations(nodeId);
     return result;
+  }
+
+  /**
+   * Generates a distilled handoff brief and suggested title for continuing a long conversation in
+   * a fresh task. Uses the configured utility model when available and falls back cleanly to the
+   * structured `buildFullProviderHandoff` summary when utility inference is disabled or unavailable.
+   */
+  async previewTaskForkSummary(taskId: string): Promise<TaskForkSummaryResult> {
+    const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!task) {
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+    }
+
+    const allRunRows = this.ctx.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.taskId, taskId), isNull(runs.supersededByRewindId)))
+      .orderBy(asc(runs.createdAt), asc(runs.id))
+      .all();
+    const transcriptMap = this.ctx.getRunTranscriptJsonMap(allRunRows);
+    const handoffRuns = allRunRows.map((r) => ({
+      ...r,
+      transcriptJson: transcriptMap.get(r.id) ?? r.transcriptJson,
+    }));
+
+    const mountedRows = this.ctx.db
+      .select({
+        repoId: taskRepos.repoId,
+        mountSlug: taskRepos.mountSlug,
+        mountMode: taskRepos.mountMode,
+        branchName: taskRepos.branchName,
+        baseRef: taskRepos.baseRef,
+        worktreePath: taskRepos.worktreePath,
+        repoSlug: repos.slug,
+      })
+      .from(taskRepos)
+      .innerJoin(repos, eq(repos.id, taskRepos.repoId))
+      .where(and(eq(taskRepos.taskId, taskId), eq(taskRepos.status, "mounted")))
+      .all();
+
+    const taskDecisions = this.ctx.db
+      .select()
+      .from(decisions)
+      .where(eq(decisions.taskId, taskId))
+      .orderBy(asc(decisions.createdAt))
+      .all();
+
+    const taskArtifacts = this.ctx.db
+      .select()
+      .from(artifacts)
+      .where(eq(artifacts.taskId, taskId))
+      .orderBy(asc(artifacts.createdAt))
+      .all();
+
+    const fullHandoff = buildFullProviderHandoff({
+      taskId: task.id,
+      taskTitle: task.title,
+      allRuns: handoffRuns,
+      mounts: mountedRows.map((m) => ({
+        mountSlug: m.mountSlug,
+        branchName: m.branchName,
+        baseRef: m.baseRef,
+        worktreePath: m.worktreePath,
+      })),
+      decisions: taskDecisions,
+      artifacts: taskArtifacts,
+      maxChars: 24_000,
+    });
+
+    const sourceRunCount = allRunRows.filter(
+      (r) => !r.parentRunId && !isSideRunTrigger(r.triggerKind),
+    ).length;
+
+    const baseTitle = task.title.replace(/\s*\(cont\.?\)\s*$/i, "").trim();
+    let suggestedTitle = baseTitle ? `${baseTitle} (cont.)` : "Continued task";
+    let summaryMd =
+      fullHandoff?.markdown?.trim() ||
+      (task.specMd.trim()
+        ? task.specMd.trim()
+        : `Continuing work from task "${task.title}" (${task.id}).`);
+    let usedUtilityModel = false;
+
+    if (fullHandoff?.markdown) {
+      const distillPrompt = [
+        "Distill the following engineering task conversation into a crisp, high-signal handoff brief for continuing the work in a fresh conversation.",
+        "Preserve the user's primary language (e.g., Chinese if the user wrote in Chinese, English if in English).",
+        "Output EXACTLY two sections:",
+        "TITLE: <concise continuation title, max 60 chars, no quotes>",
+        "SUMMARY:",
+        "<concise Markdown covering: 1) Goal, 2) Completed work & key decisions, 3) Relevant files / branches / state, 4) Open items & recommended next step>",
+        "",
+        "---",
+        fullHandoff.markdown.slice(0, 20_000),
+      ].join("\n");
+
+      const distilled = await this.services.titles
+        .completeUtilityText(distillPrompt, {
+          preferredNodeId: task.preferredNodeId,
+          preferredAgentId: task.defaultAgentId,
+          maxOutputChars: 6_000,
+          timeoutMs: 30_000,
+          validate: (text: string) => text.trim().length >= 40,
+        })
+        .catch(() => null);
+
+      if (distilled?.text) {
+        const raw = distilled.text.trim();
+        const titleMatch = /^TITLE:\s*(.+)$/im.exec(raw);
+        const summaryMatch = /^SUMMARY:\s*([\s\S]+)$/im.exec(raw);
+        if (titleMatch?.[1]?.trim()) {
+          suggestedTitle = titleMatch[1]
+            .trim()
+            .replace(/^["'`]+|["'`]+$/g, "")
+            .slice(0, 120);
+        }
+        if (summaryMatch?.[1]?.trim()) {
+          summaryMd = summaryMatch[1].trim();
+          usedUtilityModel = true;
+        } else if (raw.length >= 40) {
+          summaryMd = raw;
+          usedUtilityModel = true;
+        }
+      }
+    }
+
+    return {
+      sourceTaskId: task.id,
+      suggestedTitle,
+      summaryMd,
+      sourceRunCount,
+      usedUtilityModel,
+      mountedRepos: mountedRows.map((m) => ({
+        repoId: m.repoId,
+        repoSlug: m.repoSlug,
+        mountSlug: m.mountSlug,
+        mountMode: m.mountMode === "direct" ? "direct" : "worktree",
+        branchName: m.branchName,
+      })),
+    };
+  }
+
+  /**
+   * Creates a fresh task seeded with a distilled handoff summary from `sourceTaskId`, optionally
+   * mounting the source task's repositories and archiving the original long-running task.
+   */
+  async forkTask(sourceTaskId: string, input: ForkTaskInput): Promise<ForkTaskResult> {
+    const sourceTask = this.ctx.db.select().from(tasks).where(eq(tasks.id, sourceTaskId)).get();
+    if (!sourceTask) {
+      throw new VaelError("NOT_FOUND", `Task '${sourceTaskId}' not found`);
+    }
+
+    const sourceMounts = this.ctx.db
+      .select({
+        repoId: taskRepos.repoId,
+        nodeId: taskRepos.nodeId,
+        mountSlug: taskRepos.mountSlug,
+        mountMode: taskRepos.mountMode,
+        branchName: taskRepos.branchName,
+        repoSlug: repos.slug,
+      })
+      .from(taskRepos)
+      .innerJoin(repos, eq(repos.id, taskRepos.repoId))
+      .where(and(eq(taskRepos.taskId, sourceTaskId), eq(taskRepos.status, "mounted")))
+      .all();
+
+    const specSections = [
+      `> Continued from task **${sourceTask.title}** (\`${sourceTask.id}\`).`,
+      "",
+      input.summaryMd.trim(),
+    ].filter((part, idx, arr) => part.length > 0 || (idx > 0 && idx < arr.length - 1));
+
+    const newTask = await this.createTask({
+      title: input.title.trim(),
+      specMd: specSections.join("\n"),
+      defaultAgentId: input.defaultAgentId ?? sourceTask.defaultAgentId ?? undefined,
+      defaultModel: input.defaultModel ?? sourceTask.defaultModel ?? undefined,
+      preferredNodeId: sourceTask.preferredNodeId ?? undefined,
+      providerOptions: {},
+      initialRepos: [],
+      autoStart: false,
+      asyncStart: false,
+      cwdScope: ".",
+    });
+
+    const mountedRepos: string[] = [];
+    const skippedRepos: Array<{ slug: string; reason: string }> = [];
+
+    if (input.mountStrategy !== "none" && sourceMounts.length > 0) {
+      for (const m of sourceMounts) {
+        try {
+          const baseRef =
+            input.mountStrategy === "reuse_branch" && m.branchName ? m.branchName : undefined;
+          await this.mountTaskRepoDetailed(
+            newTask.id,
+            {
+              repoRef: m.repoId,
+              nodeId: m.nodeId,
+              mountSlug: m.mountSlug,
+              mountMode: input.mountStrategy === "reuse_branch" ? "worktree" : undefined,
+              ...(baseRef ? { baseRef } : {}),
+              fetchRemote: false,
+            },
+            { skipTitleRefinement: true },
+          );
+          mountedRepos.push(m.repoSlug);
+        } catch (err) {
+          skippedRepos.push({
+            slug: m.repoSlug,
+            reason: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+
+    let sourceArchived = false;
+    if (input.archiveSource && !isClosedTaskStatus(sourceTask.status)) {
+      try {
+        await this.closeTask(sourceTaskId, {
+          mode: "completed",
+          deleteBranches: false,
+          force: false,
+        });
+        sourceArchived = true;
+      } catch (err) {
+        this.ctx.logger.warn(
+          { err, sourceTaskId, newTaskId: newTask.id },
+          "Forked task created, but archiving source task failed (dirty worktree or active run)",
+        );
+      }
+    }
+
+    const now = Date.now();
+    this.ctx.uow.run(() => {
+      this.ctx.insertEventInTx({
+        taskId: newTask.id,
+        type: "task.forked",
+        payload: {
+          sourceTaskId,
+          targetTaskId: newTask.id,
+          mountStrategy: input.mountStrategy,
+          sourceArchived,
+        },
+        now,
+      });
+    });
+
+    return {
+      task: this.getTask(newTask.id),
+      sourceTaskId,
+      sourceArchived,
+      mountedRepos,
+      skippedRepos,
+    };
   }
 }

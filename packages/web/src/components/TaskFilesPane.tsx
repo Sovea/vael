@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import type { TaskDetail, TaskFileEntry, TaskRepoDiff } from "@vael/shared";
 import {
   ChevronDown,
@@ -83,10 +84,38 @@ export function TaskFilesPane({
 }: {
   task: TaskDetail;
   taskDiffs: TaskRepoDiff[];
-  onSelectFile: (filePath: string, options?: { pinned?: boolean }) => void;
+  onSelectFile: (filePath: string, options?: { pinned?: boolean; nodeId?: string }) => void;
 }) {
+  const { t } = useT();
   const { isCompact } = useViewport();
+  const nodes = useVaelStore((s) => s.nodes);
   const openDiffForFile = useVaelStore((s) => s.openDiffForFile);
+  const maxFileDownloadSizeMb = useVaelStore((s) => s.settings.maxFileDownloadSizeMb);
+
+  const participatingNodes = useMemo(() => {
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const seen = new Set<string>();
+    const list: Array<{ id: string; name: string }> = [];
+    const add = (id: string | null | undefined) => {
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      const found = byId.get(id);
+      list.push({ id, name: found?.name ?? id });
+    };
+    add(task.preferredNodeId);
+    for (const m of task.mounts) {
+      if (m.status === "mounted") add(m.nodeId);
+    }
+    for (const r of task.runs) {
+      add(r.nodeId);
+    }
+    return list;
+  }, [nodes, task.preferredNodeId, task.mounts, task.runs]);
+  const [selectedNodeId, setSelectedNodeId] = useState<string>("");
+  const effectiveNodeId =
+    selectedNodeId && participatingNodes.some((n) => n.id === selectedNodeId)
+      ? selectedNodeId
+      : participatingNodes[0]?.id;
 
   const [entriesByDir, setEntriesByDir] = useState<Record<string, TaskFileEntry[]>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
@@ -119,6 +148,7 @@ export function TaskFilesPane({
         const res = await vaelApi.listTaskFiles(task.id, {
           relativeDir,
           showHidden: hidden,
+          nodeId: effectiveNodeId,
         });
         setEntriesByDir((prev) => ({ ...prev, [relativeDir]: res.entries }));
         return res.entries;
@@ -131,7 +161,7 @@ export function TaskFilesPane({
         setLoadingDirs((prev) => ({ ...prev, [relativeDir]: false }));
       }
     },
-    [task.id, showHidden],
+    [task.id, showHidden, effectiveNodeId],
   );
 
   // Initial root load + auto-expand `repos` folder when present so mounted repos are 1 click away
@@ -179,28 +209,36 @@ export function TaskFilesPane({
         const result = await downloadTaskFile(task.id, entry.path, {
           filename: entry.name,
           sizeBytes: entry.sizeBytes,
+          maxBytes: maxFileDownloadSizeMb * 1024 * 1024,
+          nodeId: effectiveNodeId,
         });
         toast.success(
-          `Downloaded ${result.filename}`,
+          t("inspector.files.downloadedToast", { filename: result.filename }),
           result.sizeBytes !== null ? formatFileSize(result.sizeBytes) : undefined,
         );
       } catch (err) {
-        toast.error("Failed to download file", err instanceof Error ? err.message : String(err));
+        toast.error(
+          t("inspector.files.downloadFailed"),
+          err instanceof Error ? err.message : String(err),
+        );
       } finally {
         setDownloadingPath((curr) => (curr === entry.path ? null : curr));
       }
     },
-    [downloadingPath, task.id],
+    [downloadingPath, maxFileDownloadSizeMb, task.id, effectiveNodeId, t],
   );
 
-  const handleCopyPath = useCallback(async (targetPath: string) => {
-    try {
-      await navigator.clipboard.writeText(targetPath);
-      toast.success(`Copied ${targetPath}`);
-    } catch {
-      toast.error("Could not copy path");
-    }
-  }, []);
+  const handleCopyPath = useCallback(
+    async (targetPath: string) => {
+      try {
+        await navigator.clipboard.writeText(targetPath);
+        toast.success(t("inspector.files.copiedPathToast", { path: targetPath }));
+      } catch {
+        toast.error(t("inspector.files.copyPathFailed"));
+      }
+    },
+    [t],
+  );
 
   function openRowContextMenu(entry: TaskFileEntry, x: number, y: number) {
     setContextMenu({ entry, x, y });
@@ -217,10 +255,12 @@ export function TaskFilesPane({
     const { entry } = contextMenu;
     if (entry.kind === "dir") {
       const isExpanded = Boolean(expandedDirs[entry.path]);
-      return [
+      const dirItems: ActionMenuItem[] = [
         {
           id: "toggle",
-          label: isExpanded ? "Collapse folder" : "Expand folder",
+          label: isExpanded
+            ? t("inspector.files.collapseFolder")
+            : t("inspector.files.expandFolder"),
           icon: isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />,
           onSelect: () => {
             setContextMenu(null);
@@ -229,7 +269,7 @@ export function TaskFilesPane({
         },
         {
           id: "refresh-dir",
-          label: "Refresh folder",
+          label: t("inspector.files.refreshFolder"),
           icon: <RefreshCw size={12} />,
           onSelect: () => {
             setContextMenu(null);
@@ -238,42 +278,58 @@ export function TaskFilesPane({
           },
         },
         { type: "separator", id: "sep-dir" },
-        {
-          id: "copy-dir-path",
-          label: "Copy path",
+      ];
+      if (entry.absolutePath) {
+        const absPath = entry.absolutePath;
+        dirItems.push({
+          id: "copy-dir-absolute-path",
+          label: t("inspector.files.copyAbsolutePath"),
           icon: <Copy size={12} />,
           onSelect: () => {
             setContextMenu(null);
-            void handleCopyPath(entry.path);
+            void handleCopyPath(absPath);
           },
+        });
+      }
+      dirItems.push({
+        id: "copy-dir-relative-path",
+        label: t("inspector.files.copyRelativePath"),
+        icon: <Copy size={12} />,
+        onSelect: () => {
+          setContextMenu(null);
+          void handleCopyPath(entry.path);
         },
-      ];
+      });
+      return dirItems;
     }
 
     const diffMatch = changedFileMap.get(entry.path);
     const items: ActionMenuItem[] = [
       {
         id: "open",
-        label: "Open",
+        label: t("common.actions.open"),
         icon: <Eye size={13} />,
         onSelect: () => {
           setContextMenu(null);
-          onSelectFile(entry.path, { pinned: false });
+          onSelectFile(entry.path, { pinned: false, nodeId: effectiveNodeId });
         },
       },
       {
         id: "pin",
-        label: "Open in pinned tab",
+        label: t("inspector.files.openPinned"),
         icon: <Pin size={12} />,
         onSelect: () => {
           setContextMenu(null);
-          onSelectFile(entry.path, { pinned: true });
+          onSelectFile(entry.path, { pinned: true, nodeId: effectiveNodeId });
         },
       },
       { type: "separator", id: "sep-file" },
       {
         id: "download",
-        label: downloadingPath === entry.path ? "Downloading…" : "Download",
+        label:
+          downloadingPath === entry.path
+            ? t("inspector.files.downloading")
+            : t("inspector.files.download"),
         icon: <Download size={13} />,
         shortcut: entry.sizeBytes !== null ? formatFileSize(entry.sizeBytes) : undefined,
         disabled: downloadingPath === entry.path,
@@ -282,21 +338,33 @@ export function TaskFilesPane({
           void handleDownloadEntry(entry);
         },
       },
-      {
-        id: "copy-path",
-        label: "Copy path",
+    ];
+    if (entry.absolutePath) {
+      const absPath = entry.absolutePath;
+      items.push({
+        id: "copy-absolute-path",
+        label: t("inspector.files.copyAbsolutePath"),
         icon: <Copy size={12} />,
         onSelect: () => {
           setContextMenu(null);
-          void handleCopyPath(entry.path);
+          void handleCopyPath(absPath);
         },
+      });
+    }
+    items.push({
+      id: "copy-relative-path",
+      label: t("inspector.files.copyRelativePath"),
+      icon: <Copy size={12} />,
+      onSelect: () => {
+        setContextMenu(null);
+        void handleCopyPath(entry.path);
       },
-    ];
+    });
 
     if (diffMatch) {
       items.push({
         id: "view-diff",
-        label: "View diff",
+        label: t("inspector.preview.viewDiff"),
         icon: <FileDiff size={13} />,
         onSelect: () => {
           setContextMenu(null);
@@ -318,6 +386,8 @@ export function TaskFilesPane({
     onSelectFile,
     openDiffForFile,
     task.id,
+    effectiveNodeId,
+    t,
   ]);
 
   const normalizedFilter = filterText.trim().toLowerCase();
@@ -397,8 +467,10 @@ export function TaskFilesPane({
             className={styles.treeRowMain}
             style={{ paddingLeft: 26 + depth * 14 }}
             title={entry.path}
-            onClick={() => onSelectFile(entry.path, { pinned: false })}
-            onDoubleClick={() => onSelectFile(entry.path, { pinned: true })}
+            onClick={() => onSelectFile(entry.path, { pinned: false, nodeId: effectiveNodeId })}
+            onDoubleClick={() =>
+              onSelectFile(entry.path, { pinned: true, nodeId: effectiveNodeId })
+            }
             onContextMenu={(e) => handleRowContextMenu(e, entry)}
           >
             <span className={styles.treeRowLeft}>
@@ -408,7 +480,12 @@ export function TaskFilesPane({
               </span>
             </span>
             <span className={ui.row} style={{ gap: 6, flexShrink: 0 }}>
-              {isChanged && <span className={styles.treeChangedDot} title="Modified in diff" />}
+              {isChanged && (
+                <span
+                  className={styles.treeChangedDot}
+                  title={t("inspector.files.modifiedInDiff")}
+                />
+              )}
               {entry.sizeBytes !== null && (
                 <span className={styles.treeSize}>{formatFileSize(entry.sizeBytes)}</span>
               )}
@@ -420,7 +497,7 @@ export function TaskFilesPane({
               type="button"
               className={styles.rowActionBtn}
               data-always-visible="true"
-              aria-label={`Actions for ${entry.name}`}
+              aria-label={t("inspector.files.actionsFor", { name: entry.name })}
               onClick={(e) => {
                 e.stopPropagation();
                 const rect = e.currentTarget.getBoundingClientRect();
@@ -434,8 +511,8 @@ export function TaskFilesPane({
               type="button"
               className={styles.rowActionBtn}
               data-hover-only="true"
-              title={`Download ${entry.name}`}
-              aria-label={`Download ${entry.name}`}
+              title={t("inspector.files.downloadFileAria", { name: entry.name })}
+              aria-label={t("inspector.files.downloadFileAria", { name: entry.name })}
               disabled={downloadingPath === entry.path}
               onClick={(e) => {
                 e.stopPropagation();
@@ -460,10 +537,10 @@ export function TaskFilesPane({
           <input
             type="text"
             className={styles.treeSearchInput}
-            placeholder="Filter loaded files..."
+            placeholder={t("inspector.files.filterPlaceholder")}
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
-            aria-label="Filter loaded files"
+            aria-label={t("inspector.files.filterAria")}
           />
           {filterText && (
             <button
@@ -475,7 +552,7 @@ export function TaskFilesPane({
                 padding: 0,
                 display: "inline-flex",
               }}
-              aria-label="Clear filter"
+              aria-label={t("inspector.files.clearFilter")}
               onClick={() => setFilterText("")}
             >
               <X size={11} />
@@ -487,8 +564,10 @@ export function TaskFilesPane({
           type="button"
           className={`${ui.btn} ${ui.btnGhost}`}
           style={{ padding: "4px 6px" }}
-          title={showHidden ? "Hide dotfiles" : "Show hidden files"}
-          aria-label={showHidden ? "Hide dotfiles" : "Show hidden files"}
+          title={showHidden ? t("inspector.files.hideDotfiles") : t("inspector.files.showHidden")}
+          aria-label={
+            showHidden ? t("inspector.files.hideDotfiles") : t("inspector.files.showHidden")
+          }
           onClick={() => setShowHidden((v) => !v)}
         >
           {showHidden ? <Eye size={13} /> : <EyeOff size={13} />}
@@ -498,13 +577,48 @@ export function TaskFilesPane({
           type="button"
           className={`${ui.btn} ${ui.btnGhost}`}
           style={{ padding: "4px 6px" }}
-          title="Refresh workspace tree"
-          aria-label="Refresh workspace tree"
+          title={t("inspector.files.refreshTree")}
+          aria-label={t("inspector.files.refreshTree")}
           onClick={handleRefresh}
         >
           <RefreshCw size={12} />
         </button>
       </div>
+
+      {participatingNodes.length > 1 && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 4,
+            padding: "5px 10px",
+            borderBottom: "1px solid var(--border-hairline)",
+            overflowX: "auto",
+            flexShrink: 0,
+          }}
+        >
+          {participatingNodes.map((node) => {
+            const active = node.id === effectiveNodeId;
+            return (
+              <button
+                key={node.id}
+                type="button"
+                className={`${ui.btn} ${ui.btnGhost}`}
+                style={{
+                  padding: "2px 8px",
+                  fontSize: 11,
+                  fontWeight: active ? 560 : 480,
+                  color: active ? "var(--text-primary)" : "var(--text-muted)",
+                  background: active ? "var(--bg-surface-hover)" : "transparent",
+                }}
+                onClick={() => setSelectedNodeId(node.id)}
+              >
+                {node.name}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       <div className={styles.treeList}>
         {error ? (
@@ -512,9 +626,9 @@ export function TaskFilesPane({
             {error}
           </div>
         ) : loadingDirs[""] && rootEntries.length === 0 ? (
-          <div className={ui.emptyState}>Loading workspace files...</div>
+          <div className={ui.emptyState}>{t("inspector.files.loading")}</div>
         ) : rootEntries.length === 0 ? (
-          <div className={ui.emptyState}>No files in this task workspace yet.</div>
+          <div className={ui.emptyState}>{t("inspector.files.empty")}</div>
         ) : (
           renderEntries("", 0)
         )}
@@ -527,7 +641,11 @@ export function TaskFilesPane({
         }}
         anchorPoint={contextMenu ? { x: contextMenu.x, y: contextMenu.y } : null}
         items={contextMenuItems}
-        ariaLabel={contextMenu ? `Actions for ${contextMenu.entry.name}` : "File actions"}
+        ariaLabel={
+          contextMenu
+            ? t("inspector.files.actionsFor", { name: contextMenu.entry.name })
+            : t("inspector.files.fileActionsAria")
+        }
       />
     </div>
   );

@@ -1,6 +1,12 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { NodeRpcSession } from "../src/node-rpc-session.js";
 import {
+  buildDetachedUpdaterHelperScript,
   buildUpdateProcessEnv,
+  parseRestartCliJsonOutput,
   queryLatestPackageVersion,
   resolveUpdateProcessEnv,
 } from "../src/package-update.js";
@@ -216,5 +222,122 @@ describe("Unified toolchain environment & registry update resolution", () => {
     });
     expect(execCalled).toBe(true);
     expect(fallbackLatest).toBe("1.2.3");
+
+    // Prerelease install tracks dist-tags.next when newer than dist-tags.latest
+    const prereleaseLatest = await queryLatestPackageVersion({
+      packageName: "@sovea/vael",
+      registryUrl: "https://registry.npmjs.org/",
+      updateStrategy: "npm",
+      currentVersion: "0.1.0-alpha.0",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({ "dist-tags": { latest: "0.0.1-stage.0", next: "0.1.0-alpha.1" } }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+    });
+    expect(prereleaseLatest).toBe("0.1.0-alpha.1");
+  });
+
+  it("validates structured JSON restart output and rejects silent empty exit-0 no-ops", () => {
+    expect(
+      parseRestartCliJsonOutput(
+        JSON.stringify({
+          restarted: true,
+          pid: 4321,
+          appVersion: "0.2.0-beta.8",
+          ready: true,
+          backend: "windows-task",
+        }),
+        "node restart",
+      ),
+    ).toEqual({
+      restarted: true,
+      pid: 4321,
+      appVersion: "0.2.0-beta.8",
+      ready: true,
+      backend: "windows-task",
+    });
+
+    // Tolerates leading log lines before trailing JSON object
+    expect(
+      parseRestartCliJsonOutput(
+        'Draining vael-node...\n{\n  "restarted": true,\n  "pid": 99,\n  "appVersion": "0.3.0",\n  "ready": true\n}\n',
+        "node restart",
+      ),
+    ).toEqual({
+      restarted: true,
+      pid: 99,
+      appVersion: "0.3.0",
+      ready: true,
+      backend: null,
+    });
+
+    expect(() => parseRestartCliJsonOutput("", "node restart")).toThrow(/produced no output/);
+    expect(() => parseRestartCliJsonOutput("   \n", "node restart")).toThrow(/produced no output/);
+    expect(() => parseRestartCliJsonOutput("plain text", "node restart")).toThrow(
+      /did not return valid JSON/,
+    );
+    expect(() =>
+      parseRestartCliJsonOutput(JSON.stringify({ restarted: false }), "node restart"),
+    ).toThrow(/did not confirm restart/);
+  });
+
+  it("generates detached updater script with --json verification, undrain recovery, and co-located node restart", () => {
+    const script = buildDetachedUpdaterHelperScript({
+      kind: "daemon",
+      packageName: "@sovea/vael",
+      targetVersion: "beta",
+      registryUrl: "https://registry.npmjs.org",
+      updateStrategy: "pnpm",
+      dataDir: "/tmp/vael-daemon",
+      coLocatedNodeDataDir: "/tmp/vael-node",
+      childEnv: { PATH: "/usr/local/bin:/usr/bin" },
+      platform: "linux",
+    });
+
+    expect(script).toContain('"--json"');
+    expect(script).toContain('"restart"');
+    expect(script).toContain('"--wait-idle"');
+    expect(script).toContain('"undrain"');
+    expect(script).toContain("parseRestartJson");
+    expect(script).toContain("restart-co-located-node");
+  });
+
+  it("clears node draining state via self-update watchdog when updater fails to restart process", async () => {
+    const dataDir = mkdtempSync(path.join(os.tmpdir(), "vael-node-watchdog-"));
+    const session = new NodeRpcSession({
+      nodeId: "node_watchdog",
+      name: "Watchdog Node",
+      dataDir,
+      selfUpdateWatchdogMs: 40,
+      spawnUpdaterFn: () => {
+        // Simulate detached updater that fails silently without restarting the node
+      },
+    });
+    // Override runtime strategy so self-update schedules instead of returning unsupported
+    session.descriptor.updateStrategy = "pnpm";
+
+    try {
+      const res = await (
+        session as unknown as {
+          handleSelfUpdate: (input: {
+            targetVersion: string;
+            waitForIdle: boolean;
+          }) => Promise<{ status: string }>;
+        }
+      ).handleSelfUpdate({ targetVersion: "beta", waitForIdle: false });
+
+      expect(res.status).toBe("scheduled");
+      expect(session.isDraining()).toBe(true);
+
+      await new Promise((r) => setTimeout(r, 90));
+      expect(session.isDraining()).toBe(false);
+    } finally {
+      await session.dispose();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });

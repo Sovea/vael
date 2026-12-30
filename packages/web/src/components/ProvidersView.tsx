@@ -1,10 +1,10 @@
 import { Dialog } from "@base-ui/react/dialog";
+import { useT } from "@vael/i18n/react";
 import {
   type AgentAuthMethod,
   type AgentCatalogEntry,
   type AgentSetupProgress,
   type AuthSessionState,
-  BRAND,
   type NodeRecord,
   type PermissionMode,
   parseShellArgs,
@@ -49,12 +49,7 @@ import { agentProgressKey, useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/providers.module.css";
 import ui from "../styles/ui.module.css";
 import { Switch } from "../ui/index.js";
-import {
-  PERMISSION_MODE_META,
-  PermissionModeSegmented,
-  SegmentedControl,
-  VaelSelect,
-} from "./Primitives.js";
+import { PermissionModeSegmented, SegmentedControl, VaelSelect } from "./Primitives.js";
 
 function formatBytesMb(bytes: number): string {
   if (bytes < 1024 * 1024) {
@@ -70,13 +65,6 @@ function formatRate(bytesPerSec: number): string {
   return `${Math.max(1, Math.round(bytesPerSec / 1024))} KB/s`;
 }
 
-function formatDurationCompact(sec: number): string {
-  if (sec < 60) return `${sec}s`;
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${m}m ${s}s`;
-}
-
 function isProgressInFlight(progress: AgentSetupProgress | null | undefined): boolean {
   if (!progress) return false;
   return (
@@ -88,32 +76,43 @@ function isProgressInFlight(progress: AgentSetupProgress | null | undefined): bo
   );
 }
 
-function progressShortStatus(progress: AgentSetupProgress): string {
-  if (progress.stage === "queued") return "Queued";
-  if (progress.stage === "downloading") {
-    if (typeof progress.percent === "number") return `Downloading ${progress.percent}%`;
-    return "Downloading...";
-  }
-  if (progress.stage === "verifying") return "Verifying...";
-  if (progress.stage === "extracting") return "Extracting...";
-  if (progress.stage === "probing") return "Probing ACP...";
-  if (progress.stage === "error") return "Install failed";
-  if (progress.stage === "cancelled") return "Cancelled";
-  return "Done";
+type TFunc = ReturnType<typeof useT>["t"];
+
+function formatDurationCompact(sec: number, t: TFunc): string {
+  if (sec < 60) return t("fleet.providers.durationSeconds", { sec });
+  const min = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  return t("fleet.providers.durationMinSec", { min, sec: remSec });
 }
 
-function nodeProxyLabel(node: NodeRecord | null): string {
-  if (!node) return "Direct";
+function progressShortStatus(progress: AgentSetupProgress, t: TFunc): string {
+  if (progress.stage === "queued") return t("fleet.providers.stageQueued");
+  if (progress.stage === "downloading") {
+    if (typeof progress.percent === "number") {
+      return t("fleet.providers.stageDownloadingPercent", { percent: progress.percent });
+    }
+    return t("fleet.providers.stageDownloading");
+  }
+  if (progress.stage === "verifying") return t("fleet.providers.stageVerifying");
+  if (progress.stage === "extracting") return t("fleet.providers.stageExtracting");
+  if (progress.stage === "probing") return t("fleet.providers.stageProbing");
+  if (progress.stage === "error") return t("fleet.providers.stageInstallFailed");
+  if (progress.stage === "cancelled") return t("fleet.providers.stageCancelled");
+  return t("common.actions.done");
+}
+
+function nodeProxyLabel(node: NodeRecord | null, t: TFunc): string {
+  if (!node) return t("fleet.providers.proxyDirect");
   if (node.proxy.mode === "custom" && node.proxy.url) {
-    return `Custom (${node.proxy.url})`;
+    return t("fleet.providers.proxyCustom", { url: node.proxy.url });
   }
   if (node.proxy.mode === "direct") {
-    return "Direct";
+    return t("fleet.providers.proxyDirect");
   }
   if (node.detectedSystemProxy) {
-    return `System env (${node.detectedSystemProxy})`;
+    return t("fleet.providers.proxySystemEnv", { url: node.detectedSystemProxy });
   }
-  return "Auto (direct)";
+  return t("fleet.providers.proxyAutoDirect");
 }
 
 function SetupProgressCard({
@@ -131,6 +130,7 @@ function SetupProgressCard({
   onDismiss?: () => void;
   onConfigureProxy?: () => void;
 }) {
+  const { t } = useT();
   const [nowMs, setNowMs] = useState(() => Date.now());
   const isStalled = Boolean(progress.stalled && isProgressInFlight(progress));
 
@@ -156,7 +156,7 @@ function SetupProgressCard({
               : "active";
 
   const metricsLabel = (() => {
-    if (progress.stage === "queued") return "Queued";
+    if (progress.stage === "queued") return t("fleet.providers.stageQueued");
     if (progress.stage === "downloading") {
       if (
         typeof progress.downloadedBytes === "number" &&
@@ -168,14 +168,14 @@ function SetupProgressCard({
       if (typeof progress.downloadedBytes === "number" && progress.downloadedBytes > 0) {
         return formatBytesMb(progress.downloadedBytes);
       }
-      return "Connecting";
+      return t("fleet.providers.metricConnecting");
     }
-    if (progress.stage === "verifying") return "Verifying";
-    if (progress.stage === "extracting") return "Extracting";
-    if (progress.stage === "probing") return "Probing ACP";
-    if (progress.stage === "completed") return "Done";
-    if (progress.stage === "cancelled") return "Cancelled";
-    return "Failed";
+    if (progress.stage === "verifying") return t("fleet.providers.metricVerifying");
+    if (progress.stage === "extracting") return t("fleet.providers.metricExtracting");
+    if (progress.stage === "probing") return t("fleet.providers.metricProbing");
+    if (progress.stage === "completed") return t("common.actions.done");
+    if (progress.stage === "cancelled") return t("fleet.providers.stageCancelled");
+    return t("common.status.failed");
   })();
 
   const detailText = (() => {
@@ -183,7 +183,7 @@ function SetupProgressCard({
       const remainingSec = Math.max(0, Math.ceil((progress.stallDeadlineAt - nowMs) / 1_000));
       const stalledForSec =
         typeof progress.stalledForMs === "number" ? Math.floor(progress.stalledForMs / 1_000) : 5;
-      return `No data received for ${stalledForSec}s — timing out in ${remainingSec}s unless transfer resumes`;
+      return t("fleet.providers.stalledDetail", { stalledForSec, remainingSec });
     }
     if (progress.detail) return progress.detail;
     if (
@@ -201,12 +201,12 @@ function SetupProgressCard({
           1,
           Math.round((progress.totalBytes - progress.downloadedBytes) / progress.bytesPerSec),
         );
-        return `${rate} · ~${formatDurationCompact(etaSec)} left`;
+        return t("fleet.providers.downloadEta", { rate, eta: formatDurationCompact(etaSec, t) });
       }
       return rate;
     }
     if (progress.stage === "error") {
-      return "Check outbound network or proxy settings on the target machine and retry.";
+      return t("fleet.providers.installErrorHint");
     }
     return null;
   })();
@@ -280,7 +280,7 @@ function SetupProgressCard({
                   style={{ padding: "3px 8px", fontSize: 11.5 }}
                   onClick={onConfigureProxy}
                 >
-                  <Network size={11} /> Proxy
+                  <Network size={11} /> {t("fleet.providers.proxyButton")}
                 </button>
               )}
               {showRetry && (
@@ -290,7 +290,7 @@ function SetupProgressCard({
                   style={{ padding: "3px 8px", fontSize: 11.5 }}
                   onClick={onRetry}
                 >
-                  {isStalled ? "Retry now" : "Retry install"}
+                  {isStalled ? t("fleet.providers.retryNow") : t("fleet.providers.retryInstall")}
                 </button>
               )}
               {showCancel && (
@@ -300,7 +300,7 @@ function SetupProgressCard({
                   style={{ padding: "3px 8px", fontSize: 11.5 }}
                   onClick={onCancel}
                 >
-                  Cancel
+                  {t("common.actions.cancel")}
                 </button>
               )}
               {showDismiss && (
@@ -310,7 +310,7 @@ function SetupProgressCard({
                   style={{ padding: "3px 8px", fontSize: 11.5 }}
                   onClick={onDismiss}
                 >
-                  Dismiss
+                  {t("common.actions.dismiss")}
                 </button>
               )}
             </div>
@@ -343,6 +343,7 @@ function ActiveAuthSessionBox({
   onCancel: () => Promise<void>;
   onDismiss: () => void;
 }) {
+  const { t, rich } = useT();
   const nodes = useVaelStore((s) => s.nodes);
   const [formValues, setFormValues] = useState<Record<string, unknown>>({});
   const [submitting, setSubmitting] = useState(false);
@@ -384,8 +385,8 @@ function ActiveAuthSessionBox({
       setRelayFeedback({
         kind: res.relayed ? "ok" : "error",
         text: res.relayed
-          ? "Callback forwarded to the server node — finishing sign-in..."
-          : (res.message ?? "Server rejected the callback URL."),
+          ? t("fleet.providers.callbackForwarded")
+          : (res.message ?? t("fleet.providers.callbackRejected")),
       });
     } catch (err) {
       setRelayFeedback({
@@ -439,6 +440,21 @@ function ActiveAuthSessionBox({
     }
   }
 
+  function authStatusLabel(status: AuthSessionState["status"]): string {
+    switch (status) {
+      case "starting":
+        return t("common.status.starting");
+      case "awaiting_input":
+        return t("fleet.providers.authStatusAwaitingInput");
+      case "completed":
+        return t("fleet.providers.authStatusCompleted");
+      case "error":
+        return t("common.status.error");
+      case "cancelled":
+        return t("fleet.providers.stageCancelled");
+    }
+  }
+
   return (
     <div className={styles.elicitationBox}>
       <div className={ui.rowBetween}>
@@ -457,17 +473,17 @@ function ActiveAuthSessionBox({
                     : "decision"
             }
           >
-            {session.status.replace(/_/g, " ")}
+            {authStatusLabel(session.status)}
           </span>
         </div>
 
         {session.status === "starting" || session.status === "awaiting_input" ? (
           <button type="button" className={ui.btn} onClick={() => void onCancel()}>
-            Cancel
+            {t("common.actions.cancel")}
           </button>
         ) : (
           <button type="button" className={ui.btn} onClick={onDismiss}>
-            Dismiss
+            {t("common.actions.dismiss")}
           </button>
         )}
       </div>
@@ -488,10 +504,11 @@ function ActiveAuthSessionBox({
               className={`${ui.btn} ${ui.btnPrimary}`}
               style={{ textDecoration: "none" }}
             >
-              <ExternalLink size={13} /> Open Sign-In Page
+              <ExternalLink size={13} /> {t("fleet.providers.openSignInPage")}
             </a>
             <button type="button" className={ui.btn} onClick={() => void copyUrl(activeUrl)}>
-              <Copy size={13} /> {copied ? "Copied!" : "Copy URL"}
+              <Copy size={13} />{" "}
+              {copied ? t("common.actions.copied") : t("fleet.providers.copyUrl")}
             </button>
             {elicitation?.mode === "url" && (
               <button
@@ -507,7 +524,7 @@ function ActiveAuthSessionBox({
                   }
                 }}
               >
-                <Check size={13} /> I&apos;ve Completed Sign-In
+                <Check size={13} /> {t("fleet.providers.completedSignIn")}
               </button>
             )}
           </div>
@@ -518,15 +535,16 @@ function ActiveAuthSessionBox({
               {isRemoteSignIn ? (
                 <>
                   <span style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-                    <strong style={{ color: "var(--text-primary)" }}>
-                      Step 2 — Complete remote sign-in:
-                    </strong>{" "}
-                    After approving in your browser, it will redirect to{" "}
-                    <span className="mono">
-                      http://{loopback.host}:{loopback.port}
-                    </span>{" "}
-                    and show an unreachable page. Copy that full URL from your browser&apos;s
-                    address bar and paste it here:
+                    {rich(
+                      "fleet.providers.remoteSignInStep2",
+                      { origin: `http://${loopback.host}:${loopback.port}` },
+                      {
+                        strong: (children) => (
+                          <strong style={{ color: "var(--text-primary)" }}>{children}</strong>
+                        ),
+                        mono: (children) => <span className="mono">{children}</span>,
+                      },
+                    )}
                   </span>
                   <form
                     onSubmit={(e) => void handleRelaySubmit(e)}
@@ -545,12 +563,17 @@ function ActiveAuthSessionBox({
                       className={`${ui.btn} ${ui.btnPrimary}`}
                       disabled={!callbackInput.trim() || relaying}
                     >
-                      <Check size={13} /> {relaying ? "Relaying..." : "Complete Sign-In"}
+                      <Check size={13} />{" "}
+                      {relaying
+                        ? t("fleet.providers.relaying")
+                        : t("fleet.providers.completeSignIn")}
                     </button>
                   </form>
                   {sshForwardCmd && (
                     <details className={styles.relayDisclosure}>
-                      <summary>Or forward port {loopback.port} over SSH</summary>
+                      <summary>
+                        {t("fleet.providers.forwardPortSsh", { port: loopback.port })}
+                      </summary>
                       <div className={styles.sshHintRow}>
                         <code className={styles.sshCode}>{sshForwardCmd}</code>
                         <button
@@ -558,7 +581,8 @@ function ActiveAuthSessionBox({
                           className={ui.btn}
                           onClick={() => void copySshCommand()}
                         >
-                          <Copy size={12} /> {copiedSsh ? "Copied" : "Copy"}
+                          <Copy size={12} />{" "}
+                          {copiedSsh ? t("common.actions.copied") : t("common.actions.copy")}
                         </button>
                       </div>
                     </details>
@@ -566,7 +590,7 @@ function ActiveAuthSessionBox({
                 </>
               ) : (
                 <details className={styles.relayDisclosure}>
-                  <summary>Browser didn&apos;t redirect? Paste callback URL manually</summary>
+                  <summary>{t("fleet.providers.manualCallbackSummary")}</summary>
                   <form
                     onSubmit={(e) => void handleRelaySubmit(e)}
                     className={ui.row}
@@ -584,7 +608,8 @@ function ActiveAuthSessionBox({
                       className={ui.btn}
                       disabled={!callbackInput.trim() || relaying}
                     >
-                      <Check size={13} /> {relaying ? "Relaying..." : "Submit"}
+                      <Check size={13} />{" "}
+                      {relaying ? t("fleet.providers.relaying") : t("fleet.providers.submit")}
                     </button>
                   </form>
                 </details>
@@ -659,7 +684,10 @@ function ActiveAuthSessionBox({
           })}
           <div className={ui.row}>
             <button type="submit" className={`${ui.btn} ${ui.btnPrimary}`} disabled={submitting}>
-              <Check size={13} /> {submitting ? "Submitting..." : "Submit Credentials"}
+              <Check size={13} />{" "}
+              {submitting
+                ? t("fleet.providers.submitting")
+                : t("fleet.providers.submitCredentials")}
             </button>
           </div>
         </form>
@@ -687,6 +715,7 @@ function DynamicAuthPanel({
   busy: boolean;
   onRetryProbe: () => Promise<void>;
 }) {
+  const { t } = useT();
   const authSession = useVaelStore(
     (s) => s.authSessions[agentProgressKey(nodeId, agent.id)] ?? null,
   );
@@ -766,11 +795,13 @@ function DynamicAuthPanel({
     <div className={styles.authPanel}>
       <div className={ui.rowBetween}>
         <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-          <strong style={{ fontSize: 13.5 }}>Sign in to {agent.name}</strong>
+          <strong style={{ fontSize: 13.5 }}>
+            {t("fleet.providers.signInTo", { name: agent.name })}
+          </strong>
           <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
             {authMethods.length > 0
-              ? "Choose how to sign in:"
-              : probeError || "Sign in on this machine or add an API key under Advanced."}
+              ? t("fleet.providers.chooseSignIn")
+              : probeError || t("fleet.providers.signInFallbackHint")}
           </span>
         </div>
         <button
@@ -779,7 +810,7 @@ function DynamicAuthPanel({
           disabled={busy}
           onClick={() => void onRetryProbe()}
         >
-          <RefreshCw size={13} /> Verify
+          <RefreshCw size={13} /> {t("fleet.providers.verify")}
         </button>
       </div>
 
@@ -814,7 +845,7 @@ function DynamicAuthPanel({
                 className={ui.btn}
                 style={{ textDecoration: "none", fontSize: 11.5 }}
               >
-                <ExternalLink size={12} /> Get Key
+                <ExternalLink size={12} /> {t("fleet.providers.getKey")}
               </a>
             )}
           </div>
@@ -822,7 +853,7 @@ function DynamicAuthPanel({
             <label key={v.name} className={ui.field}>
               <span className={ui.fieldLabel}>
                 {v.label || v.name}
-                {!v.optional ? " *" : " (optional)"}
+                {!v.optional ? " *" : ` ${t("fleet.providers.optionalTag")}`}
               </span>
               <input
                 className={ui.input}
@@ -840,10 +871,10 @@ function DynamicAuthPanel({
               className={`${ui.btn} ${ui.btnPrimary}`}
               disabled={startingId !== null}
             >
-              <KeyRound size={13} /> Save & Verify
+              <KeyRound size={13} /> {t("fleet.providers.saveAndVerify")}
             </button>
             <button type="button" className={ui.btn} onClick={() => setSelectedEnvMethod(null)}>
-              Cancel
+              {t("common.actions.cancel")}
             </button>
           </div>
         </form>
@@ -857,7 +888,7 @@ function DynamicAuthPanel({
             <strong style={{ fontSize: 13 }}>{selectedTerminalMethod.name}</strong>
           </div>
           <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-            Run this interactive login command on the host node, then click Verify:
+            {t("fleet.providers.terminalAuthHint")}
           </span>
           <div className={styles.urlBox}>
             {[agent.installPath || agent.id, ...(selectedTerminalMethod.args ?? [])].join(" ")}
@@ -868,14 +899,14 @@ function DynamicAuthPanel({
               className={`${ui.btn} ${ui.btnPrimary}`}
               onClick={() => void onRetryProbe()}
             >
-              <RefreshCw size={13} /> Verify Sign-In
+              <RefreshCw size={13} /> {t("fleet.providers.verifySignIn")}
             </button>
             <button
               type="button"
               className={ui.btn}
               onClick={() => setSelectedTerminalMethod(null)}
             >
-              Close
+              {t("common.actions.close")}
             </button>
           </div>
         </div>
@@ -949,6 +980,7 @@ function RegistryCatalogDialog({
   onSelectConfigured: (nodeId: string, agentId: string) => void;
   onConfigureProxy: (nodeId: string) => void;
 }) {
+  const { t, rich } = useT();
   const agentsByNode = useVaelStore((s) => s.agentsByNode);
   const fallbackAgents = useVaelStore((s) => s.agents);
   const loadingAgentsByNode = useVaelStore((s) => s.loadingAgentsByNode);
@@ -1042,19 +1074,22 @@ function RegistryCatalogDialog({
             <div style={{ minWidth: 0 }}>
               <div className={ui.row} style={{ gap: 8 }}>
                 <Dialog.Title className={ui.dialogTitle}>
-                  Add Providers from ACP Registry
+                  {t("fleet.providers.registryTitle")}
                 </Dialog.Title>
                 {totalInFlight > 0 && (
                   <span className={ui.badge} data-tone="decision">
-                    {activeCount > 0 ? `${activeCount} installing` : ""}
+                    {activeCount > 0
+                      ? t("fleet.providers.badgeInstalling", { count: activeCount })
+                      : ""}
                     {activeCount > 0 && queuedCount > 0 ? " · " : ""}
-                    {queuedCount > 0 ? `${queuedCount} queued` : ""}
+                    {queuedCount > 0
+                      ? t("fleet.providers.badgeQueued", { count: queuedCount })
+                      : ""}
                   </span>
                 )}
               </div>
               <Dialog.Description className={ui.dialogDesc}>
-                Select multiple providers to install and discover in parallel. Downloads continue in
-                the background if you close this dialog.
+                {t("fleet.providers.registryDesc")}
               </Dialog.Description>
             </div>
             <div className={ui.row} style={{ flexShrink: 0 }}>
@@ -1064,22 +1099,27 @@ function RegistryCatalogDialog({
                 disabled={refreshing || !effectiveNodeId}
                 onClick={() => void handleRefresh()}
               >
-                <RefreshCw size={13} /> {refreshing ? "Syncing..." : "Sync Registry"}
+                <RefreshCw size={13} />{" "}
+                {refreshing ? t("fleet.providers.syncing") : t("fleet.providers.syncRegistry")}
               </button>
               <button
                 type="button"
                 className={`${ui.btn} ${ui.btnPrimary}`}
                 onClick={() => onOpenChange(false)}
               >
-                Done
+                {t("common.actions.done")}
               </button>
             </div>
           </div>
 
           {onlineNodes.length > 1 && (
             <div className={styles.dialogTargetSection}>
-              <span className={styles.dialogTargetLabel}>Install on</span>
-              <div className={styles.dialogTargetList} role="tablist" aria-label="Target machine">
+              <span className={styles.dialogTargetLabel}>{t("fleet.providers.installOn")}</span>
+              <div
+                className={styles.dialogTargetList}
+                role="tablist"
+                aria-label={t("fleet.providers.targetMachineAria")}
+              >
                 {onlineNodes.map((n) => {
                   const selected = n.id === effectiveNodeId;
                   const nInFlight = Object.values(agentProgress).filter(
@@ -1105,7 +1145,11 @@ function RegistryCatalogDialog({
                       <span className={styles.dialogTargetName} title={n.name}>
                         {n.name}
                       </span>
-                      {isLocalMachine(n) && <span className={styles.machineRoleTag}>Local</span>}
+                      {isLocalMachine(n) && (
+                        <span className={styles.machineRoleTag}>
+                          {t("fleet.providers.localBadge")}
+                        </span>
+                      )}
                       {nInFlight > 0 && (
                         <span className={styles.dialogTargetBusy}>{nInFlight}</span>
                       )}
@@ -1121,12 +1165,17 @@ function RegistryCatalogDialog({
               <span className={ui.row} style={{ gap: 6, minWidth: 0 }}>
                 <Network size={13} color="var(--brand-gold)" style={{ flexShrink: 0 }} />
                 <span className={styles.networkStripText}>
-                  Outbound network on <strong>{activeNode.name}</strong>:{" "}
-                  <span className="mono">{nodeProxyLabel(activeNode)}</span>
-                  {activeNode.proxy.mode === "custom" &&
-                  !activeNode.capabilities.includes("node.proxy.v1")
-                    ? " · Update machine for download proxy"
-                    : ""}
+                  {rich(
+                    activeNode.proxy.mode === "custom" &&
+                      !activeNode.capabilities.includes("node.proxy.v1")
+                      ? "fleet.providers.outboundNetworkNeedsUpdate"
+                      : "fleet.providers.outboundNetwork",
+                    { machine: activeNode.name, proxy: nodeProxyLabel(activeNode, t) },
+                    {
+                      strong: (children) => <strong>{children}</strong>,
+                      mono: (children) => <span className="mono">{children}</span>,
+                    },
+                  )}
                 </span>
               </span>
               <button
@@ -1138,7 +1187,7 @@ function RegistryCatalogDialog({
                   onConfigureProxy(activeNode.id);
                 }}
               >
-                Configure proxy
+                {t("fleet.providers.configureProxy")}
               </button>
             </div>
           )}
@@ -1158,7 +1207,7 @@ function RegistryCatalogDialog({
               <input
                 className={ui.input}
                 style={{ paddingLeft: 30 }}
-                placeholder="Search Claude, Codex, Antigravity, Gemini, OpenCode, Cursor..."
+                placeholder={t("fleet.providers.searchRegistryPlaceholder")}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
@@ -1167,9 +1216,9 @@ function RegistryCatalogDialog({
               value={filter}
               onChange={setFilter}
               options={[
-                { value: "all", label: "All" },
-                { value: "ready", label: "Ready" },
-                { value: "binary", label: "Binary" },
+                { value: "all", label: t("fleet.providers.filterAll") },
+                { value: "ready", label: t("common.status.ready") },
+                { value: "binary", label: t("fleet.providers.filterBinary") },
               ]}
             />
           </div>
@@ -1194,7 +1243,9 @@ function RegistryCatalogDialog({
                   color: "var(--text-muted)",
                 }}
               >
-                Loading ACP catalog for {activeNode?.name ?? "selected machine"}...
+                {t("fleet.providers.loadingCatalog", {
+                  machine: activeNode?.name ?? t("fleet.providers.selectedMachineFallback"),
+                })}
               </div>
             ) : (
               catalogAgents.map((agent) => {
@@ -1215,7 +1266,7 @@ function RegistryCatalogDialog({
                           <span className={ui.monoChip}>{agent.distributionKinds.join(" · ")}</span>
                           {agent.configured && !isRowInFlight && (
                             <span className={ui.badge} data-tone="review">
-                              Added
+                              {t("fleet.providers.addedBadge")}
                             </span>
                           )}
                         </div>
@@ -1235,21 +1286,21 @@ function RegistryCatalogDialog({
                       >
                         {isRowInFlight ? (
                           rowProgress?.stage === "queued" ? (
-                            "Queued"
+                            t("fleet.providers.stageQueued")
                           ) : rowProgress?.stage === "probing" ? (
-                            "Probing ACP..."
+                            t("fleet.providers.stageProbing")
                           ) : (
-                            "Installing..."
+                            t("fleet.providers.installing")
                           )
                         ) : agent.configured ? (
-                          "Open"
+                          t("common.actions.open")
                         ) : needsDownload ? (
                           <>
-                            <Download size={13} /> Install & Add
+                            <Download size={13} /> {t("fleet.providers.installAndAdd")}
                           </>
                         ) : (
                           <>
-                            <Plus size={13} /> Add & Discover
+                            <Plus size={13} /> {t("fleet.providers.addAndDiscover")}
                           </>
                         )}
                       </button>
@@ -1295,6 +1346,7 @@ function ProviderDetailPane({
   onRemoved: () => void;
   onConfigureProxy: () => void;
 }) {
+  const { t, rich } = useT();
   const probeResults = useVaelStore((s) => s.probeResults);
   const progress = useVaelStore((s) => s.agentProgress[agentProgressKey(nodeId, agent.id)] ?? null);
   const refreshAgents = useVaelStore((s) => s.refreshAgents);
@@ -1369,7 +1421,7 @@ function ProviderDetailPane({
       items.push({
         value: m,
         label: m,
-        badge: agent.customModels.includes(m) ? "custom" : undefined,
+        badge: agent.customModels.includes(m) ? t("fleet.providers.customBadge") : undefined,
       });
     }
     return items;
@@ -1404,10 +1456,16 @@ function ProviderDetailPane({
       const res = await probeAgent(agent.id, nodeId);
       if (res.status === "ready") {
         setStatusMessage(
-          `Connected (ACP ${res.protocolVersion ?? "?"}) · ${res.models.length} model${res.models.length === 1 ? "" : "s"}, ${res.configOptions.length} option group${res.configOptions.length === 1 ? "" : "s"} discovered.`,
+          t("fleet.providers.probeReadyNotice", {
+            protocolVersion: res.protocolVersion ?? "?",
+            models: res.models.length,
+            optionGroups: res.configOptions.length,
+          }),
         );
       } else if (res.status !== "auth_required") {
-        setStatusMessage(res.error ?? `Status: ${res.status}`);
+        setStatusMessage(
+          res.error ?? t("fleet.providers.probeStatusNotice", { status: res.status }),
+        );
       }
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : String(err));
@@ -1430,7 +1488,7 @@ function ProviderDetailPane({
     setStatusMessage(null);
     try {
       await logoutAgent(agent.id, nodeId);
-      setStatusMessage(`Signed out of ${agent.name}.`);
+      setStatusMessage(t("fleet.providers.signedOutNotice", { name: agent.name }));
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1455,13 +1513,20 @@ function ProviderDetailPane({
   async function handleAddSecret(e: React.FormEvent) {
     e.preventDefault();
     if (!envKey.trim()) return;
-    await patchConfig({ envVars: { [envKey.trim()]: envVal } }, `Updated secret ${envKey.trim()}.`);
+    const trimmedKey = envKey.trim();
+    await patchConfig(
+      { envVars: { [trimmedKey]: envVal } },
+      t("fleet.providers.updatedSecretNotice", { key: trimmedKey }),
+    );
     setEnvKey("");
     setEnvVal("");
   }
 
   async function handleRemoveSecret(key: string) {
-    await patchConfig({ envVars: { [key]: "" } }, `Removed secret ${key}.`);
+    await patchConfig(
+      { envVars: { [key]: "" } },
+      t("fleet.providers.removedSecretNotice", { key }),
+    );
   }
 
   async function handleSaveOverrides(e: React.FormEvent) {
@@ -1472,7 +1537,7 @@ function ProviderDetailPane({
         commandOverride: commandOverride.trim() || null,
         argsOverride: parsedArgs.length > 0 ? parsedArgs : null,
       },
-      "Saved command overrides.",
+      t("fleet.providers.savedOverridesNotice"),
     );
   }
 
@@ -1483,6 +1548,24 @@ function ProviderDetailPane({
       onRemoved();
     } finally {
       setBusyAction(null);
+    }
+  }
+
+  function formatProbeStatus(status: NonNullable<typeof probeStatus>): string {
+    if (status === "ready") return t("common.status.connected");
+    if (status === "auth_required") return t("fleet.providers.probeStatusAuthRequired");
+    if (status === "error") return t("common.status.error");
+    return status.replace(/_/g, " ");
+  }
+
+  function permissionModeDescription(mode: PermissionMode): string {
+    switch (mode) {
+      case "ask":
+        return t("fleet.providers.permissionDescAsk");
+      case "auto_edits":
+        return t("fleet.providers.permissionDescAutoEdits");
+      case "full_auto":
+        return t("fleet.providers.permissionDescFullAuto");
     }
   }
 
@@ -1507,7 +1590,7 @@ function ProviderDetailPane({
                       : "failed"
                 }
               >
-                {probeStatus === "ready" ? "Connected" : probeStatus.replace(/_/g, " ")}
+                {formatProbeStatus(probeStatus)}
               </span>
             )}
           </div>
@@ -1521,7 +1604,11 @@ function ProviderDetailPane({
               <span className={styles.detailMachineLabel}>
                 <Server size={12} />
                 <span>
-                  on <strong>{node.name}</strong>
+                  {rich(
+                    "fleet.providers.onMachine",
+                    { name: node.name },
+                    { strong: (children) => <strong>{children}</strong> },
+                  )}
                 </span>
                 <span className={styles.detailMachineArch}>
                   {node.os} · {node.arch}
@@ -1529,7 +1616,7 @@ function ProviderDetailPane({
               </span>
               <button type="button" className={styles.detailProxyLink} onClick={onConfigureProxy}>
                 <Network size={11} />
-                <span>{nodeProxyLabel(node)}</span>
+                <span>{nodeProxyLabel(node, t)}</span>
               </button>
             </div>
           )}
@@ -1538,10 +1625,10 @@ function ProviderDetailPane({
         <div className={ui.row}>
           <div className={ui.row} style={{ gap: 6, marginRight: 4 }}>
             <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              {agent.enabled ? "Enabled" : "Disabled"}
+              {agent.enabled ? t("common.status.enabled") : t("common.status.disabled")}
             </span>
             <Switch
-              ariaLabel={`${agent.name} enabled`}
+              ariaLabel={t("fleet.providers.enabledAria", { name: agent.name })}
               checked={agent.enabled}
               disabled={busyAction !== null}
               onCheckedChange={(checked) => void patchConfig({ enabled: checked })}
@@ -1554,7 +1641,7 @@ function ProviderDetailPane({
               disabled={busyAction !== null}
               onClick={() => void handleLogout()}
             >
-              <LogOut size={13} /> Sign Out
+              <LogOut size={13} /> {t("fleet.providers.signOut")}
             </button>
           )}
           <button
@@ -1566,16 +1653,17 @@ function ProviderDetailPane({
             <Radar size={13} />
             {busyAction === "probe"
               ? needsBinaryInstall
-                ? "Installing..."
-                : "Checking..."
+                ? t("fleet.providers.installing")
+                : t("fleet.providers.checking")
               : needsBinaryInstall
-                ? "Install & check"
-                : "Refresh"}
+                ? t("fleet.providers.installAndCheck")
+                : t("common.actions.refresh")}
           </button>
           <button
             type="button"
             className={ui.btn}
-            title="Remove provider"
+            title={t("fleet.providers.removeProviderTitle")}
+            aria-label={t("fleet.providers.removeProviderTitle")}
             disabled={busyAction !== null}
             onClick={() => void handleRemoveProvider()}
           >
@@ -1601,10 +1689,9 @@ function ProviderDetailPane({
       {needsBinaryInstall ? (
         <div className={styles.banner} data-tone="warning">
           <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-            <strong style={{ fontSize: 13 }}>Agent binary is not installed on this node yet</strong>
+            <strong style={{ fontSize: 13 }}>{t("fleet.providers.binaryNotInstalledTitle")}</strong>
             <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              Install the SHA-256 verified binary archive and probe ACP to automatically populate
-              available models, auth methods, and session options.
+              {t("fleet.providers.binaryNotInstalledDesc")}
             </span>
           </div>
           <button
@@ -1614,7 +1701,9 @@ function ProviderDetailPane({
             onClick={() => void handleDiscoverOrInstall()}
           >
             <Download size={13} />
-            {progressInFlight ? "Installing..." : "Install & Discover"}
+            {progressInFlight
+              ? t("fleet.providers.installing")
+              : t("fleet.providers.installAndDiscover")}
           </button>
         </div>
       ) : probeStatus === "auth_required" ? (
@@ -1629,7 +1718,7 @@ function ProviderDetailPane({
       ) : probeStatus === "error" && probeError ? (
         <div className={styles.banner} data-tone="error">
           <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-            <strong style={{ fontSize: 13 }}>Capability probe failed</strong>
+            <strong style={{ fontSize: 13 }}>{t("fleet.providers.probeFailedTitle")}</strong>
             <span style={{ fontSize: 12 }}>{probeError}</span>
           </div>
           <button
@@ -1638,16 +1727,15 @@ function ProviderDetailPane({
             disabled={busyAction !== null}
             onClick={() => void handleDiscoverOrInstall()}
           >
-            Retry
+            {t("common.actions.retry")}
           </button>
         </div>
       ) : probeStatus === null ? (
         <div className={styles.banner}>
           <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-            <strong style={{ fontSize: 13 }}>Discover live capabilities</strong>
+            <strong style={{ fontSize: 13 }}>{t("fleet.providers.discoverTitle")}</strong>
             <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              Handshake with {agent.name} over ACP to fetch selectable models, authentication
-              methods, and supported session options.
+              {t("fleet.providers.discoverDesc", { name: agent.name })}
             </span>
           </div>
           <button
@@ -1657,7 +1745,7 @@ function ProviderDetailPane({
             onClick={() => void handleDiscoverOrInstall()}
           >
             <Sparkles size={13} />
-            {busyAction === "probe" ? "Probing..." : "Discover"}
+            {busyAction === "probe" ? t("fleet.providers.probing") : t("fleet.providers.discover")}
           </button>
         </div>
       ) : null}
@@ -1670,23 +1758,23 @@ function ProviderDetailPane({
       <div className={styles.sectionCard}>
         <div className={styles.settingRow}>
           <div className={styles.settingHeader}>
-            <span className={styles.settingTitle}>Default model</span>
+            <span className={styles.settingTitle}>{t("fleet.providers.defaultModelTitle")}</span>
             <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
               {modelSelectOptions.length > 0
-                ? `${modelSelectOptions.length} available`
-                : "Available after sign-in"}
+                ? t("fleet.providers.modelsAvailable", { count: modelSelectOptions.length })
+                : t("fleet.providers.modelsAfterSignIn")}
             </span>
           </div>
           <VaelSelect
             value={agent.defaultModel ?? ""}
             onChange={(val) => void patchConfig({ defaultModel: val || null })}
-            placeholder="Provider default"
+            placeholder={t("fleet.providers.providerDefault")}
             disabled={busyAction !== null}
             options={[
               {
                 value: "",
-                label: "Provider default",
-                description: "Use the agent's own active default model",
+                label: t("fleet.providers.providerDefault"),
+                description: t("fleet.providers.providerDefaultDesc"),
               },
               ...modelSelectOptions,
             ]}
@@ -1695,9 +1783,9 @@ function ProviderDetailPane({
 
         <div className={styles.settingRow}>
           <div className={styles.settingHeader}>
-            <span className={styles.settingTitle}>Tool approval</span>
+            <span className={styles.settingTitle}>{t("fleet.providers.toolApprovalTitle")}</span>
             <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              {BRAND.name} · approval
+              {t("fleet.providers.toolApprovalMeta")}
             </span>
           </div>
           <PermissionModeSegmented
@@ -1706,7 +1794,7 @@ function ProviderDetailPane({
             onChange={(mode: PermissionMode) => void patchConfig({ permissionMode: mode })}
           />
           <span className={styles.settingHint}>
-            {PERMISSION_MODE_META[agent.permissionMode].description}
+            {permissionModeDescription(agent.permissionMode)}
           </span>
         </div>
 
@@ -1764,17 +1852,15 @@ function ProviderDetailPane({
         <summary className={styles.advancedSummary}>
           <span className={ui.row} style={{ gap: 7 }}>
             <SlidersHorizontal size={14} />
-            Advanced
+            {t("fleet.providers.advancedTitle")}
           </span>
           <ChevronRight size={14} />
         </summary>
 
         <div className={styles.advancedBody}>
           <div className={styles.settingRow}>
-            <span className={styles.settingTitle}>Custom models</span>
-            <span className={styles.settingHint}>
-              Add unlisted or gateway model IDs to show in the model picker.
-            </span>
+            <span className={styles.settingTitle}>{t("fleet.providers.customModelsTitle")}</span>
+            <span className={styles.settingHint}>{t("fleet.providers.customModelsHint")}</span>
             {agent.customModels.length > 0 && (
               <div className={styles.chipRow}>
                 {agent.customModels.map((m) => (
@@ -1783,6 +1869,7 @@ function ProviderDetailPane({
                     <button
                       type="button"
                       className={styles.chipRemoveBtn}
+                      aria-label={t("fleet.providers.deleteSecretTitle", { key: m })}
                       onClick={() => void handleRemoveCustomModel(m)}
                     >
                       <X size={11} />
@@ -1797,14 +1884,14 @@ function ProviderDetailPane({
                 style={{ flex: 1 }}
                 value={newCustomModel}
                 onChange={(e) => setNewCustomModel(e.target.value)}
-                placeholder="Add model slug (e.g. openrouter/anthropic/claude-opus-4)"
+                placeholder={t("fleet.providers.customModelPlaceholder")}
               />
               <button
                 type="submit"
                 className={ui.btn}
                 disabled={!newCustomModel.trim() || busyAction !== null}
               >
-                <Plus size={13} /> Add
+                <Plus size={13} /> {t("common.actions.add")}
               </button>
             </form>
           </div>
@@ -1812,11 +1899,9 @@ function ProviderDetailPane({
           <div className={styles.settingRow}>
             <span className={ui.row} style={{ gap: 6 }}>
               <KeyRound size={13} />
-              <span className={styles.settingTitle}>Environment keys</span>
+              <span className={styles.settingTitle}>{t("fleet.providers.envKeysTitle")}</span>
             </span>
-            <span className={styles.settingHint}>
-              Passed only to the agent process on this machine; never written to workspace files.
-            </span>
+            <span className={styles.settingHint}>{t("fleet.providers.envKeysHint")}</span>
             {agent.envKeys.length > 0 && (
               <div className={styles.chipRow}>
                 {agent.envKeys.map((k) => (
@@ -1825,7 +1910,8 @@ function ProviderDetailPane({
                     <button
                       type="button"
                       className={styles.chipRemoveBtn}
-                      title={`Delete ${k}`}
+                      title={t("fleet.providers.deleteSecretTitle", { key: k })}
+                      aria-label={t("fleet.providers.deleteSecretTitle", { key: k })}
                       onClick={() => void handleRemoveSecret(k)}
                     >
                       <X size={11} />
@@ -1837,7 +1923,7 @@ function ProviderDetailPane({
             <form onSubmit={handleAddSecret} className={ui.grid2}>
               <input
                 className={ui.input}
-                placeholder="KEY (e.g. ANTHROPIC_API_KEY)"
+                placeholder={t("fleet.providers.envKeyPlaceholder")}
                 value={envKey}
                 onChange={(e) => setEnvKey(e.target.value)}
               />
@@ -1845,7 +1931,7 @@ function ProviderDetailPane({
                 <input
                   className={ui.input}
                   type="password"
-                  placeholder="Secret value"
+                  placeholder={t("fleet.providers.envValuePlaceholder")}
                   value={envVal}
                   onChange={(e) => setEnvVal(e.target.value)}
                 />
@@ -1854,42 +1940,47 @@ function ProviderDetailPane({
                   className={ui.btn}
                   disabled={!envKey.trim() || busyAction !== null}
                 >
-                  Save
+                  {t("common.actions.save")}
                 </button>
               </div>
             </form>
           </div>
 
           <form onSubmit={handleSaveOverrides} className={styles.settingRow}>
-            <span className={styles.settingTitle}>Launch Command Override</span>
+            <span className={styles.settingTitle}>{t("fleet.providers.launchOverrideTitle")}</span>
             <div className={ui.grid2}>
               <input
                 className={ui.input}
                 value={commandOverride}
                 onChange={(e) => setCommandOverride(e.target.value)}
-                placeholder="Default from ACP Registry"
+                placeholder={t("fleet.providers.launchCommandPlaceholder")}
               />
               <input
                 className={ui.input}
                 value={argsText}
                 onChange={(e) => setArgsText(e.target.value)}
-                placeholder="Args (space-separated)"
+                placeholder={t("fleet.providers.launchArgsPlaceholder")}
               />
             </div>
             <div>
               <button type="submit" className={ui.btn} disabled={busyAction !== null}>
-                Save Launch Overrides
+                {t("fleet.providers.saveLaunchOverrides")}
               </button>
             </div>
           </form>
 
           {supportsRuntimeUpdate && (
             <div className={styles.settingRow}>
-              <span className={styles.settingTitle}>Runtime package</span>
+              <span className={styles.settingTitle}>
+                {t("fleet.providers.runtimePackageTitle")}
+              </span>
               <span className={styles.settingHint}>
                 {agent.distributionKinds.includes("binary")
-                  ? `Download the latest binary from the ACP Registry (registry v${agent.version}) and re-probe capabilities.`
-                  : `Clear cached npx packages for ${agent.name} (registry v${agent.version}) so updated CLI dependencies and new models are fetched on next probe.`}
+                  ? t("fleet.providers.runtimeBinaryHint", { version: agent.version })
+                  : t("fleet.providers.runtimeNpxHint", {
+                      name: agent.name,
+                      version: agent.version,
+                    })}
               </span>
               <div>
                 <button
@@ -1900,10 +1991,10 @@ function ProviderDetailPane({
                 >
                   <RefreshCw size={13} />
                   {progressInFlight
-                    ? "Updating runtime..."
+                    ? t("fleet.providers.updatingRuntime")
                     : agent.distributionKinds.includes("binary")
-                      ? "Update / Reinstall Binary"
-                      : "Refresh npx Package & Re-probe"}
+                      ? t("fleet.providers.updateBinary")
+                      : t("fleet.providers.refreshNpx")}
                 </button>
               </div>
             </div>
@@ -1915,6 +2006,7 @@ function ProviderDetailPane({
 }
 
 export function ProvidersView() {
+  const { t, rich } = useT();
   const settings = useVaelStore((s) => s.settings);
   const nodes = useVaelStore((s) => s.nodes);
   const agents = useVaelStore((s) => s.agents);
@@ -2146,7 +2238,7 @@ export function ProvidersView() {
         defaultLeadModel: leadModel.trim() || "default",
       });
       await bootstrap();
-      setDefaultsNotice("Saved default preferences.");
+      setDefaultsNotice(t("fleet.providers.savedDefaultsNotice"));
     } catch (err) {
       setDefaultsNotice(err instanceof Error ? err.message : String(err));
     } finally {
@@ -2161,11 +2253,9 @@ export function ProvidersView() {
     try {
       const { settings } = await vaelApi.undoAutomaticLead();
       useVaelStore.setState({ settings });
-      setDefaultsNotice(
-        "Cleared the Hub default. Choose a provider before starting new bot tasks.",
-      );
+      setDefaultsNotice(t("fleet.providers.autoLeadCleared"));
     } catch (error) {
-      setUndoError(error instanceof Error ? error.message : "Could not undo the default.");
+      setUndoError(error instanceof Error ? error.message : t("fleet.providers.autoLeadUndoError"));
     } finally {
       setSavingDefaults(false);
     }
@@ -2178,7 +2268,7 @@ export function ProvidersView() {
     <div className={styles.leadNotice} role="status">
       <Check size={15} aria-hidden="true" />
       <span>
-        <strong>{automaticLeadName}</strong> was set as the Hub default.
+        {t("fleet.providers.autoLeadNotice", { name: automaticLeadName })}
         {undoError && <span role="alert">{undoError}</span>}
       </span>
       <button
@@ -2187,7 +2277,7 @@ export function ProvidersView() {
         disabled={savingDefaults}
         onClick={() => void undoAutomaticLead()}
       >
-        Undo
+        {t("fleet.providers.autoLeadUndo")}
       </button>
     </div>
   );
@@ -2251,16 +2341,16 @@ export function ProvidersView() {
             <span className={styles.providerName}>{agent.name}</span>
             <span className={styles.providerSub}>
               {rowProg && rowBusy
-                ? progressShortStatus(rowProg)
+                ? progressShortStatus(rowProg, t)
                 : agent.enabled
-                  ? agent.defaultModel || "Provider default"
-                  : "Disabled"}
+                  ? agent.defaultModel || t("fleet.providers.providerDefault")
+                  : t("common.status.disabled")}
             </span>
           </div>
         </div>
         {!agent.enabled && !rowBusy && (
           <span className={ui.badge} data-tone="closed">
-            Off
+            {t("fleet.providers.offBadge")}
           </span>
         )}
       </button>
@@ -2272,7 +2362,7 @@ export function ProvidersView() {
       <aside className={styles.listCol}>
         <div className={styles.listHeader}>
           <div className={ui.rowBetween}>
-            <strong style={{ fontSize: 14 }}>Providers</strong>
+            <strong style={{ fontSize: 14 }}>{t("fleet.providers.title")}</strong>
             <button
               type="button"
               className={`${ui.btn} ${ui.btnPrimary}`}
@@ -2280,14 +2370,14 @@ export function ProvidersView() {
               disabled={onlineNodes.length === 0}
               title={
                 onlineNodes.length === 0
-                  ? "Connect a machine to add providers"
+                  ? t("fleet.providers.addTitleNoMachines")
                   : activeNode && activeNode.status === "online" && isMultiMachine
-                    ? `Add provider to ${activeNode.name}`
-                    : "Browse ACP Registry"
+                    ? t("fleet.providers.addTitleMachine", { machine: activeNode.name })
+                    : t("fleet.providers.browseRegistry")
               }
               onClick={() => openCatalogForNode()}
             >
-              <Plus size={13} /> Add
+              <Plus size={13} /> {t("common.actions.add")}
             </button>
           </div>
 
@@ -2296,7 +2386,7 @@ export function ProvidersView() {
               <Search size={12} className={styles.railSearchIcon} />
               <input
                 className={styles.railSearchInput}
-                placeholder="Filter machines or providers..."
+                placeholder={t("fleet.providers.railSearchPlaceholder")}
                 value={railQuery}
                 onChange={(e) => setRailQuery(e.target.value)}
               />
@@ -2304,7 +2394,7 @@ export function ProvidersView() {
                 <button
                   type="button"
                   className={styles.railSearchClear}
-                  aria-label="Clear filter"
+                  aria-label={t("fleet.providers.clearFilterAria")}
                   onClick={() => setRailQuery("")}
                 >
                   <X size={11} />
@@ -2325,7 +2415,7 @@ export function ProvidersView() {
                   color: "var(--text-muted)",
                 }}
               >
-                No providers added yet.
+                {t("fleet.providers.emptyNoneAdded")}
               </div>
             ) : (
               <>
@@ -2350,7 +2440,7 @@ export function ProvidersView() {
                           <span className={styles.providerName}>
                             {catalogEntry?.name ?? prog.agentId}
                           </span>
-                          <span className={styles.providerSub}>{progressShortStatus(prog)}</span>
+                          <span className={styles.providerSub}>{progressShortStatus(prog, t)}</span>
                         </div>
                       </div>
                     </button>
@@ -2367,7 +2457,7 @@ export function ProvidersView() {
                 color: "var(--text-muted)",
               }}
             >
-              No matching machines or providers.
+              {t("fleet.providers.emptyNoMatches")}
             </div>
           ) : (
             visibleNodes.map((node) => {
@@ -2425,20 +2515,28 @@ export function ProvidersView() {
                       <span className={styles.machineName} title={node.name}>
                         {node.name}
                       </span>
-                      {isLocalMachine(node) && <span className={styles.machineRoleTag}>Local</span>}
+                      {isLocalMachine(node) && (
+                        <span className={styles.machineRoleTag}>
+                          {t("fleet.providers.localBadge")}
+                        </span>
+                      )}
                     </button>
 
                     <div className={styles.machineHeaderMeta}>
                       {nodeInFlight.length > 0 ? (
                         <span
                           className={styles.machineBusyPill}
-                          title={`${nodeInFlight.length} provider setup in progress`}
+                          title={t("fleet.providers.setupInProgressTitle", {
+                            count: nodeInFlight.length,
+                          })}
                         >
                           {nodeInFlight.length}
                         </span>
                       ) : !isOnline ? (
                         <span className={styles.machineCount}>
-                          {node.status === "draining" ? "Draining" : "Offline"}
+                          {node.status === "draining"
+                            ? t("fleet.nodes.statusDraining")
+                            : t("common.status.offline")}
                         </span>
                       ) : (
                         <span className={styles.machineCount}>{nodeConfigured.length}</span>
@@ -2450,8 +2548,8 @@ export function ProvidersView() {
                           data-prominent={
                             isActiveMachine || nodeConfigured.length === 0 ? "true" : "false"
                           }
-                          title={`Add provider to ${node.name}`}
-                          aria-label={`Add provider to ${node.name}`}
+                          title={t("fleet.providers.addTitleMachine", { machine: node.name })}
+                          aria-label={t("fleet.providers.addTitleMachine", { machine: node.name })}
                           onClick={() => openCatalogForNode(node.id)}
                         >
                           <Plus size={12} />
@@ -2471,15 +2569,19 @@ export function ProvidersView() {
                         >
                           <span>
                             {node.status === "draining"
-                              ? "Draining active tasks"
-                              : "Machine offline"}
+                              ? t("fleet.providers.drainingActiveTasks")
+                              : t("fleet.providers.machineOffline")}
                           </span>
-                          <span className={styles.machineEmptyHint}>Status</span>
+                          <span className={styles.machineEmptyHint}>
+                            {t("fleet.providers.statusLink")}
+                          </span>
                         </button>
                       ) : isLoading &&
                         filteredConfigured.length === 0 &&
                         nodeUnconfiguredInFlight.length === 0 ? (
-                        <div className={styles.machineLoadingRow}>Loading providers...</div>
+                        <div className={styles.machineLoadingRow}>
+                          {t("fleet.providers.loadingProviders")}
+                        </div>
                       ) : filteredConfigured.length === 0 &&
                         nodeUnconfiguredInFlight.length === 0 ? (
                         <button
@@ -2488,7 +2590,7 @@ export function ProvidersView() {
                           data-selected={isMachineRowSelected}
                           onClick={() => selectMachine(node.id)}
                         >
-                          <span>No providers yet</span>
+                          <span>{t("fleet.providers.noProvidersYet")}</span>
                         </button>
                       ) : (
                         <>
@@ -2521,7 +2623,7 @@ export function ProvidersView() {
                                       {catalogEntry?.name ?? prog.agentId}
                                     </span>
                                     <span className={styles.providerSub}>
-                                      {progressShortStatus(prog)}
+                                      {progressShortStatus(prog, t)}
                                     </span>
                                   </div>
                                 </div>
@@ -2552,9 +2654,11 @@ export function ProvidersView() {
           >
             <div className={styles.providerRowLeft}>
               <SlidersHorizontal size={14} color="var(--text-secondary)" />
-              <span className={styles.providerName}>Defaults</span>
+              <span className={styles.providerName}>{t("fleet.providers.defaultsTitle")}</span>
             </div>
-            {isMultiMachine && <span className={styles.footerScopeTag}>Global</span>}
+            {isMultiMachine && (
+              <span className={styles.footerScopeTag}>{t("fleet.providers.globalBadge")}</span>
+            )}
           </button>
         </div>
       </aside>
@@ -2567,7 +2671,7 @@ export function ProvidersView() {
             onClick={() => setMobileShowDetail(false)}
           >
             <ArrowLeft size={14} />
-            <span>All providers</span>
+            <span>{t("fleet.providers.allProviders")}</span>
           </button>
           {isMultiMachine && activeNode && selection.kind !== "defaults" && (
             <span className={styles.mobileBackMachine}>{activeNode.name}</span>
@@ -2622,18 +2726,21 @@ export function ProvidersView() {
                     }
                   >
                     {activeNode.status === "draining"
-                      ? "Draining"
+                      ? t("fleet.nodes.statusDraining")
                       : activeNode.status === "incompatible"
-                        ? "Incompatible"
-                        : "Offline"}
+                        ? t("fleet.nodes.statusIncompatible")
+                        : t("common.status.offline")}
                   </span>
                 </div>
                 <span className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
                   {activeNode.os} · {activeNode.arch}
                 </span>
                 <span style={{ fontSize: 13, color: "var(--text-secondary)", maxWidth: 480 }}>
-                  Providers are installed and authenticated directly on each machine. Reconnect{" "}
-                  <strong>{activeNode.name}</strong> to install, probe, or update its coding agents.
+                  {rich(
+                    "fleet.providers.offlineMachineDesc",
+                    { name: activeNode.name },
+                    { strong: (children) => <strong>{children}</strong> },
+                  )}
                 </span>
                 {activeNode.lastError && (
                   <span style={{ fontSize: 12, color: "var(--status-failed)", maxWidth: 480 }}>
@@ -2646,7 +2753,7 @@ export function ProvidersView() {
                     className={`${ui.btn} ${ui.btnPrimary}`}
                     onClick={() => openMachineSettings(activeNode.id)}
                   >
-                    <Server size={13} /> Open Machines
+                    <Server size={13} /> {t("fleet.orchestrator.openMachines")}
                   </button>
                 </div>
               </div>
@@ -2657,13 +2764,13 @@ export function ProvidersView() {
                 <Bot size={28} color="var(--brand-gold)" />
                 <strong style={{ fontSize: 16.5 }}>
                   {totalConfiguredAcrossFleet === 0
-                    ? "Add your first coding agent provider"
-                    : `No providers on ${activeNode.name}`}
+                    ? t("fleet.providers.emptyFleetTitle")
+                    : t("fleet.providers.emptyMachineTitle", { name: activeNode.name })}
                 </strong>
                 <span style={{ fontSize: 13, color: "var(--text-secondary)", maxWidth: 460 }}>
                   {totalConfiguredAcrossFleet === 0
-                    ? `Connect Claude Code, Codex, Google Antigravity, Gemini CLI, OpenCode, or Cursor from the official ACP Registry. ${BRAND.name} discovers each agent's authentication methods, models, and session options automatically.`
-                    : `Each machine maintains its own local agent runtimes and credentials. Add providers to ${activeNode.name} to run tasks on it.`}
+                    ? t("fleet.providers.emptyFleetDesc")
+                    : t("fleet.providers.emptyMachineDesc", { name: activeNode.name })}
                 </span>
                 {isMultiMachine && (
                   <div className={styles.emptyMachineMeta}>
@@ -2680,7 +2787,7 @@ export function ProvidersView() {
                       onClick={() => openMachineSettings(activeNode.id)}
                     >
                       <Network size={11} />
-                      <span>{nodeProxyLabel(activeNode)}</span>
+                      <span>{nodeProxyLabel(activeNode, t)}</span>
                     </button>
                   </div>
                 )}
@@ -2691,7 +2798,9 @@ export function ProvidersView() {
                     onClick={() => openCatalogForNode(activeNode.id)}
                   >
                     <Plus size={14} />
-                    {isMultiMachine ? `Add to ${activeNode.name}` : "Browse ACP Registry"}
+                    {isMultiMachine
+                      ? t("fleet.providers.addToMachine", { name: activeNode.name })
+                      : t("fleet.providers.browseRegistry")}
                   </button>
                 </div>
               </div>
@@ -2700,16 +2809,19 @@ export function ProvidersView() {
         ) : (
           <form className={styles.detailInner} onSubmit={saveDefaults}>
             <div>
-              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 650 }}>Defaults</h2>
+              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 650 }}>
+                {t("fleet.providers.defaultsTitle")}
+              </h2>
               <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                Global fallback lead provider and model for new tasks across all machines. Manage
-                Hub bearer authentication in Settings &rsaquo; General.
+                {t("fleet.providers.defaultsDesc")}
               </span>
             </div>
 
             <div className={styles.sectionCard}>
               <div className={styles.settingRow}>
-                <span className={styles.settingTitle}>Default Lead Provider</span>
+                <span className={styles.settingTitle}>
+                  {t("fleet.providers.defaultLeadProvider")}
+                </span>
                 <VaelSelect
                   value={leadAgent}
                   disabled={allEnabledConfiguredAgents.length === 0}
@@ -2727,13 +2839,13 @@ export function ProvidersView() {
               </div>
 
               <div className={styles.settingRow}>
-                <span className={styles.settingTitle}>Default Lead Model</span>
+                <span className={styles.settingTitle}>{t("fleet.providers.defaultLeadModel")}</span>
                 <VaelSelect
                   value={leadModel}
                   disabled={!selectedLeadEntry}
                   onChange={setLeadModel}
                   options={[
-                    { value: "default", label: "Provider Default" },
+                    { value: "default", label: t("fleet.providers.providerDefault") },
                     ...(selectedLeadEntry?.models ?? [])
                       .filter((m) => m !== "default")
                       .map((m) => ({ value: m, label: m })),
@@ -2750,7 +2862,8 @@ export function ProvidersView() {
                   className={`${ui.btn} ${ui.btnPrimary}`}
                   disabled={savingDefaults || allEnabledConfiguredAgents.length === 0}
                 >
-                  <Check size={14} /> {savingDefaults ? "Saving..." : "Save Defaults"}
+                  <Check size={14} />{" "}
+                  {savingDefaults ? t("common.status.saving") : t("fleet.providers.saveDefaults")}
                 </button>
               </div>
             </div>

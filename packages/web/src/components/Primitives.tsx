@@ -1,5 +1,7 @@
+import { useT } from "@vael/i18n/react";
 import { BRAND, type PermissionMode } from "@vael/shared";
 import { Shield, ShieldAlert, ShieldCheck } from "lucide-react";
+import { useMemo } from "react";
 import { SegmentedControl, Select, type SelectOption, type SelectProps } from "../ui/index.js";
 
 export type { SelectOption };
@@ -30,6 +32,33 @@ export const PERMISSION_MODE_META: Record<
   },
 };
 
+export function usePermissionModeMeta(): Record<
+  PermissionMode,
+  { label: string; shortLabel: string; description: string }
+> {
+  const { t } = useT();
+  return useMemo(
+    () => ({
+      ask: {
+        label: t("composer.permission.ask.label"),
+        shortLabel: t("composer.permission.ask.shortLabel"),
+        description: t("composer.permission.ask.description"),
+      },
+      auto_edits: {
+        label: t("composer.permission.autoEdits.label"),
+        shortLabel: t("composer.permission.autoEdits.shortLabel"),
+        description: t("composer.permission.autoEdits.description"),
+      },
+      full_auto: {
+        label: t("composer.permission.fullAuto.label"),
+        shortLabel: t("composer.permission.fullAuto.shortLabel"),
+        description: t("composer.permission.fullAuto.description"),
+      },
+    }),
+    [t],
+  );
+}
+
 export function PermissionModeSegmented({
   value,
   onChange,
@@ -39,6 +68,7 @@ export function PermissionModeSegmented({
   onChange: (mode: PermissionMode) => void;
   disabled?: boolean;
 }) {
+  const permissionMeta = usePermissionModeMeta();
   return (
     <SegmentedControl
       value={value}
@@ -47,21 +77,21 @@ export function PermissionModeSegmented({
       options={[
         {
           value: "ask",
-          label: "Ask every tool",
+          label: permissionMeta.ask.label,
           icon: <ShieldAlert size={13} />,
-          title: PERMISSION_MODE_META.ask.description,
+          title: permissionMeta.ask.description,
         },
         {
           value: "auto_edits",
-          label: "Auto-approve edits",
+          label: permissionMeta.auto_edits.label,
           icon: <Shield size={13} />,
-          title: PERMISSION_MODE_META.auto_edits.description,
+          title: permissionMeta.auto_edits.description,
         },
         {
           value: "full_auto",
-          label: "Auto-approve all",
+          label: permissionMeta.full_auto.label,
           icon: <ShieldCheck size={13} />,
-          title: PERMISSION_MODE_META.full_auto.description,
+          title: permissionMeta.full_auto.description,
         },
       ]}
     />

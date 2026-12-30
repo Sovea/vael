@@ -747,6 +747,9 @@ export class IntegrationService extends ControlPlaneService {
     if (!leads.length) return [];
     const actors = this.services.bots.activeActorIds(clientId);
     const pending = new Set(permissions.map((p) => p.runId));
+    // Publish only the waiting state. Forms and sign-in links stay in the authenticated UI.
+    for (const request of this.services.runs.pendingElicitations.values())
+      pending.add(request.runId);
     const live: IntegrationLive[] = [];
     for (const { status, dispatchId, waiting, ...origin } of leads) {
       if (actors && !actors.has(origin.actorId)) continue;
@@ -822,7 +825,9 @@ export class IntegrationService extends ControlPlaneService {
                 ? "turn.failed"
                 : "turn.completed";
           const transcript =
-            kind === "turn.completed" ? this.services.runs.getRun(runId).transcript : null;
+            kind === "turn.completed"
+              ? this.services.runs.getRun(runId, { compactTools: true }).transcript
+              : null;
           const text = transcript ? integrationReply(transcript) : "";
           page.events.push({
             ...base,

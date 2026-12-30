@@ -35,6 +35,8 @@ import {
   type NodeProxyConfig,
   type NodeProxyTestResult,
   type NodePruneCheckpointsRequest,
+  type NodePruneMergedBranchesRequest,
+  type NodePruneMergedBranchesResult,
   type NodeReadTaskFileRawRequest,
   type NodeReadTaskFileRawResult,
   type NodeReadTaskFileRequest,
@@ -49,22 +51,27 @@ import {
   type NodeRetargetMountResult,
   type NodeSelfUpdateRequest,
   type NodeSelfUpdateResult,
+  type NodeStorageUsageRequest,
+  type NodeStorageUsageResult,
   type NodeTerminalAttachResult,
   type NodeTerminalEventListener,
   type NodeTerminalExitEvent,
   type NodeTerminalOutputEvent,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
   type PermissionMode,
   type RelayAuthCallbackResult,
   type RepoRefsResult,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
+  type RespondRunElicitationInput,
   type TaskRepoDiff,
   type TerminalSessionRecord,
   VaelError,
 } from "@vael/shared";
+import type { Logger } from "pino";
 import type { WebSocket } from "ws";
 
 /**
@@ -74,6 +81,7 @@ import type { WebSocket } from "ws";
 export class RemoteWsNodeExecutor implements NodeExecutor {
   readonly descriptor: NodeDescriptor;
   private readonly ws: WebSocket;
+  private readonly logger?: Logger;
   private rpcSeq = 1;
   private readonly pending = new Map<
     number,
@@ -92,6 +100,10 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     string,
     (request: PendingPermissionRequest) => void | Promise<void>
   >();
+  private readonly elicitationListeners = new Map<
+    string,
+    (request: PendingElicitationRequest) => void | Promise<void>
+  >();
   private readonly agentProgressListeners = new Map<
     string,
     (progress: AgentSetupProgress) => void
@@ -100,9 +112,10 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
   private readonly authStateListeners = new Map<string, (state: AuthSessionState) => void>();
   private readonly terminalEventListeners = new Set<NodeTerminalEventListener>();
 
-  constructor(descriptor: NodeDescriptor, ws: WebSocket) {
+  constructor(descriptor: NodeDescriptor, ws: WebSocket, logger?: Logger) {
     this.descriptor = { ...descriptor, transport: "ws" };
     this.ws = ws;
+    this.logger = logger;
   }
 
   handleRpcResponse(id: number, result: unknown, error?: { message?: string }): void {
@@ -125,6 +138,10 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     return this.permissionListeners.has(runId);
   }
 
+  hasElicitationListener(runId: string): boolean {
+    return this.elicitationListeners.has(runId);
+  }
+
   async handleRunEventNotification(runId: string, event: NormalizedRunEvent): Promise<void> {
     const listener = this.runEventListeners.get(runId);
     if (listener) {
@@ -137,6 +154,16 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     request: PendingPermissionRequest,
   ): Promise<void> {
     const listener = this.permissionListeners.get(runId);
+    if (listener) {
+      await listener(request);
+    }
+  }
+
+  async handleElicitationRequestNotification(
+    runId: string,
+    request: PendingElicitationRequest,
+  ): Promise<void> {
+    const listener = this.elicitationListeners.get(runId);
     if (listener) {
       await listener(request);
     }
@@ -205,6 +232,7 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     }
 
     const id = this.rpcSeq++;
+    const startedAt = Date.now();
     const progressAgentId = options?.progressAgentId;
 
     const cleanupProgressLink = () => {
@@ -223,6 +251,11 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
         const timer = setTimeout(() => {
           this.pending.delete(id);
           cleanupProgressLink();
+          const durationMs = Date.now() - startedAt;
+          this.logger?.warn(
+            { nodeId: this.descriptor.id, method, durationMs, timeoutMs },
+            "Remote node RPC timed out",
+          );
           reject(
             new VaelError(
               "INTERNAL_ERROR",
@@ -237,10 +270,27 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
       const entry = {
         resolve: (val: unknown) => {
           cleanupProgressLink();
+          const durationMs = Date.now() - startedAt;
+          if (durationMs >= 1_000) {
+            this.logger?.warn(
+              { nodeId: this.descriptor.id, method, durationMs },
+              "Slow remote node RPC",
+            );
+          } else {
+            this.logger?.debug(
+              { nodeId: this.descriptor.id, method, durationMs },
+              "Remote node RPC completed",
+            );
+          }
           resolve(val as T);
         },
         reject: (err: Error) => {
           cleanupProgressLink();
+          const durationMs = Date.now() - startedAt;
+          this.logger?.warn(
+            { nodeId: this.descriptor.id, method, durationMs, err: err.message },
+            "Remote node RPC failed",
+          );
           reject(err);
         },
         timer: armTimer(),
@@ -515,16 +565,21 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     input: NodeExecuteRunRequest,
     onEvent: (event: NormalizedRunEvent) => void | Promise<void>,
     onPermissionRequest?: (request: PendingPermissionRequest) => void | Promise<void>,
+    onElicitationRequest?: (request: PendingElicitationRequest) => void | Promise<void>,
   ): Promise<void> {
     this.runEventListeners.set(input.runId, onEvent);
     if (onPermissionRequest) {
       this.permissionListeners.set(input.runId, onPermissionRequest);
+    }
+    if (onElicitationRequest) {
+      this.elicitationListeners.set(input.runId, onElicitationRequest);
     }
     try {
       await this.call("node.executeRun", input, 3_600_000);
     } finally {
       this.runEventListeners.delete(input.runId);
       this.permissionListeners.delete(input.runId);
+      this.elicitationListeners.delete(input.runId);
     }
   }
 
@@ -534,6 +589,14 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
     response: RespondPermissionInput,
   ): Promise<void> {
     await this.call("node.respondRunPermission", { runId, requestId, response }, 30_000);
+  }
+
+  async respondRunElicitation(
+    runId: string,
+    requestId: string,
+    response: RespondRunElicitationInput,
+  ): Promise<void> {
+    await this.call("node.respondRunElicitation", { runId, requestId, response }, 30_000);
   }
 
   async updateRunPermissionMode(
@@ -592,5 +655,15 @@ export class RemoteWsNodeExecutor implements NodeExecutor {
 
   reconcile(input: NodeReconcileRequest): Promise<NodeReconcileResult> {
     return this.call<NodeReconcileResult>("node.reconcile", input);
+  }
+
+  getStorageUsage(input: NodeStorageUsageRequest): Promise<NodeStorageUsageResult> {
+    return this.call<NodeStorageUsageResult>("node.getStorageUsage", input, 60_000);
+  }
+
+  pruneMergedBranches(
+    input: NodePruneMergedBranchesRequest,
+  ): Promise<NodePruneMergedBranchesResult> {
+    return this.call<NodePruneMergedBranchesResult>("node.pruneMergedBranches", input, 60_000);
   }
 }

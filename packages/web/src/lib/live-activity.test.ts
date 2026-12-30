@@ -178,6 +178,19 @@ describe("deriveRunLiveState", () => {
       frontierLabel: "Approval needed",
     });
 
+    expect(
+      deriveRunLiveState({
+        run: makeRun(),
+        blocks: toolBlocks,
+        hasPendingElicitation: true,
+      }),
+    ).toMatchObject({
+      phase: "blocked",
+      tone: "blocked",
+      blockedReason: "elicitation",
+      frontierLabel: "Waiting for your input",
+    });
+
     const settledBlocks: RunTranscriptBlock[] = [
       {
         kind: "tool",
@@ -231,6 +244,37 @@ describe("deriveRunLiveState", () => {
       phase: "settled",
       isRedirected: true,
       receiptLabel: "Redirected",
+    });
+  });
+
+  it("stays in thinking phase between tool batches instead of regressing to waking session", () => {
+    const postToolGapBlocks: RunTranscriptBlock[] = [
+      { kind: "thought", text: "**Earlier thought**\nOld stale reasoning from step 1." },
+      {
+        kind: "tool",
+        tool: { id: "t1", name: "read_file", status: "completed", input: { path: "src/pwa.ts" } },
+      },
+      {
+        kind: "tool",
+        tool: {
+          id: "t2",
+          name: "read_file",
+          status: "completed",
+          input: { path: "src/ComposerEditor.tsx" },
+        },
+      },
+    ];
+    expect(
+      deriveRunLiveState({
+        run: makeRun({ status: "running" }),
+        blocks: postToolGapBlocks,
+      }),
+    ).toMatchObject({
+      phase: "thinking",
+      tone: "live",
+      frontierLabel: "Thinking",
+      latestThought: null,
+      thoughtFocus: null,
     });
   });
 });
@@ -449,5 +493,31 @@ describe("computeLedgerWindow & shouldAutoExpandSettledReceipt", () => {
     });
     expect(midWorkStopped.isStopped).toBe(true);
     expect(midWorkStopped.receiptLabel).toBe("Stopped after 11s — 2 steps");
+  });
+
+  it("exposes trailing final reply on completed runs even if a background tool stayed running", () => {
+    const blocksWithLingeringDaemonTool: RunTranscriptBlock[] = [
+      {
+        kind: "tool",
+        tool: {
+          id: "t_daemon",
+          name: "run_command",
+          status: "running",
+          startedAt: 1_000,
+          input: { command: "vael-node --daemon" },
+        },
+      },
+      { kind: "text", text: "Deployed and ready to test." },
+    ];
+    const live = deriveRunLiveState({
+      run: makeRun({ status: "completed", startedAt: 1_000, endedAt: 5_000 }),
+      blocks: blocksWithLingeringDaemonTool,
+    });
+    expect(live.phase).toBe("settled");
+    expect(live.activeTools).toHaveLength(0);
+
+    const timeline = segmentTurnBlocks(blocksWithLingeringDaemonTool, live.activeTools.length);
+    expect(timeline.finalText).toBe("Deployed and ready to test.");
+    expect(timeline.allProcessEntries.some((e) => e.kind === "prose")).toBe(false);
   });
 });

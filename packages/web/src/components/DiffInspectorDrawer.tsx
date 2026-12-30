@@ -1,9 +1,11 @@
 import { PatchDiff } from "@pierre/diffs/react";
+import { useT } from "@vael/i18n/react";
 import type {
   MountGitStatus,
   ReviewRecord,
   RunRecord,
   TaskDiffFile,
+  TaskDiffFileStatus,
   TaskRepoDiff,
 } from "@vael/shared";
 import {
@@ -48,6 +50,23 @@ function FileDiffCard({
   diffStyle: "unified" | "split";
   theme: "dark" | "light";
 }) {
+  const { t } = useT();
+
+  function getFileStatusLabel(status: TaskDiffFileStatus): string {
+    switch (status) {
+      case "added":
+        return t("inspector.diff.fileStatus.added");
+      case "modified":
+        return t("inspector.diff.fileStatus.modified");
+      case "deleted":
+        return t("inspector.diff.fileStatus.deleted");
+      case "renamed":
+        return t("inspector.diff.fileStatus.renamed");
+      case "untracked":
+        return t("inspector.diff.fileStatus.untracked");
+    }
+  }
+
   return (
     <div id={fileDomId} className={styles.fileBlock}>
       <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
@@ -69,7 +88,7 @@ function FileDiffCard({
                     : "decision"
               }
             >
-              {file.status}
+              {getFileStatusLabel(file.status)}
             </span>
             <span className={styles.filePath} title={file.path}>
               {file.path}
@@ -85,8 +104,8 @@ function FileDiffCard({
             type="button"
             className={`${ui.btn} ${ui.btnGhost}`}
             style={{ padding: "4px 6px", marginRight: 6, flexShrink: 0 }}
-            title={`Open ${file.path}`}
-            aria-label={`Open ${file.path}`}
+            title={t("inspector.diff.openFile", { path: file.path })}
+            aria-label={t("inspector.diff.openFile", { path: file.path })}
             onClick={onOpenFile}
           >
             <FileCode2 size={12} />
@@ -98,13 +117,13 @@ function FileDiffCard({
         <div className={styles.patchContainer}>
           {file.isBinary ? (
             <div style={{ padding: 12, color: "var(--text-muted)", fontSize: 12 }}>
-              Binary file changed — diff preview omitted.
+              {t("inspector.diff.binaryOmitted")}
             </div>
           ) : !file.patch.trim() ? (
             <div style={{ padding: 12, color: "var(--text-muted)", fontSize: 12 }}>
               {file.truncated
-                ? "File exceeded inline diff size limit (200 KB)."
-                : "Empty file change."}
+                ? t("inspector.diff.truncatedLimit")
+                : t("inspector.diff.emptyFileChange")}
             </div>
           ) : (
             <PatchDiff
@@ -142,7 +161,9 @@ export function DiffInspectorDrawer({
   onOpenFile?: (filePath: string) => void;
   embedded?: boolean;
 }) {
+  const { t, rich } = useT();
   const theme = useVaelStore((s) => s.theme);
+  const nodes = useVaelStore((s) => s.nodes);
   const uiPreferences = useVaelStore((s) => s.uiPreferences);
   const diffFocusTarget = useVaelStore((s) => s.diffFocusTarget);
   const clearDiffFocusTarget = useVaelStore((s) => s.clearDiffFocusTarget);
@@ -156,22 +177,27 @@ export function DiffInspectorDrawer({
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const focusTimelineRun = useVaelStore((s) => s.focusTimelineRun);
   const runsById = useMemo(() => new Map(runs.map((r) => [r.id, r])), [runs]);
-  const [requestingReviewSlug, setRequestingReviewSlug] = useState<string | null>(null);
+  const nodeNameById = useMemo(() => new Map(nodes.map((n) => [n.id, n.name])), [nodes]);
+  const hasMultipleDiffNodes = useMemo(
+    () => new Set(diffs.map((d) => d.nodeId).filter(Boolean)).size > 1,
+    [diffs],
+  );
+  const [requestingReviewMountId, setRequestingReviewMountId] = useState<string | null>(null);
   const [reviewErrors, setReviewErrors] = useState<Record<string, string>>({});
 
-  async function requestReview(mountSlug: string) {
-    setRequestingReviewSlug(mountSlug);
-    setReviewErrors(({ [mountSlug]: _cleared, ...rest }) => rest);
+  async function requestReview(mountSlug: string, mountId: string) {
+    setRequestingReviewMountId(mountId);
+    setReviewErrors(({ [mountId]: _cleared, ...rest }) => rest);
     try {
-      await vaelApi.startReview(taskId, mountSlug);
+      await vaelApi.startReview(taskId, mountSlug, mountId);
       await refreshTasks();
     } catch (err) {
       setReviewErrors((prev) => ({
         ...prev,
-        [mountSlug]: err instanceof Error ? err.message : String(err),
+        [mountId]: err instanceof Error ? err.message : String(err),
       }));
     } finally {
-      setRequestingReviewSlug(null);
+      setRequestingReviewMountId(null);
     }
   }
 
@@ -295,7 +321,7 @@ export function DiffInspectorDrawer({
       <div className={styles.header}>
         <div className={styles.titleGroup}>
           <FileDiff size={15} color="var(--accent-interactive)" />
-          <span className={styles.title}>Cross-Repo Diff</span>
+          <span className={styles.title}>{t("inspector.diff.title")}</span>
           <span className={ui.countPill}>{totalFiles}</span>
           {(totalAdd > 0 || totalDel > 0) && (
             <span className={styles.stats}>
@@ -310,8 +336,10 @@ export function DiffInspectorDrawer({
             <button
               type="button"
               className={ui.btn}
-              title={anyExpanded ? "Collapse all files" : "Expand all files"}
-              aria-label={anyExpanded ? "Collapse all files" : "Expand all files"}
+              title={anyExpanded ? t("inspector.diff.collapseAll") : t("inspector.diff.expandAll")}
+              aria-label={
+                anyExpanded ? t("inspector.diff.collapseAll") : t("inspector.diff.expandAll")
+              }
               onClick={toggleAllFiles}
             >
               {anyExpanded ? <ChevronsDownUp size={13} /> : <ChevronsUpDown size={13} />}
@@ -321,7 +349,16 @@ export function DiffInspectorDrawer({
             <button
               type="button"
               className={ui.btn}
-              title={diffStyle === "unified" ? "Switch to split diff" : "Switch to unified diff"}
+              title={
+                diffStyle === "unified"
+                  ? t("inspector.diff.switchToSplit")
+                  : t("inspector.diff.switchToUnified")
+              }
+              aria-label={
+                diffStyle === "unified"
+                  ? t("inspector.diff.switchToSplit")
+                  : t("inspector.diff.switchToUnified")
+              }
               onClick={() => setDiffStyle((s) => (s === "unified" ? "split" : "unified"))}
             >
               {diffStyle === "unified" ? <Columns2 size={13} /> : <Rows2 size={13} />}
@@ -330,14 +367,21 @@ export function DiffInspectorDrawer({
           <button
             type="button"
             className={ui.btn}
-            title="Refresh diffs"
+            title={t("inspector.diff.refresh")}
+            aria-label={t("inspector.diff.refresh")}
             disabled={loading}
             onClick={() => void load()}
           >
             <RefreshCw size={13} />
           </button>
           {!embedded && onClose && (
-            <button type="button" className={ui.btn} title="Close inspector" onClick={onClose}>
+            <button
+              type="button"
+              className={ui.btn}
+              title={t("inspector.diff.closeInspector")}
+              aria-label={t("inspector.diff.closeInspector")}
+              onClick={onClose}
+            >
               <X size={13} />
             </button>
           )}
@@ -354,41 +398,51 @@ export function DiffInspectorDrawer({
         {!loading && diffs.length === 0 ? (
           <div className={ui.emptyState}>
             <FileDiff size={22} />
-            <span>No mounted repositories on this task yet.</span>
+            <span>{t("inspector.diff.noMountedRepos")}</span>
           </div>
         ) : (
           diffs.map((repo) => {
             const gitStatus = statusesByMount[repo.mountId];
             const reviewState = mountReviewState({
               mountSlug: repo.mountSlug,
+              mountId: repo.mountId,
               reviews,
               runsById,
               headSha: gitStatus?.headSha ?? null,
               commitCount: repo.commits.length,
             });
+            const repoNodeName = nodeNameById.get(repo.nodeId) ?? repo.nodeId;
 
             return (
               <div key={repo.mountId} className={styles.repoGroup}>
                 <div className={styles.repoHeader}>
                   <div className={ui.row} style={{ minWidth: 0, flexWrap: "wrap" }}>
                     <strong className="mono">{repo.mountSlug}</strong>
+                    {hasMultipleDiffNodes && (
+                      <span
+                        className={ui.monoChip}
+                        style={{ color: "var(--text-secondary)", fontFamily: "var(--font-sans)" }}
+                      >
+                        {repoNodeName}
+                      </span>
+                    )}
                     <span className={ui.monoChip}>
                       <GitBranch size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
                       {repo.branchName}
                     </span>
                     {gitStatus && gitStatus.dirtyFilesCount > 0 && (
                       <span className={ui.badge} data-tone="decision">
-                        {gitStatus.dirtyFilesCount} uncommitted
+                        {t("inspector.diff.uncommitted", { count: gitStatus.dirtyFilesCount })}
                       </span>
                     )}
                     {gitStatus && gitStatus.aheadCount > 0 && (
                       <span className={ui.badge} data-tone="active">
-                        {gitStatus.aheadCount} ahead
+                        {t("inspector.diff.ahead", { count: gitStatus.aheadCount })}
                       </span>
                     )}
                     {gitStatus?.hasUpstream && (
                       <span className={ui.badge} data-tone="review">
-                        pushed
+                        {t("inspector.diff.pushed")}
                       </span>
                     )}
                   </div>
@@ -405,39 +459,41 @@ export function DiffInspectorDrawer({
                           style={{ fontSize: 11.5, padding: "3px 8px" }}
                           title={
                             reviewState.kind === "running"
-                              ? "Show the review in the timeline"
-                              : "No new commits since the last review. Show it in the timeline."
+                              ? t("inspector.diff.reviewRunningTooltip")
+                              : t("inspector.diff.reviewedTooltip")
                           }
                           onClick={() => focusTimelineRun(taskId, reviewState.runId)}
                         >
                           <Shield size={12} />
-                          {reviewState.kind === "running" ? "Reviewing…" : "Reviewed"}
+                          {reviewState.kind === "running"
+                            ? t("inspector.diff.reviewing")
+                            : t("inspector.diff.reviewed")}
                         </button>
                       ) : reviewState.kind === "ready" ? (
                         <button
                           type="button"
                           className={`${ui.btn} ${ui.btnGhost}`}
                           style={{ fontSize: 11.5, padding: "3px 8px" }}
-                          title="A model from a different family reviews the commits since the last review"
-                          disabled={requestingReviewSlug === repo.mountSlug}
-                          onClick={() => void requestReview(repo.mountSlug)}
+                          title={t("inspector.diff.requestReviewTooltip")}
+                          disabled={requestingReviewMountId === repo.mountId}
+                          onClick={() => void requestReview(repo.mountSlug, repo.mountId)}
                         >
                           <Shield size={12} />
-                          {requestingReviewSlug === repo.mountSlug
-                            ? "Requesting…"
-                            : "Request review"}
+                          {requestingReviewMountId === repo.mountId
+                            ? t("inspector.diff.requestingReview")
+                            : t("inspector.diff.requestReview")}
                         </button>
                       ) : repo.files.length > 0 ? (
                         <span
                           style={{ fontSize: 11.5, color: "var(--text-muted)" }}
-                          title="Reviews cover committed changes only"
+                          title={t("inspector.diff.commitToReviewTooltip")}
                         >
-                          Commit to review
+                          {t("inspector.diff.commitToReview")}
                         </span>
                       ) : null)}
                   </div>
                 </div>
-                {reviewErrors[repo.mountSlug] && (
+                {reviewErrors[repo.mountId] && (
                   <div
                     style={{
                       padding: "0 8px 6px",
@@ -445,7 +501,7 @@ export function DiffInspectorDrawer({
                       color: "var(--status-decision)",
                     }}
                   >
-                    {reviewErrors[repo.mountSlug]}
+                    {reviewErrors[repo.mountId]}
                   </div>
                 )}
 
@@ -458,7 +514,11 @@ export function DiffInspectorDrawer({
                   </div>
                 ) : repo.files.length === 0 ? (
                   <div style={{ padding: "4px 8px", fontSize: 12, color: "var(--text-muted)" }}>
-                    Working tree clean relative to <code>{repo.baseRef}</code>.
+                    {rich(
+                      "inspector.diff.cleanWorkingTree",
+                      { baseRef: repo.baseRef },
+                      { code: (children) => <code>{children}</code> },
+                    )}
                   </div>
                 ) : (
                   repo.files.map((file) => {

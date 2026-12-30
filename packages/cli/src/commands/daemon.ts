@@ -1,7 +1,9 @@
 import path from "node:path";
 import {
+  compactVaelDatabase,
   daemonConfigFilePath,
   loadAndValidateTlsMaterial,
+  openVaelDatabase,
   readDaemonConfig,
   readDaemonPidFile,
   readPersistedDaemonAuthToken,
@@ -36,17 +38,14 @@ import {
 } from "./context.js";
 
 export function registerDaemonCommands(program: Command, ctx: CliCommandContext): void {
-  const { runtimeMeta, printOutput, buildDaemonServiceSpec } = ctx;
+  const { runtimeMeta, printOutput, buildDaemonServiceSpec, i18n } = ctx;
+  const { t } = i18n;
 
   // --- daemon ---
-  const daemonCmd = program
-    .command("daemon")
-    .description(`Manage the local ${BRAND.daemonBin} control plane`);
+  const daemonCmd = program.command("daemon").description(t("cli.cmd.daemon.description"));
   daemonCmd
     .command("start")
-    .description(
-      `Start ${BRAND.daemonBin} persistently in the background (uses systemd --user / launchd when available, or detached daemon)`,
-    )
+    .description(t("cli.cmd.daemon.start.description"))
     .option("--host <host>", "Bind host", readBrandEnv("HOST"))
     .option("--port <port>", "Bind port", readBrandEnv("PORT"))
     .option(
@@ -270,7 +269,7 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
 
   daemonCmd
     .command("status")
-    .description(`Check local ${BRAND.daemonBin} daemon status, supervisor backend, and health`)
+    .description(t("cli.cmd.daemon.status.description"))
     .option(
       "--data-dir <dir>",
       "Data directory",
@@ -369,9 +368,7 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
 
   daemonCmd
     .command("stop")
-    .description(
-      `Stop the local ${BRAND.daemonBin} daemon cleanly (handles OS service or background process)`,
-    )
+    .description(t("cli.cmd.daemon.stop.description"))
     .option(
       "--data-dir <dir>",
       "Data directory",
@@ -391,13 +388,23 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
 
   daemonCmd
     .command("restart")
-    .description(`Restart the local ${BRAND.daemonBin} daemon using its saved configuration`)
+    .description(t("cli.cmd.daemon.restart.description"))
     .option(
       "--data-dir <dir>",
       "Data directory",
       readBrandEnv("DATA_DIR") ?? DEFAULT_DAEMON_DATA_DIR,
     )
-    .action(async (opts: { dataDir: string }) => {
+    .option(
+      "--wait-idle",
+      "Drain new runs and wait for all active runs to finish before restarting",
+      false,
+    )
+    .option(
+      "--timeout <seconds>",
+      "Maximum seconds to wait for idle when --wait-idle is set",
+      "1800",
+    )
+    .action(async (opts: { dataDir: string; waitIdle: boolean; timeout: string }) => {
       const spec = buildDaemonServiceSpec(opts.dataDir);
       const [cfg, prevStatus] = await Promise.all([
         readDaemonConfig(opts.dataDir),
@@ -406,6 +413,55 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
       const probeBase = cfg
         ? daemonProbeUrl(cfg.host, cfg.port, Boolean(cfg.tlsCertPath && cfg.tlsKeyPath))
         : defaultHubUrl();
+
+      const jsonMode = Boolean(program.opts<{ json?: boolean }>().json);
+      if (opts.waitIdle && prevStatus.running) {
+        const persistedToken = await readPersistedDaemonAuthToken(opts.dataDir).catch(() => null);
+        const token = readBrandEnv("AUTH_TOKEN")?.trim() || persistedToken?.token || "";
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        };
+        const drainRes = await fetch(`${probeBase}/api/system/drain-restart`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ waitForIdle: true, triggerExit: false }),
+          signal: AbortSignal.timeout(10_000),
+        }).catch(() => null);
+        if (drainRes && !drainRes.ok) {
+          throw new Error(
+            `Failed to put ${BRAND.daemonBin} into draining mode (HTTP ${drainRes.status})`,
+          );
+        }
+        const timeoutMs = Math.max(5, Number(opts.timeout) || 1800) * 1000;
+        const deadline = Date.now() + timeoutMs;
+        let lastReportedRuns = -1;
+        while (true) {
+          const health = await fetchDaemonHealth(probeBase);
+          const activeRuns = health?.activeRuns ?? 0;
+          if (activeRuns === 0) break;
+          if (activeRuns !== lastReportedRuns) {
+            if (!jsonMode) {
+              console.log(
+                `Draining ${BRAND.daemonBin}: waiting for ${activeRuns} active run(s) to finish before restart...`,
+              );
+            }
+            lastReportedRuns = activeRuns;
+          }
+          if (Date.now() >= deadline) {
+            await fetch(`${probeBase}/api/system/drain-restart`, {
+              method: "DELETE",
+              headers,
+              signal: AbortSignal.timeout(5_000),
+            }).catch(() => {});
+            throw new Error(
+              `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for ${activeRuns} active run(s) to finish; cancelled drain.`,
+            );
+          }
+          await new Promise((r) => setTimeout(r, 1_000));
+        }
+      }
+
       const expectedVersion = runtimeMeta.currentVersion;
       const previousPid = prevStatus.pid;
       const res = await restartManagedProcess(spec, {
@@ -427,33 +483,52 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
           expectedVersion,
         });
       }
-      printOutput({ restarted: true, ...res }, () => {
+      printOutput({ restarted: true, appVersion: expectedVersion, ...res }, () => {
         console.log(
-          `Restarted ${BRAND.daemonBin} (${res.backend}, pid=${res.pid ?? "?"})${res.ready ? " — healthy" : " — starting..."}`,
+          `Restarted ${BRAND.daemonBin} (${res.backend}, pid=${res.pid ?? "?"}, v${expectedVersion})${res.ready ? " — healthy" : " — starting..."}`,
         );
       });
     });
 
   daemonCmd
     .command("logs")
-    .description(`Show or follow local ${BRAND.daemonBin} daemon logs`)
+    .description(t("cli.cmd.daemon.logs.description"))
     .option("-n, --lines <n>", "Number of trailing lines to print", "80")
     .option("-f, --follow", "Stream log output continuously", false)
+    .option("--pretty", "Format JSON log lines for human reading (default on TTY)")
+    .option("--raw", "Print raw NDJSON log lines without formatting", false)
+    .option("--level <level>", "Filter by minimum log level (trace|debug|info|warn|error|fatal)")
+    .option("--grep <text>", "Filter log lines containing text (case-insensitive)")
     .option(
       "--data-dir <dir>",
       "Data directory",
       readBrandEnv("DATA_DIR") ?? DEFAULT_DAEMON_DATA_DIR,
     )
-    .action(async (opts: { lines: string; follow: boolean; dataDir: string }) => {
-      const spec = buildDaemonServiceSpec(opts.dataDir);
-      await viewManagedLogs(spec, { lines: Number(opts.lines) || 80, follow: opts.follow });
-    });
+    .action(
+      async (opts: {
+        lines: string;
+        follow: boolean;
+        pretty?: boolean;
+        raw?: boolean;
+        level?: string;
+        grep?: string;
+        dataDir: string;
+      }) => {
+        const spec = buildDaemonServiceSpec(opts.dataDir);
+        await viewManagedLogs(spec, {
+          lines: Number(opts.lines) || 80,
+          follow: opts.follow,
+          pretty: opts.pretty,
+          raw: opts.raw,
+          level: opts.level,
+          grep: opts.grep,
+        });
+      },
+    );
 
   daemonCmd
     .command("token")
-    .description(
-      `Print the bearer token used by this ${BRAND.daemonBin} hub for remote browser & node access`,
-    )
+    .description(t("cli.cmd.daemon.token.description"))
     .option(
       "--data-dir <dir>",
       "Data directory",
@@ -494,5 +569,37 @@ export function registerDaemonCommands(program: Command, ctx: CliCommandContext)
           );
         },
       );
+    });
+
+  daemonCmd
+    .command("compact")
+    .description(t("cli.cmd.daemon.compact.description"))
+    .option(
+      "--data-dir <dir>",
+      "Data directory",
+      readBrandEnv("DATA_DIR") ?? DEFAULT_DAEMON_DATA_DIR,
+    )
+    .option("--force", "Run full VACUUM even when fragmentation is below 20%", false)
+    .action(async (opts: { dataDir: string; force: boolean }) => {
+      const dbPath = path.join(path.resolve(opts.dataDir), `${BRAND.cli}.db`);
+      const handle = openVaelDatabase(dbPath);
+      try {
+        const result = compactVaelDatabase(handle.sqlite, { forceVacuum: opts.force });
+        const fmtMb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+        printOutput({ dbPath, ...result }, () => {
+          console.log(`Compacted ${dbPath}`);
+          console.log(
+            `  Size:      ${fmtMb(result.logicalBytesBefore)} -> ${fmtMb(result.logicalBytesAfter)}`,
+          );
+          console.log(
+            `  Freelist:  ${result.freelistPagesBefore} -> ${result.freelistPagesAfter} pages (auto_vacuum=${result.autoVacuumAfter})`,
+          );
+          console.log(
+            `  Cleaned:   ${result.compactedTranscripts} transcripts split/compressed, ${result.prunedToolEvents} settled tool events pruned, ${result.compactedEvents} oversized events capped, ${result.scrubbedOutbox} outbox payloads scrubbed, ${result.deletedOutbox} expired outbox rows deleted`,
+          );
+        });
+      } finally {
+        handle.close();
+      }
     });
 }

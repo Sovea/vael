@@ -45,30 +45,44 @@ const JSONRPC_CODE_MAP: Record<VaelErrorCode, number> = {
   INTERNAL_ERROR: -32603,
 };
 
+export interface VaelErrorI18nMeta {
+  readonly key: string;
+  readonly params?: Record<string, string | number>;
+}
+
 export class VaelError extends Error {
   readonly code: VaelErrorCode;
   readonly httpStatus: number;
   readonly rpcCode: number;
   readonly details?: Record<string, unknown>;
+  readonly i18n?: VaelErrorI18nMeta;
 
-  constructor(code: VaelErrorCode, message: string, details?: Record<string, unknown>) {
+  constructor(
+    code: VaelErrorCode,
+    message: string,
+    details?: Record<string, unknown>,
+    i18n?: VaelErrorI18nMeta,
+  ) {
     super(message);
     this.name = "VaelError";
     this.code = code;
     this.httpStatus = HTTP_STATUS_MAP[code];
     this.rpcCode = JSONRPC_CODE_MAP[code];
     this.details = details;
+    this.i18n = i18n;
   }
 
   toJSON(): {
     code: VaelErrorCode;
     message: string;
     details?: Record<string, unknown>;
+    i18n?: VaelErrorI18nMeta;
   } {
     return {
       code: this.code,
       message: this.message,
       ...(this.details ? { details: this.details } : {}),
+      ...(this.i18n ? { i18n: this.i18n } : {}),
     };
   }
 }

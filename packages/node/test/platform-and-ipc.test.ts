@@ -466,8 +466,9 @@ describe("Layer 2: cross-platform Local Control IPC", () => {
     expect(fallbackSock).toMatch(/^\/tmp\/vael-daemon-[0-9a-f]{12}\.sock$/);
   });
 
-  it("handles status, drain, and shutdown commands over live IPC socket and cleans up on close", async () => {
+  it("handles status, drain with params, undrain, and shutdown commands over live IPC socket and cleans up on close", async () => {
     let drained = false;
+    let lastDrainOpts: { exitWhenIdle?: boolean; restartOnExit?: boolean } | undefined;
     let shutdownRequested = false;
 
     const handle = await startLocalControlServer({
@@ -481,9 +482,14 @@ describe("Layer 2: cross-platform Local Control IPC", () => {
           draining: drained,
           mode: "serve",
         }),
-        drain: () => {
+        drain: (opts) => {
           drained = true;
+          lastDrainOpts = opts;
           return { draining: true, activeRuns: 2, exiting: false };
+        },
+        undrain: () => {
+          drained = false;
+          return { draining: false, activeRuns: 2, exiting: false };
         },
         shutdown: () => {
           shutdownRequested = true;
@@ -507,7 +513,9 @@ describe("Layer 2: cross-platform Local Control IPC", () => {
         });
       }
 
-      const drainRes = await sendLocalControlCommand("node", tmpRoot, "drain");
+      const drainRes = await sendLocalControlCommand("node", tmpRoot, "drain", {
+        params: { exitWhenIdle: false, restartOnExit: false },
+      });
       expect(drainRes.reachable).toBe(true);
       if (drainRes.reachable) {
         expect(drainRes.response).toEqual({
@@ -516,6 +524,17 @@ describe("Layer 2: cross-platform Local Control IPC", () => {
         });
       }
       expect(drained).toBe(true);
+      expect(lastDrainOpts).toEqual({ exitWhenIdle: false, restartOnExit: false });
+
+      const undrainRes = await sendLocalControlCommand("node", tmpRoot, "undrain");
+      expect(undrainRes.reachable).toBe(true);
+      if (undrainRes.reachable) {
+        expect(undrainRes.response).toEqual({
+          ok: true,
+          data: { draining: false, activeRuns: 2, exiting: false },
+        });
+      }
+      expect(drained).toBe(false);
 
       const shutRes = await sendLocalControlCommand("node", tmpRoot, "shutdown");
       expect(shutRes.reachable).toBe(true);

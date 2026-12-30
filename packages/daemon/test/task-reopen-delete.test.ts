@@ -147,11 +147,14 @@ describe("Task Archive, Reopen, and Delete lifecycle", () => {
     expect(reopenedAfterDiscard.skippedMounts).toHaveLength(1);
     expect(reopenedAfterDiscard.skippedMounts[0]?.reason).toBe("branch_discarded");
 
-    // Mount a fresh worktree, archive, manually delete the branch, then reopen -> branch_missing
+    // Mount a fresh worktree with an unmerged commit, archive (branch preserved), manually delete it, then reopen -> branch_missing
     const remounted = await cp.mountTaskRepo(task.id, {
       repoRef: repo.slug,
       mountMode: "worktree",
     });
+    await writeFile(path.join(remounted.worktreePath, "unmerged.txt"), "wip\n", "utf8");
+    await git(["add", "unmerged.txt"], remounted.worktreePath);
+    await git(["commit", "-m", "wip unmerged"], remounted.worktreePath);
     await cp.closeTask(task.id, { mode: "completed", deleteBranches: false, force: false });
     await git(["branch", "-D", remounted.branchName], repoDir);
 

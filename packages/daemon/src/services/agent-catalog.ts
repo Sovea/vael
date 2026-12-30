@@ -9,6 +9,7 @@ import type {
   AuthSessionState,
   DelegationPolicy,
   GlobalSettings,
+  GlobalSettingsPatch,
   GlobalSkillRecord,
   OrchestratorPreview,
   OrchestratorReadyAgent,
@@ -25,6 +26,8 @@ import {
   createPrefixedId,
   evaluatePresetSchedulability,
   GlobalSettingsSchema,
+  mergeGlobalSettingsForStorage,
+  parseGlobalSettingsLenient,
   sanitizeStoredAcpOptions,
   slugify,
   VaelError,
@@ -240,15 +243,19 @@ export class AgentCatalogService extends ControlPlaneService {
 
   // --- Global & Per-Node Agent Settings ---
 
-  getSettings(): GlobalSettings {
+  private readRawGlobalSettingsRow(): {
+    row: typeof vaelSettings.$inferSelect | undefined;
+    rawParsed: unknown;
+    jsonCorrupt: boolean;
+  } {
     const row = this.ctx.db.select().from(vaelSettings).where(eq(vaelSettings.key, "global")).get();
     if (!row) {
-      return GlobalSettingsSchema.parse({});
+      return { row: undefined, rawParsed: undefined, jsonCorrupt: false };
     }
     try {
-      return GlobalSettingsSchema.parse(JSON.parse(row.valueJson));
+      return { row, rawParsed: JSON.parse(row.valueJson) as unknown, jsonCorrupt: false };
     } catch {
-      return GlobalSettingsSchema.parse({});
+      return { row, rawParsed: undefined, jsonCorrupt: true };
     }
   }
 
@@ -256,16 +263,78 @@ export class AgentCatalogService extends ControlPlaneService {
     return settings.defaultLeadAgentId.trim() || (this.ctx.enableMockAgent ? "mock" : "");
   }
 
-  updateSettings(patch: Partial<GlobalSettings>): GlobalSettings {
-    return this.ctx.uow.run(() => {
-      const current = this.getSettings();
-      const manual = patch.defaultLeadAgentId !== undefined || patch.defaultLeadModel !== undefined;
-      return this.saveSettingsInTx({
-        ...current,
-        ...patch,
-        leadOnboarding: manual ? undefined : current.leadOnboarding,
-      });
+  getSettings(): GlobalSettings {
+    const { row, rawParsed, jsonCorrupt } = this.readRawGlobalSettingsRow();
+    if (!row) {
+      return GlobalSettingsSchema.parse({});
+    }
+    if (jsonCorrupt) {
+      this.ctx.logger.warn("Corrupt JSON in vael_settings(key='global'); falling back to defaults");
+      return GlobalSettingsSchema.parse({});
+    }
+    const { settings, invalidFields } = parseGlobalSettingsLenient(rawParsed);
+    if (invalidFields.length > 0) {
+      this.ctx.logger.warn(
+        { invalidFields },
+        "Recovered invalid field(s) in vael_settings(key='global') while preserving valid settings",
+      );
+    }
+    return settings;
+  }
+
+  updateSettings(patch: GlobalSettingsPatch): GlobalSettings {
+    return this.ctx.uow.run(() => this.saveSettingsInTx(patch));
+  }
+
+  private saveSettingsInTx(
+    patch: GlobalSettingsPatch & Pick<GlobalSettings, "leadOnboarding">,
+  ): GlobalSettings {
+    const now = Date.now();
+    const { row: existing, rawParsed, jsonCorrupt } = this.readRawGlobalSettingsRow();
+    if (jsonCorrupt) {
+      this.ctx.logger.warn(
+        "Corrupt JSON in vael_settings(key='global') during update; rebuilding from patch + defaults",
+      );
+    }
+    const {
+      settings: merged,
+      storagePayload,
+      invalidFields,
+    } = mergeGlobalSettingsForStorage(rawParsed, patch);
+    if (invalidFields.length > 0) {
+      this.ctx.logger.warn(
+        { invalidFields },
+        "Recovered invalid field(s) in vael_settings(key='global') during update",
+      );
+    }
+    // Only the Hub can mark a selection automatic. An explicit lead change ends onboarding.
+    if (
+      "leadOnboarding" in patch ||
+      patch.defaultLeadAgentId !== undefined ||
+      patch.defaultLeadModel !== undefined
+    ) {
+      merged.leadOnboarding = patch.leadOnboarding;
+      storagePayload.leadOnboarding = patch.leadOnboarding;
+    }
+    const serialized = JSON.stringify(storagePayload);
+    if (existing) {
+      this.ctx.db
+        .update(vaelSettings)
+        .set({ valueJson: serialized, updatedAt: now })
+        .where(eq(vaelSettings.key, "global"))
+        .run();
+    } else {
+      this.ctx.db
+        .insert(vaelSettings)
+        .values({ key: "global", valueJson: serialized, updatedAt: now })
+        .run();
+    }
+    this.ctx.insertEventInTx({
+      type: "settings.updated",
+      payload: merged,
+      now,
     });
+    return merged;
   }
 
   assertAutomaticLeadAvailable(nodeId: string | undefined, settings = this.getSettings()) {
@@ -289,25 +358,11 @@ export class AgentCatalogService extends ControlPlaneService {
       if (current.leadOnboarding?.state !== "automatic")
         throw new VaelError("CONFLICT", "The Hub default has already changed.");
       return this.saveSettingsInTx({
-        ...current,
         defaultLeadAgentId: "",
         defaultLeadModel: "default",
         leadOnboarding: undefined,
       });
     });
-  }
-
-  private saveSettingsInTx(input: GlobalSettings): GlobalSettings {
-    const settings = GlobalSettingsSchema.parse(input);
-    const now = Date.now();
-    const values = { valueJson: JSON.stringify(settings), updatedAt: now };
-    this.ctx.db
-      .insert(vaelSettings)
-      .values({ key: "global", ...values })
-      .onConflictDoUpdate({ target: vaelSettings.key, set: values })
-      .run();
-    this.ctx.insertEventInTx({ type: "settings.updated", payload: settings, now });
-    return settings;
   }
 
   private selectFirstLeadInTx(cfg: typeof nodeAgentConfigs.$inferSelect, probe: AgentProbeResult) {
@@ -324,7 +379,7 @@ export class AgentCatalogService extends ControlPlaneService {
     // Parallel installs and multiple machines require an explicit choice. A later
     // reprobe must not pick whichever provider happened to finish last.
     if (nodes.length !== 1 || providers.length > 1 || this.activeSetupControllers.size > 1) {
-      this.saveSettingsInTx({ ...current, leadOnboarding: undefined });
+      this.saveSettingsInTx({ leadOnboarding: undefined });
       return;
     }
     const first = providers[0];
@@ -345,7 +400,6 @@ export class AgentCatalogService extends ControlPlaneService {
 
     const model = probe.configOptions.find((o) => o.category === "model" || o.id === "model");
     this.saveSettingsInTx({
-      ...current,
       defaultLeadAgentId: cfg.agentId,
       defaultLeadModel:
         cfg.defaultModel?.trim() || model?.currentValue || probe.models[0] || "default",

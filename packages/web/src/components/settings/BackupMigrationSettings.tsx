@@ -1,4 +1,6 @@
+import { useT } from "@vael/i18n/react";
 import { HubMigrationSection } from "../HubMigrationSection.js";
+import { StorageMaintenanceSection } from "../StorageMaintenanceSection.js";
 import {
   SettingsPage,
   SettingsSection,
@@ -7,15 +9,21 @@ import {
 } from "./SettingsLayout.js";
 
 export function BackupMigrationSettings() {
+  const { t } = useT();
   const highlightedId = useSettingHighlight();
 
   return (
     <SettingsPage
-      title="Backup & Migration"
-      subtitle="Move this Hub cleanly to another machine or export and restore self-contained snapshots."
-      scopeLabel="Control plane"
+      title={t("settings.backup.title")}
+      subtitle={t("settings.backup.subtitle")}
+      scopeLabel={t("settings.scope.controlPlane")}
     >
-      <SettingsSection title="Hub handoff & snapshots">
+      <SettingsSection title={t("settings.backup.storageSectionTitle")}>
+        <SettingsSheet>
+          <StorageMaintenanceSection highlightedId={highlightedId} />
+        </SettingsSheet>
+      </SettingsSection>
+      <SettingsSection title={t("settings.backup.handoffSectionTitle")}>
         <SettingsSheet>
           <HubMigrationSection highlightedId={highlightedId} />
         </SettingsSheet>

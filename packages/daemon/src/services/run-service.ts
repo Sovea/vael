@@ -6,10 +6,12 @@ import type {
   NodeMcpServerSpec,
   NodeRunAttachment,
   NormalizedRunEvent,
+  PendingElicitationRequest,
   PendingPermissionRequest,
   PermissionMode,
   ProviderSessionRecord,
   RespondPermissionInput,
+  RespondRunElicitationInput,
   RunIndexItem,
   RunLiveSnapshot,
   RunRecord,
@@ -22,6 +24,7 @@ import type {
   RunTranscript,
   RunTriggerKind,
   StartRunInput,
+  TaskDetail,
   UpdateRunPermissionModeInput,
   UpdateRunPermissionModeResult,
   VaelEvent,
@@ -33,6 +36,8 @@ import {
   createPrefixedId,
   formatAcpOptionError,
   getTranscriptTools,
+  hydrateToolCallWithColdPayload,
+  hydrateTranscriptWithColdPayloads,
   isSideRunTrigger,
   parseStoredTranscript,
   portRangeForSlot,
@@ -57,6 +62,7 @@ import {
   processGroups,
   providerSessions,
   repos,
+  runCheckpoints,
   runJournal,
   runs,
   taskRepos,
@@ -89,7 +95,10 @@ import {
 } from "./support.js";
 
 /** Live stream ops are coalesced per run for this long before a `vael.runStream` broadcast. */
-const STREAM_COALESCE_MS = 50;
+const STREAM_COALESCE_MS = 28;
+/** Bounded per-run stream history retained in memory for incremental client resume. */
+const MAX_STREAM_HISTORY_MESSAGES = 256;
+const MAX_STREAM_HISTORY_CHARS = 256_000;
 /** Buffered text deltas are journaled (and acked to the node) at least this often... */
 const JOURNAL_FLUSH_MS = 1_000;
 /** ...or as soon as this many characters are buffered. */
@@ -99,6 +108,38 @@ type CancelRunOptions = { preserveDecisionResume?: boolean; interruptedReason?: 
 
 function isIntegrationLead(run: typeof runs.$inferSelect) {
   return run.integrationTurnId && run.role === "lead" && run.parentRunId === null;
+}
+
+function estimateStreamOpsChars(ops: readonly RunStreamOp[]): number {
+  let total = 0;
+  for (const op of ops) {
+    if (op.kind === "delta") {
+      total += op.text.length;
+    } else if (op.kind === "tool_use") {
+      total += op.name.length + op.toolCallId.length;
+      if (typeof op.input === "string") {
+        total += op.input.length;
+      } else if (op.input !== undefined) {
+        try {
+          total += JSON.stringify(op.input).length;
+        } catch {
+          total += 128;
+        }
+      }
+    } else {
+      total += op.toolCallId.length;
+      if (typeof op.output === "string") {
+        total += op.output.length;
+      } else if (op.output !== undefined) {
+        try {
+          total += JSON.stringify(op.output).length;
+        } catch {
+          total += 128;
+        }
+      }
+    }
+  }
+  return total;
 }
 
 export class RunService extends ControlPlaneService {
@@ -111,6 +152,7 @@ export class RunService extends ControlPlaneService {
   private readonly runIngestLock = new KeyedAsyncLock();
 
   readonly pendingPermissions = new Map<string, PendingPermissionRequest>();
+  readonly pendingElicitations = new Map<string, PendingElicitationRequest>();
   readonly runTokens = new Map<string, RunTokenClaims>();
   readonly activeRunPromises = new Map<string, Promise<void>>();
   private readonly runContexts = new Map<string, RunIngestionContext>();
@@ -195,6 +237,7 @@ export class RunService extends ControlPlaneService {
   releaseRunResources(run: Pick<typeof runs.$inferSelect, "id">): void {
     const runId = run.id;
     this.clearPendingPermissionsForRun(runId);
+    this.clearPendingElicitationsForRun(runId);
     this.revokeTokensForRun(runId);
     this.dropRunContext(runId);
     this.resolveRunWaiters(runId);
@@ -233,7 +276,7 @@ export class RunService extends ControlPlaneService {
     return ctx.reply?.apply(op);
   }
 
-  /** Broadcasts buffered ops on `vael.runStream` (transient: clients resync via snapshots). */
+  /** Broadcasts buffered ops on `vael.runStream` and retains a bounded tail for incremental resume. */
   private flushRunStream(ctx: RunIngestionContext): void {
     if (ctx.streamTimer) {
       clearTimeout(ctx.streamTimer);
@@ -249,6 +292,21 @@ export class RunService extends ControlPlaneService {
       streamSeq: this.streamSeq,
       ops,
     };
+    const msgChars = estimateStreamOpsChars(ops);
+    ctx.streamHistory.push(message);
+    ctx.streamHistoryChars += msgChars;
+    while (
+      ctx.streamHistory.length > MAX_STREAM_HISTORY_MESSAGES ||
+      (ctx.streamHistory.length > 0 && ctx.streamHistoryChars > MAX_STREAM_HISTORY_CHARS)
+    ) {
+      const evicted = ctx.streamHistory.shift();
+      if (!evicted) break;
+      ctx.streamHistoryChars = Math.max(
+        0,
+        ctx.streamHistoryChars - estimateStreamOpsChars(evicted.ops),
+      );
+      ctx.streamHistoryBaseSeq = evicted.streamSeq;
+    }
     this.ctx.emitTransient("vael.runStream", message);
   }
 
@@ -354,10 +412,14 @@ export class RunService extends ControlPlaneService {
   }
 
   /**
-   * Current transcript of a run plus the `vael.runStream` position it includes. Clients apply
-   * stream messages with a higher `streamSeq` on top of it.
+   * Current transcript of a run plus the `vael.runStream` position it includes. When
+   * `sinceStreamSeq` falls within the run's retained in-memory stream history, returns only the
+   * missed incremental ops (`incremental: true`) instead of serializing the entire transcript.
    */
-  async getRunLiveSnapshot(runId: string): Promise<RunLiveSnapshot> {
+  async getRunLiveSnapshot(
+    runId: string,
+    options?: { sinceStreamSeq?: number },
+  ): Promise<RunLiveSnapshot> {
     return this.runIngestLock.withLock(runId, async () => {
       const row = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
       if (!row) {
@@ -369,7 +431,37 @@ export class RunService extends ControlPlaneService {
           (row.currentDispatchId && (row.status === "running" || row.status === "starting")
             ? this.getOrRehydrateRunContext(row)
             : null);
-        if (ctx) this.flushRunStream(ctx);
+        if (ctx) {
+          this.flushRunStream(ctx);
+          const since = options?.sinceStreamSeq;
+          if (
+            typeof since === "number" &&
+            Number.isFinite(since) &&
+            since > 0 &&
+            since >= ctx.streamHistoryBaseSeq &&
+            since <= this.streamSeq
+          ) {
+            const ops: RunStreamOp[] = [];
+            for (const msg of ctx.streamHistory) {
+              if (msg.streamSeq <= since) continue;
+              for (const op of msg.ops) {
+                if (op.kind === "delta") {
+                  appendDeltaOp(ops, op);
+                } else {
+                  ops.push(op);
+                }
+              }
+            }
+            return {
+              runId,
+              live: true,
+              streamSeq: this.streamSeq,
+              transcript: null,
+              incremental: true,
+              ops,
+            };
+          }
+        }
         return {
           runId,
           live: true,
@@ -440,6 +532,41 @@ export class RunService extends ControlPlaneService {
   listPendingPermissions(taskId?: string): PendingPermissionRequest[] {
     const all = [...this.pendingPermissions.values()];
     return taskId ? all.filter((p) => p.taskId === taskId) : all;
+  }
+
+  listPendingElicitations(taskId?: string): PendingElicitationRequest[] {
+    const all = [...this.pendingElicitations.values()];
+    return taskId ? all.filter((e) => e.taskId === taskId) : all;
+  }
+
+  async respondRunElicitation(
+    runId: string,
+    requestId: string,
+    response: RespondRunElicitationInput,
+  ): Promise<{ ok: boolean }> {
+    const pending = this.pendingElicitations.get(requestId);
+    if (!pending || pending.runId !== runId) {
+      throw new VaelError(
+        "NOT_FOUND",
+        `No pending elicitation request '${requestId}' for run '${runId}'`,
+      );
+    }
+    const executor = this.services.nodes.getOnlineExecutor(pending.nodeId);
+    if (!executor.respondRunElicitation) {
+      throw new VaelError(
+        "VALIDATION_ERROR",
+        `Node '${pending.nodeId}' does not support interactive elicitation responses`,
+      );
+    }
+    this.pendingElicitations.delete(requestId);
+    if (this.runContexts.get(runId)?.reply) this.services.integrations.replyChanged(runId);
+    this.ctx.emitTransient("vael.elicitationResolved", {
+      requestId,
+      taskId: pending.taskId,
+      runId,
+    });
+    await executor.respondRunElicitation(runId, requestId, response);
+    return { ok: true };
   }
 
   async respondRunPermission(
@@ -571,6 +698,18 @@ export class RunService extends ControlPlaneService {
     }
   }
 
+  clearPendingElicitationsForRun(runId: string): void {
+    for (const [reqId, req] of this.pendingElicitations.entries()) {
+      if (req.runId !== runId) continue;
+      this.pendingElicitations.delete(reqId);
+      this.ctx.emitTransient("vael.elicitationResolved", {
+        requestId: reqId,
+        taskId: req.taskId,
+        runId,
+      });
+    }
+  }
+
   /**
    * Transitions a run inside a unit-of-work transaction when no durable event is emitted
    * (e.g. `queued -> starting -> running`) and automatically schedules a transient
@@ -591,6 +730,25 @@ export class RunService extends ControlPlaneService {
         }
       });
     }
+  }
+
+  /**
+   * Builds a budgeted full task handoff on demand when a node's `session/load` or `session/fork`
+   * falls back to a fresh provider session. Enforces the active `dispatchId` fence.
+   */
+  getRunFallbackHandoff(runId: string, dispatchId: string): string | null {
+    const run = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!run || run.currentDispatchId !== dispatchId) {
+      return null;
+    }
+    const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, run.taskId)).get();
+    if (!task) {
+      return null;
+    }
+    return (
+      this.services.prompts.buildFullHandoffForTask(run.taskId, task.title, run.id, run.nodeId)
+        ?.markdown ?? null
+    );
   }
 
   listProviderSessions(taskId: string): ProviderSessionRecord[] {
@@ -625,19 +783,6 @@ export class RunService extends ControlPlaneService {
     if (!slug) {
       if (!input.nodeId && nodeTags.length > 0) {
         return this.services.agents.resolveNodeForProfile(undefined, nodeTags, agentId);
-      }
-      if (!input.nodeId && agentId && this.ctx.executors.size > 1) {
-        const fallbackId = fallback && this.ctx.executors.has(fallback) ? fallback : null;
-        const fallbackReady = fallbackId
-          ? this.services.agents.getAgentConfigRow(fallbackId, agentId)?.enabled === 1
-          : false;
-        if (!fallbackReady) {
-          for (const id of this.ctx.executors.keys()) {
-            if (this.services.agents.getAgentConfigRow(id, agentId)?.enabled === 1) {
-              return id;
-            }
-          }
-        }
       }
       return this.services.nodes.resolveTargetNodeId(input.nodeId ?? fallback);
     }
@@ -825,6 +970,8 @@ export class RunService extends ControlPlaneService {
       throw new VaelError(
         "VALIDATION_ERROR",
         `Too many attachments (${requestedAttachmentIds.length}); maximum is ${maxAttachmentsPerTurn} per turn`,
+        undefined,
+        { key: "errors.attachment.countExceeded", params: { max: maxAttachmentsPerTurn } },
       );
     }
 
@@ -880,9 +1027,14 @@ export class RunService extends ControlPlaneService {
     let resumeProviderSessionId: string | null = null;
     let deltaContextMd: string | null = null;
     let handoffMeta: ProviderHandoffMetadata | null = null;
-    // Sent along with a resume so the node can seed a fresh session if the agent rejects it.
-    let resumeFallbackContextMd: string | null = null;
     const boundAttachments: Array<{ record: AttachmentRecord; storageRelPath: string }> = [];
+
+    if (this.ctx.hubDraining && !input.parentRunId) {
+      throw new VaelError(
+        "CONFLICT",
+        "Hub is draining for a scheduled restart or update and is not accepting new runs.",
+      );
+    }
 
     // Single-active invariant: never allow concurrent in-flight runs to collide on the same
     // lead lane or shared provider session within a task.
@@ -934,14 +1086,12 @@ export class RunService extends ControlPlaneService {
           task.title,
           existingSession.syncedUntilSeq,
           runId,
+          nodeId,
         );
         if (delta) {
           deltaContextMd = delta.markdown;
           handoffMeta = delta.metadata;
         }
-        resumeFallbackContextMd =
-          this.services.prompts.buildFullHandoffForTask(taskId, task.title, runId)?.markdown ??
-          null;
       } else if (
         !input.parentRunId &&
         !internalOptions?.initialDeltaContextMd &&
@@ -952,6 +1102,7 @@ export class RunService extends ControlPlaneService {
           taskId,
           task.title,
           runId,
+          nodeId,
         );
         if (fullHandoff) {
           deltaContextMd = fullHandoff.markdown;
@@ -1002,7 +1153,7 @@ export class RunService extends ControlPlaneService {
         lastNodeEventSeq: 0,
         tokenUsageJson: null,
         createdAt: now,
-        startedAt: now,
+        startedAt: null,
         dispatchedAt: null,
         endedAt: null,
       })
@@ -1136,12 +1287,12 @@ export class RunService extends ControlPlaneService {
       deltaContextMd,
       forkFromSessionId: internalOptions?.forkFromSessionId ?? null,
       forkCursorId: internalOptions?.forkCursorId ?? null,
-      forkFallbackContextMd:
-        internalOptions?.forkFallbackContextMd ?? resumeFallbackContextMd ?? null,
+      forkFallbackContextMd: internalOptions?.forkFallbackContextMd ?? null,
       ...(internalOptions?.initialRepos && internalOptions.initialRepos.length > 0
         ? { initialRepos: internalOptions.initialRepos }
         : {}),
       ...(internalOptions?.workspaceReady ? { workspaceReady: true } : {}),
+      ...(input.references !== undefined ? { references: input.references } : {}),
     };
     tx.enqueue({
       nodeId,
@@ -1281,6 +1432,7 @@ export class RunService extends ControlPlaneService {
       parentRunId: run.parentRunId ?? undefined,
       cwdScope: run.cwdScope,
       prompt: run.prompt,
+      references: payload.references,
     };
     const boundAttachments = this.ctx.db
       .select()
@@ -1379,9 +1531,14 @@ export class RunService extends ControlPlaneService {
       return;
     }
 
-    // Capture a non-polluting pre-turn Git snapshot for every top-level run so the user
-    // can time-travel ("Edit from here") and restore multi-repo workspace state later.
-    if (!input.parentRunId && !this.services.rewind.hasPreRunCheckpoint(runId)) {
+    // Capture a non-polluting pre-turn Git snapshot for every writable top-level run so the user
+    // can time-travel ("Edit from here") and restore multi-repo workspace state later. Read-only
+    // runs cannot modify code, so skipping their pre-run snapshot removes synchronous dispatch lag.
+    if (
+      !input.parentRunId &&
+      !effectiveReadOnly &&
+      !this.services.rewind.hasPreRunCheckpoint(runId)
+    ) {
       try {
         await this.services.rewind.captureTaskCheckpoint(taskId, runId, "pre_run", {
           shouldPersist: () => this.isDispatchCurrent(runId, dispatchId),
@@ -1548,6 +1705,7 @@ export class RunService extends ControlPlaneService {
       nodeId,
       input.cwdScope ?? ".",
       input.prompt,
+      input.references,
     );
     if (referencedSkillsBlock) {
       prefixBlocks.push(referencedSkillsBlock);
@@ -1556,17 +1714,32 @@ export class RunService extends ControlPlaneService {
     const referencedTasksBlock =
       isAdviser || run.integrationTurnId
         ? null
-        : this.services.prompts.buildReferencedTasksBlock(taskId, input.prompt);
+        : this.services.prompts.buildReferencedTasksBlock(taskId, input.prompt, input.references);
     if (referencedTasksBlock) {
       prefixBlocks.push(referencedTasksBlock);
     }
 
     const referencedPresetsBlock =
       !run.integrationTurnId && !input.parentRunId && !isAdviser
-        ? this.services.prompts.buildReferencedPresetsBlock(input.prompt)
+        ? this.services.prompts.buildReferencedPresetsBlock(input.prompt, {
+            taskId,
+            currentNodeId: nodeId,
+            explicitReferences: input.references,
+          })
         : null;
     if (referencedPresetsBlock) {
       prefixBlocks.push(referencedPresetsBlock);
+    }
+
+    const referencedMachinesBlock =
+      !run.integrationTurnId && !input.parentRunId && !isAdviser
+        ? this.services.prompts.buildReferencedMachinesBlock(input.prompt, nodeId, {
+            taskId,
+            explicitReferences: input.references,
+          })
+        : null;
+    if (referencedMachinesBlock) {
+      prefixBlocks.push(referencedMachinesBlock);
     }
 
     const trimmedUserPrompt = input.prompt.trim();
@@ -1595,6 +1768,20 @@ export class RunService extends ControlPlaneService {
       }),
     );
 
+    // Modern nodes advertising `run.lazy_fallback_handoff.v1` fetch full fallback handoff
+    // on demand only if `session/load` fails. Legacy nodes without that capability receive an
+    // eager fallback at delivery time (still without persisting the 48 KB blob in outbox_commands).
+    let effectiveForkFallbackContextMd = internalOptions?.forkFallbackContextMd ?? null;
+    if (
+      !effectiveForkFallbackContextMd &&
+      resumeProviderSessionId !== null &&
+      !this.services.nodes.hasNodeCapability(nodeId, "run.lazy_fallback_handoff.v1")
+    ) {
+      effectiveForkFallbackContextMd =
+        this.services.prompts.buildFullHandoffForTask(taskId, task.title, runId, nodeId)
+          ?.markdown ?? null;
+    }
+
     const runRequest = {
       taskId,
       runId,
@@ -1617,7 +1804,7 @@ export class RunService extends ControlPlaneService {
       resumeProviderSessionId,
       forkFromSessionId: internalOptions?.forkFromSessionId ?? null,
       forkCursorId: internalOptions?.forkCursorId ?? null,
-      forkFallbackContextMd: internalOptions?.forkFallbackContextMd ?? null,
+      forkFallbackContextMd: effectiveForkFallbackContextMd,
       deltaContextMd,
       env,
       hostEnv,
@@ -1713,6 +1900,7 @@ export class RunService extends ControlPlaneService {
       new TranscriptAccumulator(),
       row.lastNodeEventSeq,
       Boolean(isIntegrationLead(row)),
+      this.streamSeq,
     );
     const journal = this.ctx.db
       .select({ opJson: runJournal.opJson })
@@ -1885,6 +2073,7 @@ export class RunService extends ControlPlaneService {
           }
           const startedPatch = {
             providerSessionId: ev.providerSessionId,
+            startedAt: current.startedAt ?? now,
             ...(nodeEventSeq !== undefined ? { lastNodeEventSeq: nodeEventSeq } : {}),
           };
           if (canTransitionRun(current.status, "running")) {
@@ -2027,10 +2216,6 @@ export class RunService extends ControlPlaneService {
         }
       } else if (ev.kind === "finished") {
         const summary = ev.summary ?? ctx.transcript.getFallbackSummary();
-        // A provider summary is not a user-facing answer.
-        const transcriptJson = ctx.reply
-          ? serializeTranscriptForStorage(ctx.reply.finalize(ctx.transcript))
-          : this.buildTranscriptJson(ctx, summary);
         this.ctx.uow.run((tx) => {
           const fresh = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
           if (
@@ -2056,7 +2241,15 @@ export class RunService extends ControlPlaneService {
           );
           const hasPendingChildWait = parseJsonArray(fresh.waitingForRunIdsJson).length > 0;
 
-          const finalTranscript = ctx.transcript.toTranscript(summary);
+          ctx.transcript.settleRunningTools(
+            ev.stopReason === "cancelled" ? "failed" : "completed",
+            now,
+          );
+          // A provider summary is not a user-facing answer.
+          const finalTranscript = ctx.reply
+            ? ctx.reply.finalize(ctx.transcript)
+            : ctx.transcript.toTranscript(summary);
+          const transcriptJson = serializeTranscriptForStorage(finalTranscript);
           const counselAnswer =
             fresh.triggerKind === "counsel"
               ? this.services.counsel.extractAnswer(finalTranscript)
@@ -2313,16 +2506,16 @@ export class RunService extends ControlPlaneService {
       .run();
   }
 
-  handleNodePermissionRequest(
+  private acceptInteractiveRequest(
     nodeId: string,
     runId: string,
     dispatchId: string,
-    req: PendingPermissionRequest,
-  ): void {
-    if (!this.ctx.sqlite.open) return;
+    req: PendingPermissionRequest | PendingElicitationRequest,
+  ): boolean {
+    if (!this.ctx.sqlite.open) return false;
     const current = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
     if (!current || (dispatchId && current.currentDispatchId !== dispatchId)) {
-      return;
+      return false;
     }
     if (
       req.runId !== runId ||
@@ -2332,17 +2525,45 @@ export class RunService extends ControlPlaneService {
       !isLiveRunStatus(current.status) ||
       (current.integrationTurnId && !dispatchId)
     )
-      return;
+      return false;
     const ctx = this.runContexts.get(runId);
     if (ctx && ctx.dispatchId === dispatchId) ctx.reply?.hide();
+    return true;
+  }
+
+  handleNodePermissionRequest(
+    nodeId: string,
+    runId: string,
+    dispatchId: string,
+    req: PendingPermissionRequest,
+  ): void {
+    if (!this.acceptInteractiveRequest(nodeId, runId, dispatchId, req)) return;
     this.pendingPermissions.set(req.requestId, req);
-    if (ctx?.reply) this.services.integrations.replyChanged(runId);
+    if (this.runContexts.get(runId)?.reply) this.services.integrations.replyChanged(runId);
     this.ctx.emitTransient("vael.permissionRequest", req);
     this.ctx.dispatchPushAsync({
       title: `${BRAND.name} — Permission requested`,
       body: req.toolTitle || req.toolKind || "An agent requested approval to run an action.",
       taskId: req.taskId,
       tag: `${BRAND.cli}-perm-${req.taskId}`,
+    });
+  }
+
+  handleNodeElicitationRequest(
+    nodeId: string,
+    runId: string,
+    dispatchId: string,
+    req: PendingElicitationRequest,
+  ): void {
+    if (!this.acceptInteractiveRequest(nodeId, runId, dispatchId, req)) return;
+    this.pendingElicitations.set(req.requestId, req);
+    if (this.runContexts.get(runId)?.reply) this.services.integrations.replyChanged(runId);
+    this.ctx.emitTransient("vael.elicitationRequest", req);
+    this.ctx.dispatchPushAsync({
+      title: `${BRAND.name} — Input requested`,
+      body: req.title || req.message || "An agent is waiting for your answer.",
+      taskId: req.taskId,
+      tag: `${BRAND.cli}-elicit-${req.taskId}`,
     });
   }
 
@@ -2369,12 +2590,21 @@ export class RunService extends ControlPlaneService {
             req,
           );
         },
+        (req) => {
+          this.handleNodeElicitationRequest(
+            executor.descriptor.id,
+            params.runId,
+            params.dispatchId,
+            req,
+          );
+        },
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       await this.failRunIfCurrent(params.runId, params.dispatchId, msg);
     } finally {
       this.clearPendingPermissionsForRun(params.runId);
+      this.clearPendingElicitationsForRun(params.runId);
       this.revokeTokensForRun(params.runId);
       this.runContexts.delete(params.runId);
       this.resolveRunWaiters(params.runId);
@@ -2494,13 +2724,43 @@ export class RunService extends ControlPlaneService {
     return this.mapRunRow(row, false, attMap.get(row.id) ?? []);
   }
 
-  getRun(runId: string): RunRecord {
+  getRun(runId: string, options?: { compactTools?: boolean }): RunRecord {
     const row = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
     if (!row) {
       throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
     }
     const attMap = this.services.attachments.getAttachmentsByRunIds([row.id]);
-    return this.mapRunRow(row, true, attMap.get(row.id) ?? []);
+    return this.mapRunRow(
+      row,
+      true,
+      attMap.get(row.id) ?? [],
+      undefined,
+      options?.compactTools ? { compactTools: true } : undefined,
+    );
+  }
+
+  /** Batch-loads specific runs (e.g. for surgical client sync deltas) in ascending chronological order. */
+  getRunsByIds(runIds: readonly string[], options?: { compactTools?: boolean }): RunRecord[] {
+    const uniqueIds = [...new Set(runIds)].filter(Boolean);
+    if (uniqueIds.length === 0) return [];
+    const rows = this.ctx.db
+      .select()
+      .from(runs)
+      .where(and(inArray(runs.id, uniqueIds), isNull(runs.supersededByRewindId)))
+      .orderBy(asc(runs.createdAt), asc(runs.id))
+      .all();
+    if (rows.length === 0) return [];
+    const attMap = this.services.attachments.getAttachmentsByRunIds(rows.map((r) => r.id));
+    const transcriptMap = this.ctx.getRunTranscriptJsonMap(rows);
+    return rows.map((row) =>
+      this.mapRunRow(
+        row,
+        true,
+        attMap.get(row.id) ?? [],
+        transcriptMap.get(row.id) ?? null,
+        options?.compactTools ? { compactTools: true } : undefined,
+      ),
+    );
   }
 
   /** Returns the full, untruncated tool call payload for on-demand expansion in the UI. */
@@ -2517,7 +2777,11 @@ export class RunService extends ControlPlaneService {
     if (!tool) {
       throw new VaelError("NOT_FOUND", `Tool call '${toolId}' not found on run '${runId}'`);
     }
-    return tool;
+    if (liveCtx) {
+      return tool;
+    }
+    const coldPayloads = this.ctx.getRunColdToolPayloads(row.id);
+    return hydrateToolCallWithColdPayload(tool, coldPayloads?.[toolId]);
   }
 
   listRuns(taskId: string, options?: { compactTools?: boolean }): RunRecord[] {
@@ -2692,6 +2956,129 @@ export class RunService extends ControlPlaneService {
     return this.getRun(runId);
   }
 
+  /**
+   * Tracelessly retracts a freshly sent top-level user run (e.g. via the 5-second Undo Send
+   * window) before it has invoked any tools or settled as completed. Cancels live execution on
+   * the node, marks the run superseded so it disappears cleanly from the timeline and handoff
+   * history, and removes any unused pre-run checkpoint row.
+   */
+  async retractRun(runId: string): Promise<{ retracted: true; task: TaskDetail }> {
+    const initial = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
+    if (!initial) {
+      throw new VaelError("NOT_FOUND", `Run '${runId}' not found`);
+    }
+    if (initial.parentRunId || initial.triggerKind !== "user" || initial.supersededByRewindId) {
+      throw new VaelError(
+        "CONFLICT",
+        "Only active or freshly sent top-level user messages can be retracted.",
+      );
+    }
+
+    const retractedLive = await this.ctx.withTaskLock(initial.taskId, async () => {
+      const run = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
+      if (!run || run.supersededByRewindId) {
+        return null;
+      }
+      if (run.status === "completed") {
+        throw new VaelError(
+          "CONFLICT",
+          "This turn has already completed. Use Edit from here to rewind instead.",
+        );
+      }
+
+      // Inspect live/persisted transcript: if the agent already invoked any tools, require full rewind.
+      const existingTranscript = this.transcriptForSettlement(run);
+      const parsed = parseStoredTranscript(existingTranscript);
+      const tools = parsed ? getTranscriptTools(parsed) : [];
+      if (tools.length > 0) {
+        throw new VaelError(
+          "CONFLICT",
+          "This turn has already started invoking tools. Stop and edit from here to safely rewind.",
+        );
+      }
+
+      const now = Date.now();
+      const retractMarker = `retract_${run.id}`;
+      const wasLive = !isTerminalRunStatus(run.status);
+
+      this.ctx.uow.run((tx) => {
+        if (wasLive) {
+          this.ctx.transitionRunInTx(run, "cancelled", {
+            ...terminalRunPatch("cancelled", now),
+            interruptedReason: "retracted",
+            supersededByRewindId: retractMarker,
+            transcriptJson: null,
+          });
+          this.ctx.db
+            .update(decisions)
+            .set({ resumePending: 0 })
+            .where(and(eq(decisions.runId, runId), eq(decisions.resumePending, 1)))
+            .run();
+          const cancelPayload: CancelRunCommandPayload = { runId };
+          tx.enqueue({
+            nodeId: run.nodeId,
+            taskId: run.taskId,
+            runId,
+            commandType: "cancel_run",
+            payload: cancelPayload,
+            now,
+          });
+          tx.afterCommit(() => this.releaseRunResources(run));
+        } else {
+          this.ctx.db
+            .update(runs)
+            .set({
+              interruptedReason: "retracted",
+              supersededByRewindId: retractMarker,
+            })
+            .where(eq(runs.id, run.id))
+            .run();
+        }
+
+        // Clean up unused pre-run checkpoint metadata for the retracted run.
+        this.ctx.db
+          .delete(runCheckpoints)
+          .where(and(eq(runCheckpoints.runId, run.id), eq(runCheckpoints.kind, "pre_run")))
+          .run();
+
+        const pendingDecision = this.ctx.db
+          .select({ id: decisions.id })
+          .from(decisions)
+          .innerJoin(runs, eq(decisions.runId, runs.id))
+          .where(
+            and(
+              eq(decisions.taskId, run.taskId),
+              eq(decisions.status, "pending"),
+              isNull(runs.supersededByRewindId),
+            ),
+          )
+          .get();
+        this.ctx.transitionTaskInTx(run.taskId, pendingDecision ? "needs_decision" : "active", {
+          updatedAt: now,
+        });
+
+        this.ctx.insertEventInTx({
+          taskId: run.taskId,
+          runId: run.id,
+          nodeId: run.nodeId,
+          type: "run.retracted",
+          payload: { runId: run.id },
+          now,
+        });
+      });
+
+      return wasLive ? run : null;
+    });
+
+    if (retractedLive) {
+      await this.services.outbox.flushNodeOutbox(retractedLive.nodeId, {
+        commandTypes: ["cancel_run"],
+      });
+    }
+
+    return { retracted: true, task: this.services.tasks.getTask(initial.taskId) };
+  }
+
   async retryRun(runId: string): Promise<RunRecord> {
     const original = this.ctx.db.select().from(runs).where(eq(runs.id, runId)).get();
     if (!original) {
@@ -2801,7 +3188,11 @@ export class RunService extends ControlPlaneService {
           ? transcriptJsonOverride
           : this.ctx.getRunTranscriptJson(row.id, row.transcriptJson);
       const parsed = parseStoredTranscript(rawTranscript);
-      transcript = parsed && options?.compactTools ? compactTranscriptForResponse(parsed) : parsed;
+      if (parsed) {
+        transcript = options?.compactTools
+          ? compactTranscriptForResponse(parsed)
+          : hydrateTranscriptWithColdPayloads(parsed, this.ctx.getRunColdToolPayloads(row.id));
+      }
     }
     return {
       id: row.id,

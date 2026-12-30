@@ -222,6 +222,7 @@ export class RunQueueService extends ControlPlaneService {
       const run = await this.services.runs.startRun(taskId, {
         prompt: input.prompt,
         attachmentIds: input.attachmentIds,
+        references: input.references,
         profileId: input.profileId,
         agentId: input.agentId,
         model: input.model,
@@ -585,6 +586,7 @@ export class RunQueueService extends ControlPlaneService {
       {
         prompt: input.prompt,
         attachmentIds: input.attachmentIds,
+        references: input.references,
         profileId: input.profileId,
         agentId: input.agentId,
         model: input.model,

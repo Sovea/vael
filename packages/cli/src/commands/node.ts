@@ -29,6 +29,7 @@ import {
   assertPostRestartHealth,
   classifyLiveListenerBackend,
   cleanupManagedService,
+  drainLocalServiceUntilIdle,
   evaluateNodeServerReadiness,
   fetchNodeServerHealth,
   getManagedStatus,
@@ -52,16 +53,15 @@ import {
 } from "./context.js";
 
 export function registerNodeCommands(program: Command, ctx: CliCommandContext): void {
-  const { runtimeMeta, getClient, printOutput, buildNodeServiceSpec } = ctx;
+  const { runtimeMeta, getClient, printOutput, buildNodeServiceSpec, i18n } = ctx;
+  const { t } = i18n;
 
   // --- node ---
-  const nodeCmd = program
-    .command("node")
-    .description("Serve, pair, connect, and manage execution nodes");
+  const nodeCmd = program.command("node").description(t("cli.cmd.node.description"));
 
   nodeCmd
     .command("list")
-    .description("List registered execution nodes on the hub")
+    .description(t("cli.cmd.node.list.description"))
     .action(async () => {
       const res = await getClient().request<{ nodes: NodeRecord[] }>("GET", "/api/nodes");
       printOutput(res, () => {
@@ -81,9 +81,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("serve")
-    .description(
-      `Run this machine as a pairable ${BRAND.name} execution node (add it directly from Hub UI via URL + pairing code)`,
-    )
+    .description(t("cli.cmd.node.serve.description"))
     .option("--host <host>", "Bind interface", "0.0.0.0")
     .option("--port <port>", "Listening port", String(DEFAULT_NODE_LISTEN_PORT))
     .option(
@@ -313,7 +311,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("pair")
-    .description(`Generate a fresh one-time pairing code for the local ${BRAND.nodeBin} server`)
+    .description(t("cli.cmd.node.pair.description"))
     .option("--ttl <seconds>", "Code lifetime in seconds", "600")
     .option("--rebind", `Allow pairing with a different ${BRAND.name} hub`, false)
     .option("--advertise-url <url>", "Override the advertised machine URL")
@@ -358,9 +356,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("connect <urlOrPairingUri>")
-    .description(
-      `Connect this ${BRAND.name} hub to a remote listening ${BRAND.nodeBin} using its URL and pairing code`,
-    )
+    .description(t("cli.cmd.node.connect.description"))
     .option(
       "--code <pairingCode>",
       `One-time pairing code printed by '${BRAND.cli} node serve' / 'pair'`,
@@ -406,7 +402,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("remove <nodeId>")
-    .description(`Unpair and remove a remote machine from this ${BRAND.name} hub`)
+    .description(t("cli.cmd.node.remove.description"))
     .action(async (nodeId: string) => {
       const res = await getClient().request<{ removed: boolean; id: string }>(
         "DELETE",
@@ -419,9 +415,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("join <hubUrl>")
-    .description(
-      `Pair this machine outbound to a ${BRAND.name} hub (for machines behind NAT) and run persistently`,
-    )
+    .description(t("cli.cmd.node.join.description"))
     .option("--id <nodeId>", "Stable node ID (default derived from hostname)")
     .option("--name <name>", "Human-readable node alias", os.hostname())
     .option("--tags <csv>", "Comma-separated capability tags", `${process.platform},remote`)
@@ -610,7 +604,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("start")
-    .description(`Start the local execution node from saved ~/${BRAND.nodeDataDirName}/node.json`)
+    .description(t("cli.cmd.node.start.description"))
     .option("--foreground", "Run in foreground instead of background", false)
     .option("--no-autostart", "Do not enable auto-start on login/boot when managed by OS service")
     .option(
@@ -772,7 +766,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("status")
-    .description(`Show local ${BRAND.nodeBin} status, supervisor backend, and saved pairing`)
+    .description(t("cli.cmd.node.status.description"))
     .option(
       "--data-dir <dir>",
       "Local node data directory",
@@ -926,7 +920,7 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("stop")
-    .description("Stop the local execution node cleanly (handles OS service or background process)")
+    .description(t("cli.cmd.node.stop.description"))
     .option("--drain", "Drain active runs gracefully (SIGUSR1) before exiting", false)
     .option(
       "--data-dir <dir>",
@@ -953,13 +947,23 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("restart")
-    .description("Restart the local execution node")
+    .description(t("cli.cmd.node.restart.description"))
     .option(
       "--data-dir <dir>",
       "Local node data directory",
       readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
-    .action(async (opts: { dataDir: string }) => {
+    .option(
+      "--wait-idle",
+      "Enter draining mode and wait for active runs to finish before restarting",
+      false,
+    )
+    .option(
+      "--timeout <seconds>",
+      "Maximum seconds to wait for idle when --wait-idle is set",
+      "1800",
+    )
+    .action(async (opts: { dataDir: string; waitIdle: boolean; timeout: string }) => {
       const cfg = await readNodeConfig(opts.dataDir);
       if (!cfg) {
         throw new Error(
@@ -968,9 +972,34 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
       }
       const spec = buildNodeServiceSpec(opts.dataDir);
       const prevStatus = await getManagedStatus(spec);
+      const servePort = cfg.listenPort ?? DEFAULT_NODE_LISTEN_PORT;
+      const jsonMode = Boolean(program.opts<{ json?: boolean }>().json);
+
+      if (opts.waitIdle) {
+        await drainLocalServiceUntilIdle({
+          kind: "node",
+          label: BRAND.nodeBin,
+          dataDir: opts.dataDir,
+          timeoutSec: Number(opts.timeout) || 1800,
+          onProgress: (activeRuns) => {
+            if (!jsonMode) {
+              console.log(
+                `Draining ${BRAND.nodeBin}: waiting for ${activeRuns} active run(s) to finish before restart...`,
+              );
+            }
+          },
+          fallbackActiveRuns:
+            cfg.mode === "serve" && cfg.controlToken
+              ? async () => {
+                  const st = await fetchNodeServerControlStatus(servePort, cfg.controlToken ?? "");
+                  return st ? st.activeRuns : null;
+                }
+              : undefined,
+        });
+      }
+
       const expectedVersion = runtimeMeta.currentVersion;
       const previousPid = prevStatus.pid;
-      const servePort = cfg.listenPort ?? DEFAULT_NODE_LISTEN_PORT;
       const waitReady =
         cfg.mode === "serve"
           ? () =>
@@ -1022,24 +1051,43 @@ export function registerNodeCommands(program: Command, ctx: CliCommandContext): 
 
   nodeCmd
     .command("logs")
-    .description(`Show or follow local ${BRAND.nodeBin} logs`)
+    .description(t("cli.cmd.node.logs.description"))
     .option("-n, --lines <n>", "Number of trailing lines to print", "80")
     .option("-f, --follow", "Stream log output continuously", false)
+    .option("--pretty", "Format JSON log lines for human reading (default on TTY)")
+    .option("--raw", "Print raw NDJSON log lines without formatting", false)
+    .option("--level <level>", "Filter by minimum log level (trace|debug|info|warn|error|fatal)")
+    .option("--grep <text>", "Filter log lines containing text (case-insensitive)")
     .option(
       "--data-dir <dir>",
       "Local node data directory",
       readBrandEnv("NODE_DATA_DIR") ?? DEFAULT_NODE_DATA_DIR,
     )
-    .action(async (opts: { lines: string; follow: boolean; dataDir: string }) => {
-      const spec = buildNodeServiceSpec(opts.dataDir);
-      await viewManagedLogs(spec, { lines: Number(opts.lines) || 80, follow: opts.follow });
-    });
+    .action(
+      async (opts: {
+        lines: string;
+        follow: boolean;
+        pretty?: boolean;
+        raw?: boolean;
+        level?: string;
+        grep?: string;
+        dataDir: string;
+      }) => {
+        const spec = buildNodeServiceSpec(opts.dataDir);
+        await viewManagedLogs(spec, {
+          lines: Number(opts.lines) || 80,
+          follow: opts.follow,
+          pretty: opts.pretty,
+          raw: opts.raw,
+          level: opts.level,
+          grep: opts.grep,
+        });
+      },
+    );
 
   nodeCmd
     .command("leave")
-    .description(
-      `Stop local ${BRAND.nodeBin}, remove any managed OS service, and delete saved pairing`,
-    )
+    .description(t("cli.cmd.node.leave.description"))
     .option(
       "--data-dir <dir>",
       "Local node data directory",

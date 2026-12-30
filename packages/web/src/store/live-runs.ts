@@ -16,7 +16,7 @@ interface LiveRunEntry {
 }
 
 export interface LiveRunTrackerOptions {
-  fetchSnapshot: (runId: string) => Promise<RunLiveSnapshot>;
+  fetchSnapshot: (runId: string, options?: { sinceStreamSeq?: number }) => Promise<RunLiveSnapshot>;
   /** Receives changed live transcripts; `null` removes a run's live transcript. */
   publish: (updates: Record<string, RunTranscript | null>) => void;
   /** Batches publications; defaults to one per animation frame. */
@@ -53,16 +53,86 @@ export class LiveRunTracker {
     return this.entries.has(runId);
   }
 
-  /** Starts (or with `force`, restarts) tracking a live run from a fresh snapshot. */
-  async load(taskId: string, runId: string, options?: { force?: boolean }): Promise<void> {
+  /** Returns `runId -> lastAppliedStreamSeq` for every tracked run whose initial snapshot loaded. */
+  getTrackedCursors(): Record<string, number> {
+    const cursors: Record<string, number> = {};
+    for (const [runId, entry] of this.entries) {
+      if (entry.acc && entry.streamSeq > 0) {
+        cursors[runId] = entry.streamSeq;
+      }
+    }
+    return cursors;
+  }
+
+  /**
+   * Applies a snapshot or incremental ops payload delivered out-of-band (e.g. inside a protocol v3
+   * `hello` delta response) without triggering an extra HTTP round-trip.
+   */
+  applySnapshot(snapshot: RunLiveSnapshot): void {
+    const entry = this.entries.get(snapshot.runId);
+    if (!snapshot.live) {
+      this.entries.delete(snapshot.runId);
+      this.markDirty(snapshot.runId, snapshot.transcript);
+      return;
+    }
+    if (!entry) return;
+    if (snapshot.incremental && entry.acc) {
+      if (snapshot.streamSeq <= entry.streamSeq) return;
+      entry.streamSeq = snapshot.streamSeq;
+      const ops = snapshot.ops ?? [];
+      for (const op of ops) entry.acc.applyStreamOp(op);
+      if (ops.length > 0) {
+        this.markDirty(snapshot.runId);
+      }
+      return;
+    }
+    entry.acc = TranscriptAccumulator.fromTranscript(snapshot.transcript);
+    entry.streamSeq = snapshot.streamSeq;
+    const buffered = entry.buffered;
+    entry.buffered = [];
+    for (const message of buffered) this.apply(entry, message);
+    this.markDirty(snapshot.runId);
+  }
+
+  /**
+   * Starts (or with `force`, restarts) tracking a live run. When `incremental` is true and the
+   * run already has a loaded accumulator, requests only missed ops after `entry.streamSeq` and
+   * keeps the live accumulator intact with zero flicker.
+   */
+  async load(
+    taskId: string,
+    runId: string,
+    options?: { force?: boolean; incremental?: boolean },
+  ): Promise<void> {
     const existing = this.entries.get(runId);
     if (existing && !options?.force) return;
+
+    const canResumeIncrementally = Boolean(
+      options?.incremental && existing?.acc && existing.streamSeq > 0,
+    );
+    const generation = (existing?.generation ?? 0) + 1;
+
+    if (canResumeIncrementally && existing) {
+      const sinceStreamSeq = existing.streamSeq;
+      existing.generation = generation;
+      let snapshot: RunLiveSnapshot;
+      try {
+        snapshot = await this.options.fetchSnapshot(runId, { sinceStreamSeq });
+      } catch {
+        return;
+      }
+      const current = this.entries.get(runId);
+      if (!current || current !== existing || current.generation !== generation) return;
+      this.applySnapshot(snapshot);
+      return;
+    }
+
     const entry: LiveRunEntry = {
       taskId,
       acc: null,
       streamSeq: 0,
       buffered: [],
-      generation: (existing?.generation ?? 0) + 1,
+      generation,
     };
     this.entries.set(runId, entry);
     let snapshot: RunLiveSnapshot;
@@ -98,11 +168,12 @@ export class LiveRunTracker {
     if (this.apply(entry, message)) this.markDirty(message.runId);
   }
 
-  /** Re-snapshots every tracked run (stream messages may have been lost while disconnected). */
-  resyncAll(): Promise<void> {
+  /** Re-syncs every tracked run (using incremental ops when already loaded). */
+  resyncAll(options?: { incremental?: boolean }): Promise<void> {
+    const incremental = options?.incremental ?? true;
     const loads: Promise<void>[] = [];
     for (const [runId, entry] of this.entries) {
-      loads.push(this.load(entry.taskId, runId, { force: true }));
+      loads.push(this.load(entry.taskId, runId, { force: true, incremental }));
     }
     return Promise.all(loads).then(() => undefined);
   }

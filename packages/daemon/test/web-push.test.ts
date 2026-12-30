@@ -281,5 +281,47 @@ describe("PWA & Self-Hosted Web Push (VAPID, subscriptions, event fan-out, and S
       removed: 0,
       errors: ["HTTP 403 (BadJwtToken)"],
     });
+
+    // Repeated consecutive 403 failures automatically prune the permanently broken subscription
+    await upgradedCp.sendTestPush();
+    const thirdRes = await upgradedCp.sendTestPush();
+    expect(thirdRes).toEqual({
+      sent: 0,
+      failed: 0,
+      removed: 1,
+      errors: ["HTTP 403 (BadJwtToken)"],
+    });
+    expect(upgradedCp.getPushStatus().subscriptionCount).toBe(0);
+  });
+
+  it("delivers per-device localized Web Push payloads and updates subscription locale", async () => {
+    const enEndpoint = "https://push.example.test/sub/device-en";
+    const zhEndpoint = "https://push.example.test/sub/device-zh";
+
+    cp.subscribePush({
+      endpoint: enEndpoint,
+      keys: { p256dh: "p256-en", auth: "auth-en" },
+      locale: "en",
+    });
+    cp.subscribePush({
+      endpoint: zhEndpoint,
+      keys: { p256dh: "p256-zh", auth: "auth-zh" },
+      locale: "zh-CN",
+    });
+
+    const res = await cp.sendTestPush();
+    expect(res).toEqual({ sent: 2, failed: 0, removed: 0 });
+
+    const enMsg = delivered.find((d) => d.endpoint === enEndpoint);
+    const zhMsg = delivered.find((d) => d.endpoint === zhEndpoint);
+    expect(enMsg?.payload.title).toBe(`${BRAND.name} — Push notifications active`);
+    expect(zhMsg?.payload.title).toBe(`${BRAND.name} — 推送通知已启用`);
+
+    // Switching the English device to zh-CN updates future push payloads
+    delivered = [];
+    expect(cp.updatePushLocale(enEndpoint, "zh-CN")).toEqual({ updated: true });
+    await cp.sendTestPush();
+    const updatedEnMsg = delivered.find((d) => d.endpoint === enEndpoint);
+    expect(updatedEnMsg?.payload.title).toBe(`${BRAND.name} — 推送通知已启用`);
   });
 });

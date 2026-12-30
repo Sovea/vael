@@ -1,5 +1,23 @@
-import type { NodeExecutor, RunStatus, TaskStatus, VaelEvent } from "@vael/shared";
-import { BRAND, readBrandEnv, VaelError } from "@vael/shared";
+import crypto from "node:crypto";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { createSyncTranslator } from "@vael/i18n/sync";
+import { DEFAULT_LOG_REDACT_PATHS } from "@vael/node";
+import type {
+  ColdToolPayloadsMap,
+  HubDrainStatus,
+  NodeExecutor,
+  PendingHubRestart,
+  RunStatus,
+  TaskStatus,
+  VaelEvent,
+} from "@vael/shared";
+import {
+  BRAND,
+  parseStoredTranscript,
+  readBrandEnv,
+  splitTranscriptForColdStorage,
+  VaelError,
+} from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
 import type Database from "better-sqlite3";
 import { and, asc, desc, eq, gt, inArray } from "drizzle-orm";
@@ -7,12 +25,15 @@ import pino, { type Logger } from "pino";
 import {
   events,
   openVaelDatabase,
+  processGroups,
   runJournal,
   runs,
+  runToolBlobs,
   runTranscripts,
   tasks,
   type VaelDatabaseHandle,
   type VaelDrizzleDb,
+  vaelSettings,
 } from "../db/index.js";
 import { DEFAULT_HANDOFF_MAX_CHARS } from "../handoff.js";
 import type { PushNotificationPayload } from "../push.js";
@@ -62,8 +83,15 @@ export class ControlPlaneContext {
   readonly handoffMaxChars: number;
   hubUrl: string | null;
   hubDraining = false;
+  pendingHubRestart: PendingHubRestart | null = null;
+  private pendingHubRestartAction: (() => void) | null = null;
+  private hubDrainRestartHandler:
+    | ((info: { reason: "restart" | "update"; targetVersion: string | null }) => void)
+    | null = null;
+  private hubDrainTriggerTimer: ReturnType<typeof setTimeout> | null = null;
 
   private servicesRef: ServiceRegistry | null = null;
+  private cachedSyncEpoch: string | null = null;
 
   constructor(options: ControlPlaneContextOptions) {
     this.dataDir = options.dataDir;
@@ -81,6 +109,10 @@ export class ControlPlaneContext {
       pino({
         name: BRAND.daemonBin,
         level: readBrandEnv("LOG_LEVEL") ?? "silent",
+        redact: {
+          paths: [...DEFAULT_LOG_REDACT_PATHS],
+          censor: "[REDACTED]",
+        },
       });
     this.uow = new UnitOfWork(this.sqlite, {
       logger: this.logger,
@@ -112,6 +144,108 @@ export class ControlPlaneContext {
     this.hubDraining = draining;
   }
 
+  setHubDrainRestartHandler(
+    handler:
+      | ((info: { reason: "restart" | "update"; targetVersion: string | null }) => void)
+      | null,
+  ): void {
+    this.hubDrainRestartHandler = handler;
+  }
+
+  countActiveRuns(): number {
+    if (!this.sqlite.open) return 0;
+    const row = this.sqlite
+      .prepare("SELECT COUNT(*) as cnt FROM runs WHERE status IN ('queued', 'starting', 'running')")
+      .get() as { cnt: number } | undefined;
+    return row?.cnt ?? 0;
+  }
+
+  getHubDrainStatus(): HubDrainStatus {
+    return {
+      draining: this.hubDraining,
+      activeRuns: this.countActiveRuns(),
+      mode: this.disableLocalNode ? "hub-only" : "embedded",
+      pendingRestart: this.pendingHubRestart,
+    };
+  }
+
+  scheduleHubDrainRestart(options: {
+    reason: "restart" | "update";
+    targetVersion?: string | null;
+    waitForIdle?: boolean;
+    triggerExit?: boolean;
+    onReady?: () => void;
+  }): HubDrainStatus {
+    if (this.hubDrainTriggerTimer) {
+      clearTimeout(this.hubDrainTriggerTimer);
+      this.hubDrainTriggerTimer = null;
+    }
+    this.hubDraining = true;
+    this.pendingHubRestart = {
+      reason: options.reason,
+      requestedAt: Date.now(),
+      targetVersion: options.targetVersion ?? null,
+      waitForIdle: options.waitForIdle ?? true,
+    };
+    const triggerExit = options.triggerExit ?? true;
+    this.pendingHubRestartAction =
+      options.onReady ??
+      (triggerExit
+        ? () => {
+            this.hubDrainRestartHandler?.({
+              reason: options.reason,
+              targetVersion: options.targetVersion ?? null,
+            });
+          }
+        : null);
+
+    // Release idle warm ACP pools on the local node right away while draining.
+    const localExec = this.executors.get(this.localNodeId);
+    if (localExec && "acpAdapter" in localExec) {
+      const adapter = (localExec as { acpAdapter?: { disposeWarmPools?: () => Promise<void> } })
+        .acpAdapter;
+      void adapter?.disposeWarmPools?.().catch(() => {});
+    }
+
+    const status = this.getHubDrainStatus();
+    this.emitTransient("vael.hubDrainUpdated", status);
+    this.maybeCompleteHubDrain();
+    return status;
+  }
+
+  cancelHubDrainRestart(): HubDrainStatus {
+    if (this.hubDrainTriggerTimer) {
+      clearTimeout(this.hubDrainTriggerTimer);
+      this.hubDrainTriggerTimer = null;
+    }
+    this.hubDraining = false;
+    this.pendingHubRestart = null;
+    this.pendingHubRestartAction = null;
+    const status = this.getHubDrainStatus();
+    this.emitTransient("vael.hubDrainUpdated", status);
+    return status;
+  }
+
+  maybeCompleteHubDrain(): void {
+    if (!this.hubDraining || !this.pendingHubRestart || !this.pendingHubRestartAction) return;
+    if (this.hubDrainTriggerTimer) return;
+    const activeRuns = this.countActiveRuns();
+    if (this.pendingHubRestart.waitForIdle && activeRuns > 0) return;
+
+    const action = this.pendingHubRestartAction;
+    this.pendingHubRestartAction = null;
+    // Allow in-flight HTTP responses and final run settlement events to flush before restarting.
+    this.hubDrainTriggerTimer = setTimeout(() => {
+      this.hubDrainTriggerTimer = null;
+      try {
+        action();
+      } catch (err) {
+        this.logger.error({ err }, "Scheduled hub drain restart action failed");
+      }
+    }, 150);
+    this.hubDrainTriggerTimer.unref();
+  }
+
   setHubUrl(url: string): void {
     this.hubUrl = url;
   }
@@ -134,22 +268,39 @@ export class ControlPlaneContext {
     });
   }
 
-  /**
-   * Reads a single run's persisted transcript JSON from the cold `run_transcripts` table,
-   * falling back to legacy inline `runs.transcript_json` for backward compatibility.
-   */
-  getRunTranscriptJson(runId: string, legacyInline?: string | null): string | null {
-    const row = this.db
-      .select({ transcriptJson: runTranscripts.transcriptJson })
-      .from(runTranscripts)
-      .where(eq(runTranscripts.runId, runId))
-      .get();
-    return row?.transcriptJson ?? legacyInline ?? null;
+  decodeHotTranscriptRow(
+    row: { transcriptJson: string; compactBlob: Buffer | Uint8Array | null } | undefined,
+  ): string | null {
+    if (!row) return null;
+    if (row.compactBlob && row.compactBlob.byteLength > 0) {
+      try {
+        return gunzipSync(row.compactBlob).toString("utf8");
+      } catch {
+        // Fall back to plain transcript_json if present.
+      }
+    }
+    return row.transcriptJson || null;
   }
 
   /**
-   * Batch-loads persisted transcript JSON for a page of runs in a single `IN (...)` query,
-   * falling back to legacy inline `runs.transcript_json` when present.
+   * Reads a single run's hot (compact) persisted transcript JSON from `run_transcripts`,
+   * transparently decompressing `compact_blob` or falling back to legacy `transcript_json`.
+   */
+  getRunTranscriptJson(runId: string, legacyInline?: string | null): string | null {
+    const row = this.db
+      .select({
+        transcriptJson: runTranscripts.transcriptJson,
+        compactBlob: runTranscripts.compactBlob,
+      })
+      .from(runTranscripts)
+      .where(eq(runTranscripts.runId, runId))
+      .get();
+    return this.decodeHotTranscriptRow(row) ?? legacyInline ?? null;
+  }
+
+  /**
+   * Batch-loads hot persisted transcript JSON for a page of runs in a single `IN (...)` query,
+   * transparently decompressing `compact_blob` without ever reading cold `run_tool_blobs`.
    */
   getRunTranscriptJsonMap(
     runRows: ReadonlyArray<{ id: string; transcriptJson?: string | null }>,
@@ -165,12 +316,16 @@ export class ControlPlaneContext {
         .select({
           runId: runTranscripts.runId,
           transcriptJson: runTranscripts.transcriptJson,
+          compactBlob: runTranscripts.compactBlob,
         })
         .from(runTranscripts)
         .where(inArray(runTranscripts.runId, chunk))
         .all();
       for (const row of found) {
-        result.set(row.runId, row.transcriptJson);
+        const decoded = this.decodeHotTranscriptRow(row);
+        if (decoded !== null) {
+          result.set(row.runId, decoded);
+        }
       }
     }
 
@@ -180,6 +335,77 @@ export class ControlPlaneContext {
       }
     }
     return result;
+  }
+
+  /**
+   * Reads and decompresses the cold overflowing tool payload map for a single run on demand.
+   */
+  getRunColdToolPayloads(runId: string): ColdToolPayloadsMap | null {
+    const row = this.db
+      .select({ payloadGz: runToolBlobs.payloadGz })
+      .from(runToolBlobs)
+      .where(eq(runToolBlobs.runId, runId))
+      .get();
+    if (!row?.payloadGz || row.payloadGz.byteLength === 0) return null;
+    try {
+      const parsed = JSON.parse(gunzipSync(row.payloadGz).toString("utf8")) as unknown;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as ColdToolPayloadsMap)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Persists a settled run transcript using hot/cold split storage:
+   * - `run_transcripts.compact_blob` holds gzip-compressed compact JSON (<=1 KB tool previews)
+   * - `run_tool_blobs.payload_gz` holds gzip-compressed overflowing tool inputs/outputs (1 row/run)
+   */
+  private writeRunTranscriptInTx(runId: string, transcriptJson: string, now: number): void {
+    const parsed = parseStoredTranscript(transcriptJson);
+    if (!parsed) {
+      this.db
+        .insert(runTranscripts)
+        .values({ runId, transcriptJson, compactBlob: null, updatedAt: now })
+        .onConflictDoUpdate({
+          target: runTranscripts.runId,
+          set: { transcriptJson, compactBlob: null, updatedAt: now },
+        })
+        .run();
+      this.db.delete(runToolBlobs).where(eq(runToolBlobs.runId, runId)).run();
+      return;
+    }
+
+    const { hotJson, coldPayloads } = splitTranscriptForColdStorage(parsed);
+    const compactBlob = gzipSync(Buffer.from(hotJson, "utf8"), { level: 6 });
+    this.db
+      .insert(runTranscripts)
+      .values({
+        runId,
+        transcriptJson: "",
+        compactBlob,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: runTranscripts.runId,
+        set: { transcriptJson: "", compactBlob, updatedAt: now },
+      })
+      .run();
+
+    if (coldPayloads) {
+      const payloadGz = gzipSync(Buffer.from(JSON.stringify(coldPayloads), "utf8"), { level: 6 });
+      this.db
+        .insert(runToolBlobs)
+        .values({ runId, payloadGz, updatedAt: now })
+        .onConflictDoUpdate({
+          target: runToolBlobs.runId,
+          set: { payloadGz, updatedAt: now },
+        })
+        .run();
+    } else {
+      this.db.delete(runToolBlobs).where(eq(runToolBlobs.runId, runId)).run();
+    }
   }
 
   /**
@@ -212,35 +438,39 @@ export class ControlPlaneContext {
     }
     if (transcriptJson !== undefined) {
       if (transcriptJson !== null) {
-        this.db
-          .insert(runTranscripts)
-          .values({
-            runId: run.id,
-            transcriptJson,
-            updatedAt: Date.now(),
-          })
-          .onConflictDoUpdate({
-            target: runTranscripts.runId,
-            set: { transcriptJson, updatedAt: Date.now() },
-          })
-          .run();
+        this.writeRunTranscriptInTx(run.id, transcriptJson, Date.now());
       } else {
         this.db.delete(runTranscripts).where(eq(runTranscripts.runId, run.id)).run();
+        this.db.delete(runToolBlobs).where(eq(runToolBlobs.runId, run.id)).run();
       }
     }
     if (!isLiveRunStatus(to)) {
-      // The run's transcript is persisted with its settle/suspend patch: the journal is obsolete,
-      // and so are `run.delta` events (only runs from before the run stream still have them).
+      // Mark run-scoped agent process groups dead so historical PGIDs never accumulate as alive
+      // and risk targeting recycled PIDs during later task cleanup.
+      this.db
+        .update(processGroups)
+        .set({ alive: 0, endedAt: Date.now() })
+        .where(and(eq(processGroups.runId, run.id), eq(processGroups.alive, 1)))
+        .run();
+      // The run's transcript is now persisted canonically in `run_transcripts` (+ `run_tool_blobs`),
+      // so the streaming journal and redundant per-tool / delta event rows are obsolete.
       this.db.delete(runJournal).where(eq(runJournal.runId, run.id)).run();
       this.sqlite
         .prepare(
-          `DELETE FROM events WHERE run_id = ? AND type = 'run.delta'
+          `DELETE FROM events WHERE run_id = ? AND type IN ('run.delta', 'run.tool_use', 'run.tool_result')
              AND (
                EXISTS (SELECT 1 FROM run_transcripts WHERE run_id = ?)
                OR EXISTS (SELECT 1 FROM runs WHERE id = ? AND transcript_json IS NOT NULL)
              )`,
         )
         .run(run.id, run.id, run.id);
+      if (this.pendingHubRestart) {
+        queueMicrotask(() => {
+          const status = this.getHubDrainStatus();
+          this.emitTransient("vael.hubDrainUpdated", status);
+          this.maybeCompleteHubDrain();
+        });
+      }
     }
   }
 
@@ -256,7 +486,9 @@ export class ControlPlaneContext {
       .where(eq(tasks.id, taskId))
       .get();
     if (!current) {
-      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
+      throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`, undefined, {
+        key: "errors.task.notFound",
+      });
     }
     assertTaskTransition(taskId, current.status, to);
     this.db
@@ -308,7 +540,11 @@ export class ControlPlaneContext {
     const decisionRow = this.sqlite
       .prepare("SELECT COUNT(*) as cnt FROM tasks WHERE status = 'needs_decision'")
       .get() as { cnt: number } | undefined;
-    return (decisionRow?.cnt ?? 0) + this.services.runs.pendingPermissions.size;
+    return (
+      (decisionRow?.cnt ?? 0) +
+      this.services.runs.pendingPermissions.size +
+      this.services.runs.pendingElicitations.size
+    );
   }
 
   dispatchPushAsync(payload: PushNotificationPayload): void {
@@ -323,21 +559,7 @@ export class ControlPlaneContext {
   }
 
   private maybeDispatchWebPushForEvent(ev: VaelEvent): void {
-    let title: string | null = null;
-    let body = "";
-    let tag: string | undefined;
-
-    if (ev.type === "decision.requested") {
-      title = `${BRAND.name} — Decision needed`;
-      body = String(ev.payload.title ?? "An agent is waiting for your decision.");
-      tag = `${BRAND.cli}-decision-${ev.taskId ?? ev.seq}`;
-    } else if (ev.type === "run.failed") {
-      title = `${BRAND.name} — Run failed`;
-      body = String(ev.payload.error ?? "An agent run encountered an error.");
-      tag = `${BRAND.cli}-failed-${ev.taskId ?? ev.seq}`;
-    }
-
-    if (!title) return;
+    if (ev.type !== "decision.requested" && ev.type !== "run.failed") return;
     const botTask =
       ev.taskId &&
       this.db
@@ -345,15 +567,45 @@ export class ControlPlaneContext {
         .from(tasks)
         .where(eq(tasks.id, ev.taskId))
         .get()?.origin;
-    this.dispatchPushAsync({
-      ...(botTask && ev.taskId
-        ? { url: `/?view=settings&tab=bots&inbox=1&topic=${encodeURIComponent(ev.taskId)}` }
-        : {}),
-      title,
-      body,
-      taskId: ev.taskId ?? null,
-      tag,
-    });
+    const url =
+      botTask && ev.taskId
+        ? `/?view=settings&tab=bots&inbox=1&topic=${encodeURIComponent(ev.taskId)}`
+        : undefined;
+    if (ev.type === "decision.requested") {
+      const enTr = createSyncTranslator("en", BRAND);
+      const decisionTitle = ev.payload.title ? String(ev.payload.title) : null;
+      this.dispatchPushAsync({
+        url,
+        title: enTr.t("push.decisionNeeded.title"),
+        body: decisionTitle ?? enTr.t("push.decisionNeeded.bodyFallback"),
+        localize: (locale) => {
+          const tr = createSyncTranslator(locale, BRAND);
+          return {
+            title: tr.t("push.decisionNeeded.title"),
+            body: decisionTitle ?? tr.t("push.decisionNeeded.bodyFallback"),
+          };
+        },
+        taskId: ev.taskId ?? null,
+        tag: `${BRAND.cli}-decision-${ev.taskId ?? ev.seq}`,
+      });
+    } else if (ev.type === "run.failed") {
+      const enTr = createSyncTranslator("en", BRAND);
+      const errText = ev.payload.error ? String(ev.payload.error) : null;
+      this.dispatchPushAsync({
+        url,
+        title: enTr.t("push.runFailed.title"),
+        body: errText ?? enTr.t("push.runFailed.bodyFallback"),
+        localize: (locale) => {
+          const tr = createSyncTranslator(locale, BRAND);
+          return {
+            title: tr.t("push.runFailed.title"),
+            body: errText ?? tr.t("push.runFailed.bodyFallback"),
+          };
+        },
+        taskId: ev.taskId ?? null,
+        tag: `${BRAND.cli}-failed-${ev.taskId ?? ev.seq}`,
+      });
+    }
   }
 
   /**
@@ -372,6 +624,98 @@ export class ControlPlaneContext {
       | { maxSeq: number | null }
       | undefined;
     return row?.maxSeq ?? 0;
+  }
+
+  /**
+   * Persistent database sync epoch used by clients to detect DB resets, handoffs, or bundle
+   * imports where `events.seq` is no longer continuous with their cached cursor.
+   */
+  getSyncEpoch(): string {
+    if (this.cachedSyncEpoch) return this.cachedSyncEpoch;
+    const row = this.db
+      .select({ valueJson: vaelSettings.valueJson })
+      .from(vaelSettings)
+      .where(eq(vaelSettings.key, "hub_sync_epoch"))
+      .get();
+    if (row) {
+      try {
+        const parsed = JSON.parse(row.valueJson) as unknown;
+        if (typeof parsed === "string" && parsed.trim().length > 0) {
+          this.cachedSyncEpoch = parsed.trim();
+          return this.cachedSyncEpoch;
+        }
+      } catch {
+        // Fall through and mint a fresh epoch
+      }
+    }
+    return this.rotateSyncEpoch();
+  }
+
+  /** Mints and persists a fresh sync epoch (e.g. after importing a Hub bundle). */
+  rotateSyncEpoch(): string {
+    const next = `ep_${crypto.randomUUID()}`;
+    const now = Date.now();
+    this.db
+      .insert(vaelSettings)
+      .values({ key: "hub_sync_epoch", valueJson: JSON.stringify(next), updatedAt: now })
+      .onConflictDoUpdate({
+        target: vaelSettings.key,
+        set: { valueJson: JSON.stringify(next), updatedAt: now },
+      })
+      .run();
+    this.cachedSyncEpoch = next;
+    return next;
+  }
+
+  /**
+   * Summarizes distinct entities and event types committed after `sinceSeq` using the primary-key
+   * index on `events.seq`. Immune to pruned detail rows and sparse autoincrement gaps.
+   */
+  listEventChangesSince(sinceSeq: number): Array<{
+    taskId: string | null;
+    runId: string | null;
+    type: string;
+    deletedTaskId: string | null;
+  }> {
+    const rows = this.sqlite
+      .prepare(
+        `SELECT DISTINCT
+           task_id AS taskId,
+           run_id AS runId,
+           type,
+           CASE WHEN type = 'task.deleted' THEN payload_json ELSE NULL END AS payloadJson
+         FROM events
+         WHERE seq > ?`,
+      )
+      .all(sinceSeq) as Array<{
+      taskId: string | null;
+      runId: string | null;
+      type: string;
+      payloadJson: string | null;
+    }>;
+    return rows.map((row) => {
+      let deletedTaskId: string | null = null;
+      if (row.type === "task.deleted" && row.payloadJson) {
+        const parsed = parseJsonRecord(row.payloadJson);
+        if (typeof parsed.taskId === "string" && parsed.taskId.trim()) {
+          deletedTaskId = parsed.taskId.trim();
+        }
+      }
+      return {
+        taskId: row.taskId,
+        runId: row.runId,
+        type: row.type,
+        deletedTaskId,
+      };
+    });
+  }
+
+  /** Counts actual rows remaining in `events` after `sinceSeq` (immune to pruned seq gaps). */
+  countEventsSince(sinceSeq: number): number {
+    const row = this.sqlite
+      .prepare("SELECT COUNT(*) as total FROM events WHERE seq > ?")
+      .get(sinceSeq) as { total: number } | undefined;
+    return row?.total ?? 0;
   }
 
   // --- Event Log Query ---

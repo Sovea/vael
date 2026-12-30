@@ -1,3 +1,4 @@
+import type { Translator, VaelMessageCatalog } from "@vael/i18n";
 import { syncThemeColorMeta } from "./pwa.js";
 import type { ResolvedTheme } from "./theme.js";
 
@@ -930,10 +931,16 @@ export function serializeCustomPaletteRecipe(seed: CustomPaletteSeed): string {
 
 export function parseCustomPaletteRecipe(
   raw: string,
+  t?: Translator<VaelMessageCatalog>["t"],
 ): { ok: true; seed: CustomPaletteSeed; clamped: boolean } | { ok: false; error: string } {
   const trimmed = raw.trim();
   if (!trimmed) {
-    return { ok: false, error: "Paste a JSON recipe or hex color." };
+    return {
+      ok: false,
+      error: t
+        ? t("settings.appearance.palette.importError.empty")
+        : "Paste a JSON recipe or hex color.",
+    };
   }
 
   // Convenience: allow pasting a bare #RRGGBB hex string directly
@@ -949,21 +956,36 @@ export function parseCustomPaletteRecipe(
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object") {
-      return { ok: false, error: "Expected a JSON object with an accent hex color." };
+      return {
+        ok: false,
+        error: t
+          ? t("settings.appearance.palette.importError.notObject")
+          : "Expected a JSON object with an accent hex color.",
+      };
     }
     let hue = DEFAULT_CUSTOM_SEED.hue;
     let clamped = false;
     if (typeof parsed.accent === "string") {
       const oklch = hexToOklch(parsed.accent);
       if (!oklch) {
-        return { ok: false, error: "Invalid accent hex color (expected #RRGGBB)." };
+        return {
+          ok: false,
+          error: t
+            ? t("settings.appearance.palette.importError.invalidHex")
+            : "Invalid accent hex color (expected #RRGGBB).",
+        };
       }
       hue = normalizeHue(oklch.H);
       clamped = oklch.L > 0.82 || oklch.L < 0.35;
     } else if (typeof parsed.hue === "number" && Number.isFinite(parsed.hue)) {
       hue = normalizeHue(parsed.hue);
     } else {
-      return { ok: false, error: 'Missing "accent" hex (e.g. "#8287F7").' };
+      return {
+        ok: false,
+        error: t
+          ? t("settings.appearance.palette.importError.missingAccent")
+          : 'Missing "accent" hex (e.g. "#8287F7").',
+      };
     }
 
     return {

@@ -1,6 +1,9 @@
 import crypto from "node:crypto";
 import type { MainService } from "@sovea/electron-ipc-service/main";
+import { isLocalePreference, type RuntimeLocale, resolveLocale } from "@vael/i18n";
+import { createSyncTranslator } from "@vael/i18n/sync";
 import {
+  BRAND,
   type HostNotificationInput,
   type HostOpenInEditorInput,
   type HostTitleBarThemeInput,
@@ -34,8 +37,14 @@ import type { DesktopStores } from "../stores/index.js";
 export interface RegisterDesktopIpcDeps {
   readonly ipc: MainService<DesktopIpcSchema>;
   readonly stores: DesktopStores;
-  readonly probeHub: (url: string, signal?: AbortSignal, hubId?: string) => Promise<HubProbeResult>;
-  readonly probeLocal: (signal?: AbortSignal) => Promise<HubProbeResult>;
+  readonly getSystemLocale?: () => string;
+  readonly probeHub: (
+    url: string,
+    signal?: AbortSignal,
+    hubId?: string,
+    locale?: RuntimeLocale,
+  ) => Promise<HubProbeResult>;
+  readonly probeLocal: (signal?: AbortSignal, locale?: RuntimeLocale) => Promise<HubProbeResult>;
   readonly authenticateHub?: (
     hub: DesktopHubEntry,
     webContentsId: number,
@@ -51,13 +60,15 @@ export interface RegisterDesktopIpcDeps {
   readonly startLocalHub?: (
     input: StartLocalHubInput,
     signal?: AbortSignal,
+    locale?: RuntimeLocale,
   ) => Promise<ManagedServerInfo>;
   readonly stopLocalHub?: () => Promise<void>;
-  readonly upgradeLocalService?: () => Promise<UpgradeLocalServiceResult>;
+  readonly upgradeLocalService?: (locale?: RuntimeLocale) => Promise<UpgradeLocalServiceResult>;
   readonly enableLocalNodeForHub?: (
     hub: DesktopHubEntry,
     input: EnableLocalNodeForHubInput,
     signal?: AbortSignal,
+    locale?: RuntimeLocale,
   ) => Promise<ManagedNodeInfo>;
   readonly disableLocalNode?: () => Promise<void>;
   readonly openNewWindow?: (hubId?: string) => Promise<void>;
@@ -91,18 +102,35 @@ export interface RegisterDesktopIpcDeps {
   readonly setBadgeCount: (count: number) => Promise<void>;
 }
 
+export function resolveDesktopLocale(
+  stores: DesktopStores,
+  getSystemLocale?: () => string,
+): RuntimeLocale {
+  const raw = stores.prefsStore.getState().locale;
+  const systemLocale = getSystemLocale?.();
+  return resolveLocale(
+    isLocalePreference(raw) ? raw : "system",
+    systemLocale ? [systemLocale] : [],
+  );
+}
+
 export function applyLocalProbeToStores(
   stores: DesktopStores,
   result: HubProbeResult,
   managedServer: ManagedServerInfo | null,
   managedNode: ManagedNodeInfo | null,
+  locale?: RuntimeLocale,
 ): void {
   const now = Date.now();
   const runtimeState = stores.runtimeStore.getState();
 
   if (result.reachable) {
     const isManaged = Boolean(managedServer && managedServer.url === result.url);
-    const assessment = assessHubVersionCompatibility(result, runtimeState.bundledVersion);
+    const assessment = assessHubVersionCompatibility(
+      result,
+      runtimeState.bundledVersion,
+      locale ?? resolveDesktopLocale(stores),
+    );
     const localNodeStatus =
       result.mode === "embedded" ? "embedded_in_server" : managedNode ? "managed" : "idle";
 
@@ -156,17 +184,22 @@ export function applyLocalProbeToStores(
 export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
   const { ipc, stores } = deps;
 
+  const getLocale = (): RuntimeLocale => resolveDesktopLocale(stores, deps.getSystemLocale);
+  const getTranslator = () => createSyncTranslator(getLocale(), BRAND);
+
   const refreshLocalProbe = async (signal?: AbortSignal): Promise<HubProbeResult> => {
     stores.runtimeStore.actions.updateLocalProbe({
       localHubStatus: "probing",
       lastError: null,
     });
-    const result = await deps.probeLocal(signal);
+    const locale = getLocale();
+    const result = await deps.probeLocal(signal, locale);
     applyLocalProbeToStores(
       stores,
       result,
       deps.getManagedServer?.() ?? null,
       deps.getManagedNode?.() ?? null,
+      locale,
     );
     return result;
   };
@@ -176,7 +209,7 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
       throw new TypeError("Hub URL must be a string.");
     }
     const cleanHubId = typeof hubId === "string" && hubId.trim() ? hubId.trim() : undefined;
-    return deps.probeHub(rawUrl, ctx.signal, cleanHubId);
+    return deps.probeHub(rawUrl, ctx.signal, cleanHubId, getLocale());
   });
 
   ipc.handle("admin:probeLocalHub", async (ctx) => {
@@ -193,7 +226,7 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
       lastError: null,
     });
     try {
-      const started = await deps.startLocalHub({ includeLocalNode }, ctx.signal);
+      const started = await deps.startLocalHub({ includeLocalNode }, ctx.signal, getLocale());
       const managedNode = deps.getManagedNode?.() ?? null;
       const localNodeStatus =
         started.mode === "embedded" ? "embedded_in_server" : managedNode ? "managed" : "idle";
@@ -265,7 +298,7 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
       lastError: null,
     });
     try {
-      const outcome = await deps.upgradeLocalService();
+      const outcome = await deps.upgradeLocalService(getLocale());
       await refreshLocalProbe(ctx.signal);
       if (!outcome.ok) {
         stores.runtimeStore.actions.updateLocalProbe({ lastError: outcome.message });
@@ -285,7 +318,7 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
     }
     const hub = stores.hubsStore.getState().hubs.find((h) => h.id === input.hubId.trim());
     if (!hub) {
-      throw new Error(`Hub '${input.hubId}' was not found.`);
+      throw new Error(getTranslator().t("desktop.ipc.hubNotFound", { hubId: input.hubId }));
     }
 
     const runtime = stores.runtimeStore.getState();
@@ -294,9 +327,7 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
       (runtime.localHubStatus === "attached" || runtime.localHubStatus === "managed") &&
       runtime.localHubMode === "embedded"
     ) {
-      throw new Error(
-        "The local Hub already embeds an execution node on this machine; no duplicate standalone node is needed.",
-      );
+      throw new Error(getTranslator().t("desktop.ipc.localHubAlreadyEmbedded"));
     }
 
     stores.runtimeStore.actions.updateLocalProbe({
@@ -304,7 +335,7 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
       localNodeError: null,
     });
     try {
-      const info = await deps.enableLocalNodeForHub(hub, input, ctx.signal);
+      const info = await deps.enableLocalNodeForHub(hub, input, ctx.signal, getLocale());
       stores.runtimeStore.actions.updateLocalProbe({
         localNodeStatus: "managed",
         localNodeId: info.nodeId,
@@ -343,7 +374,7 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
     }
     const normalized = normalizeHubUrl(input.url);
     if (!normalized) {
-      throw new Error("Enter a valid http:// or https:// Hub URL.");
+      throw new Error(getTranslator().t("desktop.ipc.invalidHubUrl"));
     }
 
     const existing = stores.hubsStore.getState().hubs.find((h) => h.url === normalized);
@@ -351,7 +382,7 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
       return existing;
     }
 
-    const probe = await deps.probeHub(normalized, ctx.signal);
+    const probe = await deps.probeHub(normalized, ctx.signal, undefined, getLocale());
     // Adopt same-host HTTPS redirect upgrades automatically so OriginAuthorizer stays aligned.
     const canonicalUrl = probe.resolvedUrl || normalized;
     const existingCanonical = stores.hubsStore.getState().hubs.find((h) => h.url === canonicalUrl);
@@ -390,11 +421,11 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
       throw new TypeError("Hub ID must be a non-empty string.");
     }
     if (!deps.authenticateHub) {
-      throw new Error("Interactive Hub authentication is unavailable.");
+      throw new Error(getTranslator().t("desktop.ipc.interactiveAuthUnavailable"));
     }
     const hub = stores.hubsStore.getState().hubs.find((h) => h.id === hubId.trim());
     if (!hub) {
-      throw new Error(`Hub '${hubId}' was not found.`);
+      throw new Error(getTranslator().t("desktop.ipc.hubNotFound", { hubId }));
     }
     const result = await deps.authenticateHub(hub, ctx.source.webContentsId);
     if (result.authenticated && result.probe) {
@@ -425,7 +456,7 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
     const hubId = input.hubId.trim();
     const hub = stores.hubsStore.getState().hubs.find((h) => h.id === hubId);
     if (!hub) {
-      throw new Error(`Hub '${hubId}' was not found.`);
+      throw new Error(getTranslator().t("desktop.ipc.hubNotFound", { hubId }));
     }
 
     let nextNodeUrl = hub.nodeUrl ?? null;
@@ -435,7 +466,7 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
       } else {
         const normalizedNodeUrl = normalizeHubUrl(input.nodeUrl);
         if (!normalizedNodeUrl) {
-          throw new Error("Invalid direct Node endpoint URL.");
+          throw new Error(getTranslator().t("desktop.ipc.invalidNodeUrl"));
         }
         nextNodeUrl = normalizedNodeUrl;
       }
@@ -457,7 +488,7 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
           proxyHeaderNames = [];
         } else {
           if (!deps.setHubProxyHeaders) {
-            throw new Error("OS keychain storage is not configured.");
+            throw new Error(getTranslator().t("desktop.ipc.keychainNotConfigured"));
           }
           deps.setHubProxyHeaders(hubId, clean);
           hasProxyHeaders = true;
@@ -483,12 +514,12 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
     }
     let hub = stores.hubsStore.getState().hubs.find((h) => h.id === hubId.trim());
     if (!hub) {
-      throw new Error(`Hub '${hubId}' was not found.`);
+      throw new Error(getTranslator().t("desktop.ipc.hubNotFound", { hubId }));
     }
 
     stores.hubsStore.actions.setProbing(true, null);
     try {
-      let probe = await deps.probeHub(hub.url, ctx.signal, hub.id);
+      let probe = await deps.probeHub(hub.url, ctx.signal, hub.id, getLocale());
 
       // Persist automatic same-host http:// -> https:// upgrades before connecting.
       if (probe.resolvedUrl && probe.resolvedUrl !== hub.url) {
@@ -525,7 +556,8 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
           await deps.connectWindowToHub(ctx.source.webContentsId, hub);
           return;
         } else {
-          const message = probe.error ?? `Unable to reach ${hub.url}`;
+          const message =
+            probe.error ?? getTranslator().t("desktop.ipc.unableToReachHub", { url: hub.url });
           stores.hubsStore.actions.setProbing(false, message);
           throw new Error(message);
         }
@@ -556,7 +588,7 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
 
   ipc.handle("admin:setHubToken", (_ctx, input: SetHubTokenInput) => {
     if (!deps.setHubToken) {
-      throw new Error("OS keychain storage is not configured.");
+      throw new Error(getTranslator().t("desktop.ipc.keychainNotConfigured"));
     }
     if (
       !input ||
@@ -575,7 +607,7 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
 
   ipc.handle("admin:deleteHubToken", (_ctx, hubId) => {
     if (!deps.deleteHubToken) {
-      throw new Error("OS keychain storage is not configured.");
+      throw new Error(getTranslator().t("desktop.ipc.keychainNotConfigured"));
     }
     if (typeof hubId !== "string" || !hubId.trim()) {
       throw new TypeError("Hub ID must be a non-empty string.");
@@ -626,7 +658,7 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
       .getState()
       .hubs.find((h) => h.id === input.targetHubId.trim() && h.kind === "remote");
     if (!targetHub) {
-      throw new Error("Selected target remote Hub was not found.");
+      throw new Error(getTranslator().t("desktop.ipc.targetRemoteHubNotFound"));
     }
     return deps.migrateLocalHubToRemote(targetHub, input, ctx.signal);
   });
@@ -745,5 +777,15 @@ export function registerDesktopIpcHandlers(deps: RegisterDesktopIpcDeps): void {
       ...(typeof input.symbolColor === "string" ? { symbolColor: input.symbolColor } : {}),
       ...(typeof input.height === "number" ? { height: input.height } : {}),
     });
+  });
+
+  ipc.handle("host:getLocale", () => {
+    return stores.prefsStore.getState().locale;
+  });
+
+  ipc.handle("host:setLocale", (_ctx, preference: string) => {
+    if (!isLocalePreference(preference)) return;
+    if (stores.prefsStore.getState().locale === preference) return;
+    stores.prefsStore.actions.updatePrefs({ locale: preference });
   });
 }

@@ -1,6 +1,7 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { Tabs } from "@base-ui/react/tabs";
-import type { BrowseDirectoryResult, RepoWithLocations } from "@vael/shared";
+import { useT } from "@vael/i18n/react";
+import type { BrowseDirectoryResult, NodeRecord, RepoWithLocations } from "@vael/shared";
 import { FolderGit2, FolderOpen, FolderPlus, GitBranch, Server, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { vaelApi } from "../api/client.js";
@@ -54,9 +55,9 @@ function deriveRepoFolderName(rawUrl: string): string {
   return segment ? segment.replace(/\.git$/i, "") : "";
 }
 
-function getBasename(p: string): string {
+function getBasename(p: string, fallback: string): string {
   const trimmed = p.replace(/[\\/]+$/, "");
-  if (!trimmed) return p || "folder";
+  if (!trimmed) return p || fallback;
   const parts = trimmed.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? trimmed;
 }
@@ -85,6 +86,7 @@ export function AddRepoDialog({
   linkRepo?: RepoWithLocations | null;
   onAdded?: (repo: RepoWithLocations, message: string, nodeId?: string) => void;
 }) {
+  const { t, rich } = useT();
   const nodes = useVaelStore((s) => s.nodes);
   const refreshRepos = useVaelStore((s) => s.refreshRepos);
 
@@ -127,6 +129,22 @@ export function AddRepoDialog({
   const [createParentDir, setCreateParentDir] = useState<string>("");
   const [showCreateBrowser, setShowCreateBrowser] = useState(false);
 
+  const formatNodeStatus = useMemo(
+    () => (status: NodeRecord["status"]) => {
+      switch (status) {
+        case "online":
+          return t("common.status.online");
+        case "draining":
+          return t("fleet.nodes.statusDraining");
+        case "incompatible":
+          return t("fleet.nodes.statusIncompatible");
+        default:
+          return t("common.status.offline");
+      }
+    },
+    [t],
+  );
+
   // Initialize dialog state only on open transition so live node heartbeats never wipe user input
   useEffect(() => {
     const justOpened = open && !prevOpenRef.current;
@@ -142,10 +160,18 @@ export function AddRepoDialog({
         : (defaultOnlineNodeId ?? onlineNodes[0]?.id);
     const fallbackNode = preferredOnline ? nodes.find((n) => n.id === preferredOnline) : undefined;
     if (requestedNode && requestedNode.status !== "online") {
+      const statusText = formatNodeStatus(requestedNode.status);
       setOfflineFallbackNotice(
         fallbackNode
-          ? `${requestedNode.name} is ${requestedNode.status}. Adding to ${fallbackNode.name} instead.`
-          : `${requestedNode.name} is ${requestedNode.status}. Reconnect a machine to add repositories.`,
+          ? t("fleet.addRepo.offlineFallbackSwitched", {
+              requested: requestedNode.name,
+              status: statusText,
+              fallback: fallbackNode.name,
+            })
+          : t("fleet.addRepo.offlineFallbackNone", {
+              requested: requestedNode.name,
+              status: statusText,
+            }),
       );
     } else {
       setOfflineFallbackNotice(null);
@@ -160,7 +186,7 @@ export function AddRepoDialog({
     setShowCloneBrowser(false);
     setCloneParentDir(saved);
     setCreateParentDir(saved);
-  }, [open, defaultNodeId, defaultOnlineNodeId, linkRepo, nodes, onlineNodes]);
+  }, [open, defaultNodeId, defaultOnlineNodeId, formatNodeStatus, linkRepo, nodes, onlineNodes, t]);
 
   // Recover cleanly if the currently chosen machine goes offline while the dialog stays open
   useEffect(() => {
@@ -172,7 +198,10 @@ export function AddRepoDialog({
       const nextNode = nodes.find((n) => n.id === nextOnline);
       if (prevNode && nextNode) {
         setOfflineFallbackNotice(
-          `${prevNode.name} went offline. Switched target to ${nextNode.name}.`,
+          t("fleet.addRepo.switchedOfflineTarget", {
+            previous: prevNode.name,
+            next: nextNode.name,
+          }),
         );
       }
       const saved = getSavedBrowseDir(nextOnline, nextOnline === defaultOnlineNodeId);
@@ -182,7 +211,7 @@ export function AddRepoDialog({
       setCloneParentDir(saved);
       setCreateParentDir(saved);
     }
-  }, [open, targetNodeId, defaultOnlineNodeId, nodes, onlineNodes]);
+  }, [open, targetNodeId, defaultOnlineNodeId, nodes, onlineNodes, t]);
 
   // Seed default parent dir from node's home directory when no saved dir exists
   useEffect(() => {
@@ -227,8 +256,11 @@ export function AddRepoDialog({
       onAdded?.(
         repo,
         linkRepo
-          ? `Linked local folder for ${repo.slug} on ${selectedTargetNode?.name ?? "target machine"}.`
-          : `Added repository ${label}.`,
+          ? t("fleet.addRepo.linkedMessage", {
+              slug: repo.slug,
+              machine: selectedTargetNode?.name ?? t("fleet.addRepo.targetMachineFallback"),
+            })
+          : t("fleet.addRepo.addedMessage", { label }),
         targetNodeId,
       );
       onOpenChange(false);
@@ -261,7 +293,7 @@ export function AddRepoDialog({
         repo.name && repo.name.toLowerCase() !== repo.slug.toLowerCase()
           ? `${repo.name} (${repo.slug} · ${repo.defaultBranch})`
           : `${repo.slug} (${repo.defaultBranch})`;
-      onAdded?.(repo, `Cloned and added ${label}.`, targetNodeId);
+      onAdded?.(repo, t("fleet.addRepo.clonedMessage", { label }), targetNodeId);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -289,7 +321,7 @@ export function AddRepoDialog({
         repo.name && repo.name.toLowerCase() !== repo.slug.toLowerCase()
           ? `${repo.name} (${repo.slug} · ${repo.defaultBranch})`
           : `${repo.slug} (${repo.defaultBranch})`;
-      onAdded?.(repo, `Created Git repository ${label}.`, targetNodeId);
+      onAdded?.(repo, t("fleet.addRepo.createdMessage", { label }), targetNodeId);
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -309,18 +341,26 @@ export function AddRepoDialog({
           <div className={ui.rowBetween} style={{ flexWrap: "nowrap", alignItems: "flex-start" }}>
             <div style={{ flex: 1, minWidth: 0 }}>
               <Dialog.Title className={ui.dialogTitle}>
-                {linkRepo ? `Link local folder for ${linkRepo.slug}` : "Add repository"}
+                {linkRepo
+                  ? t("fleet.addRepo.titleLink", { slug: linkRepo.slug })
+                  : t("fleet.addRepo.titleAdd")}
               </Dialog.Title>
               <Dialog.Description className={ui.dialogDesc}>
                 {linkRepo
-                  ? `Select an existing Git checkout on ${selectedTargetNode?.name ?? "this machine"} to enable local directory mounts${linkRepo.remoteUrl ? ", or clone it locally." : "."}`
-                  : "Add a local Git repository, clone one, or create a new one."}
+                  ? linkRepo.remoteUrl
+                    ? t("fleet.addRepo.descLinkWithClone", {
+                        machine: selectedTargetNode?.name ?? t("fleet.addRepo.thisMachineFallback"),
+                      })
+                    : t("fleet.addRepo.descLinkLocalOnly", {
+                        machine: selectedTargetNode?.name ?? t("fleet.addRepo.thisMachineFallback"),
+                      })
+                  : t("fleet.addRepo.descAdd")}
               </Dialog.Description>
             </div>
             <Dialog.Close
               className={`${ui.btn} ${ui.btnGhost}`}
               style={{ padding: "5px 6px", flexShrink: 0 }}
-              aria-label="Close dialog"
+              aria-label={t("fleet.addRepo.closeDialogAria")}
             >
               <X size={14} />
             </Dialog.Close>
@@ -330,17 +370,20 @@ export function AddRepoDialog({
             <div className={ui.field}>
               <span className={ui.fieldLabel}>
                 <Server size={11} style={{ marginRight: 4, verticalAlign: "middle" }} />
-                Target machine
+                {t("fleet.addRepo.targetMachine")}
               </span>
               <Select
-                ariaLabel="Target machine"
-                placeholder="Select machine"
+                ariaLabel={t("fleet.addRepo.targetMachine")}
+                placeholder={t("fleet.addRepo.selectMachinePlaceholder")}
                 value={targetNodeId ?? ""}
                 options={nodes.map((n) => ({
                   value: n.id,
                   label: n.name,
                   badge: `${n.os}/${n.arch}`,
-                  description: n.status !== "online" ? `Status: ${n.status}` : undefined,
+                  description:
+                    n.status !== "online"
+                      ? t("fleet.addRepo.machineStatus", { status: formatNodeStatus(n.status) })
+                      : undefined,
                   disabled: n.status !== "online",
                 }))}
                 onChange={(nextVal) => {
@@ -387,18 +430,18 @@ export function AddRepoDialog({
             <Tabs.List className={ui.tabsList}>
               <Tabs.Tab value="local" className={ui.tabTrigger}>
                 <FolderOpen size={13} style={{ marginRight: 6, verticalAlign: "-2px" }} />
-                Local folder
+                {t("fleet.addRepo.tabLocal")}
               </Tabs.Tab>
               {(!linkRepo || Boolean(linkRepo.remoteUrl)) && (
                 <Tabs.Tab value="clone" className={ui.tabTrigger}>
                   <GitBranch size={13} style={{ marginRight: 6, verticalAlign: "-2px" }} />
-                  Clone URL
+                  {t("fleet.addRepo.tabClone")}
                 </Tabs.Tab>
               )}
               {!linkRepo && (
                 <Tabs.Tab value="create" className={ui.tabTrigger}>
                   <FolderPlus size={13} style={{ marginRight: 6, verticalAlign: "-2px" }} />
-                  Create new
+                  {t("fleet.addRepo.tabCreate")}
                 </Tabs.Tab>
               )}
             </Tabs.List>
@@ -431,17 +474,15 @@ export function AddRepoDialog({
                   : undefined
               }
             >
-              {dropActive && (
-                <div className={styles.noteText}>
-                  Drop folder to register it as a local Git repository.
-                </div>
-              )}
+              {dropActive && <div className={styles.noteText}>{t("fleet.addRepo.dropHint")}</div>}
 
               <FolderBrowser
                 key={targetNodeId ?? "default"}
                 nodeId={targetNodeId}
                 initialPath={initialBrowseDir || undefined}
-                quickSelectLabel={linkRepo ? "Link" : "Add"}
+                quickSelectLabel={
+                  linkRepo ? t("fleet.addRepo.actionLink") : t("common.actions.add")
+                }
                 quickSelectGitOnly={true}
                 onDirectoryLoaded={(res) => {
                   setCurrentDir(res);
@@ -452,14 +493,15 @@ export function AddRepoDialog({
 
               {currentDir && !currentDir.isGitRepo && (
                 <div className={styles.noteText}>
-                  This folder is not a Git repository. Run <code>git init</code> in it and create an
-                  initial commit, or start a new repository from the Create new tab.
+                  {rich("fleet.addRepo.notGitRepoHint", undefined, {
+                    code: (children) => <code>{children}</code>,
+                  })}
                 </div>
               )}
 
               <div className={ui.dialogActions}>
                 <Dialog.Close className={ui.btn} disabled={busy}>
-                  Cancel
+                  {t("common.actions.cancel")}
                 </Dialog.Close>
                 {canUseNativeLocalPicker && (
                   <button
@@ -468,7 +510,7 @@ export function AddRepoDialog({
                     disabled={busy}
                     onClick={() => {
                       void host
-                        .pickLocalDirectory?.({ title: "Select Git repository folder" })
+                        .pickLocalDirectory?.({ title: t("fleet.addRepo.pickFolderTitle") })
                         .then((picked) => {
                           if (picked) void addLocalPath(picked);
                         })
@@ -478,7 +520,7 @@ export function AddRepoDialog({
                     }}
                   >
                     <FolderOpen size={13} />
-                    Choose folder…
+                    {t("fleet.addRepo.chooseFolder")}
                   </button>
                 )}
                 <button
@@ -492,13 +534,25 @@ export function AddRepoDialog({
                   <FolderGit2 size={13} />
                   {busy
                     ? linkRepo
-                      ? "Linking..."
-                      : "Adding..."
+                      ? t("fleet.addRepo.linking")
+                      : t("fleet.addRepo.adding")
                     : currentDir
-                      ? `${linkRepo ? "Link" : "Add"} "${getBasename(currentDir.currentPath)}"`
+                      ? linkRepo
+                        ? t("fleet.addRepo.linkNamed", {
+                            name: getBasename(
+                              currentDir.currentPath,
+                              t("fleet.addRepo.folderFallback"),
+                            ),
+                          })
+                        : t("fleet.addRepo.addNamed", {
+                            name: getBasename(
+                              currentDir.currentPath,
+                              t("fleet.addRepo.folderFallback"),
+                            ),
+                          })
                       : linkRepo
-                        ? "Link folder"
-                        : "Add folder"}
+                        ? t("fleet.addRepo.linkFolder")
+                        : t("fleet.addRepo.addFolder")}
                 </button>
               </div>
             </Tabs.Panel>
@@ -509,12 +563,12 @@ export function AddRepoDialog({
                 style={{ display: "flex", flexDirection: "column", gap: 12 }}
               >
                 <label className={ui.field}>
-                  <span className={ui.fieldLabel}>Repository URL</span>
+                  <span className={ui.fieldLabel}>{t("fleet.addRepo.repoUrlLabel")}</span>
                   <input
                     className={ui.input}
                     value={cloneUrl}
                     onChange={(e) => setCloneUrl(e.target.value)}
-                    placeholder="https://github.com/org/repo.git or git@github.com:org/repo.git"
+                    placeholder={t("fleet.addRepo.repoUrlPlaceholder")}
                     spellCheck={false}
                     required
                   />
@@ -522,7 +576,7 @@ export function AddRepoDialog({
 
                 <div className={ui.grid2}>
                   <label className={ui.field}>
-                    <span className={ui.fieldLabel}>Clone into (parent folder)</span>
+                    <span className={ui.fieldLabel}>{t("fleet.addRepo.cloneParentLabel")}</span>
                     <div className={ui.row} style={{ flexWrap: "nowrap", gap: 6 }}>
                       <input
                         className={`${ui.input} mono`}
@@ -539,13 +593,15 @@ export function AddRepoDialog({
                         style={{ padding: "7px 9px", fontSize: 12 }}
                         onClick={() => setShowCloneBrowser((v) => !v)}
                       >
-                        {showCloneBrowser ? "Hide" : "Browse"}
+                        {showCloneBrowser
+                          ? t("fleet.addRepo.hideBrowser")
+                          : t("fleet.addRepo.browse")}
                       </button>
                     </div>
                   </label>
 
                   <label className={ui.field}>
-                    <span className={ui.fieldLabel}>Folder name</span>
+                    <span className={ui.fieldLabel}>{t("fleet.addRepo.folderNameLabel")}</span>
                     <input
                       className={`${ui.input} mono`}
                       style={{ fontSize: 12 }}
@@ -554,7 +610,7 @@ export function AddRepoDialog({
                         setCloneFolderEdited(true);
                         setCloneFolderName(e.target.value);
                       }}
-                      placeholder="auto-derived from URL"
+                      placeholder={t("fleet.addRepo.folderNamePlaceholder")}
                       spellCheck={false}
                     />
                   </label>
@@ -566,7 +622,7 @@ export function AddRepoDialog({
                     nodeId={targetNodeId}
                     initialPath={cloneParentDir || undefined}
                     compact={true}
-                    quickSelectLabel="Use"
+                    quickSelectLabel={t("fleet.addRepo.actionUse")}
                     onDirectoryLoaded={(res) => setCloneParentDir(res.currentPath)}
                     onQuickSelect={(entryPath) => {
                       setCloneParentDir(entryPath);
@@ -577,7 +633,7 @@ export function AddRepoDialog({
 
                 {cloneParentDir.trim() && effectiveCloneFolder && (
                   <div className={styles.previewBox}>
-                    <span>Destination</span>
+                    <span>{t("fleet.addRepo.destination")}</span>
                     <span className={styles.previewPath}>
                       {joinPreviewPath(cloneParentDir, effectiveCloneFolder)}
                     </span>
@@ -586,7 +642,7 @@ export function AddRepoDialog({
 
                 <div className={ui.dialogActions}>
                   <Dialog.Close className={ui.btn} disabled={busy}>
-                    Cancel
+                    {t("common.actions.cancel")}
                   </Dialog.Close>
                   <button
                     type="submit"
@@ -594,7 +650,7 @@ export function AddRepoDialog({
                     disabled={busy || !cloneUrl.trim() || !cloneParentDir.trim()}
                   >
                     <GitBranch size={13} />
-                    {busy ? "Cloning..." : "Clone & add"}
+                    {busy ? t("fleet.addRepo.cloning") : t("fleet.addRepo.cloneAndAdd")}
                   </button>
                 </div>
               </form>
@@ -607,7 +663,7 @@ export function AddRepoDialog({
               >
                 <div className={ui.grid2}>
                   <label className={ui.field}>
-                    <span className={ui.fieldLabel}>Folder / repository name</span>
+                    <span className={ui.fieldLabel}>{t("fleet.addRepo.createNameLabel")}</span>
                     <input
                       className={`${ui.input} mono`}
                       style={{ fontSize: 12.5 }}
@@ -620,7 +676,7 @@ export function AddRepoDialog({
                   </label>
 
                   <label className={ui.field}>
-                    <span className={ui.fieldLabel}>Create in (parent folder)</span>
+                    <span className={ui.fieldLabel}>{t("fleet.addRepo.createParentLabel")}</span>
                     <div className={ui.row} style={{ flexWrap: "nowrap", gap: 6 }}>
                       <input
                         className={`${ui.input} mono`}
@@ -637,7 +693,9 @@ export function AddRepoDialog({
                         style={{ padding: "7px 9px", fontSize: 12 }}
                         onClick={() => setShowCreateBrowser((v) => !v)}
                       >
-                        {showCreateBrowser ? "Hide" : "Browse"}
+                        {showCreateBrowser
+                          ? t("fleet.addRepo.hideBrowser")
+                          : t("fleet.addRepo.browse")}
                       </button>
                     </div>
                   </label>
@@ -649,7 +707,7 @@ export function AddRepoDialog({
                     nodeId={targetNodeId}
                     initialPath={createParentDir || undefined}
                     compact={true}
-                    quickSelectLabel="Use"
+                    quickSelectLabel={t("fleet.addRepo.actionUse")}
                     onDirectoryLoaded={(res) => setCreateParentDir(res.currentPath)}
                     onQuickSelect={(entryPath) => {
                       setCreateParentDir(entryPath);
@@ -660,7 +718,7 @@ export function AddRepoDialog({
 
                 {createParentDir.trim() && createName.trim() && (
                   <div className={styles.previewBox}>
-                    <span>Destination</span>
+                    <span>{t("fleet.addRepo.destination")}</span>
                     <span className={styles.previewPath}>
                       {joinPreviewPath(createParentDir, createName)}
                     </span>
@@ -669,7 +727,7 @@ export function AddRepoDialog({
 
                 <div className={ui.dialogActions}>
                   <Dialog.Close className={ui.btn} disabled={busy}>
-                    Cancel
+                    {t("common.actions.cancel")}
                   </Dialog.Close>
                   <button
                     type="submit"
@@ -677,7 +735,7 @@ export function AddRepoDialog({
                     disabled={busy || !createName.trim() || !createParentDir.trim()}
                   >
                     <FolderPlus size={13} />
-                    {busy ? "Creating..." : "Create & add"}
+                    {busy ? t("fleet.addRepo.creating") : t("fleet.addRepo.createAndAdd")}
                   </button>
                 </div>
               </form>

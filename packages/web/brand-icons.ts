@@ -252,6 +252,13 @@ export function renderBrandedIndexHtml(
       .replace(/href="\/manifest\.webmanifest\?v=[^"]*"/, `href="/manifest.webmanifest?v=${ver}"`)
       .replace(/href="\/icons\/icon\.svg\?v=[^"]*"/, `href="/icons/icon.svg?v=${ver}"`)
       .replace(
+        /<link\s+rel="icon"\s+type="image\/png"([^>]*)href="(\/icons\/icon-192(?:-v\d+)?\.png)(?:\?v=[^"]*)?"\s*\/>/,
+        overrides.svgFile
+          ? `<link rel="icon" type="image/svg+xml" href="/icons/icon.svg?v=${ver}" />`
+          : `<link rel="icon" type="image/png"$1href="$2?v=${ver}" />`,
+      )
+      .replace(/href="(\/icons\/icon-192(?:-v\d+)?\.png)(?:\?v=[^"]*)?"/g, `href="$1?v=${ver}"`)
+      .replace(
         /href="(\/icons\/apple-touch-icon(?:-v\d+)?\.png)(?:\?v=[^"]*)?"/g,
         `href="$1?v=${ver}"`,
       );
@@ -260,7 +267,7 @@ export function renderBrandedIndexHtml(
   const splashMark = renderBootSplashMarkMarkup(brand, overrides);
   if (splashMark) {
     next = next.replace(
-      /(<div class="vael-boot-mark" aria-hidden="true">\s*)<svg[\s\S]*?<\/svg>(\s*<\/div>)/,
+      /(<div class="vael-boot-mark" aria-hidden="true">\s*)(?:<svg[\s\S]*?<\/svg>|<img\b[^>]*\/?>)(\s*<\/div>)/,
       `$1${splashMark}$2`,
     );
   }

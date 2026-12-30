@@ -38,6 +38,7 @@ function task(id: string, time: number, patch: Partial<TaskDetail> = {}): TaskDe
     botOrigin: origin,
     queuePausedReason: null,
     pendingPermissions: [],
+    pendingElicitations: [],
     queuedMessages: [],
     decisions: [],
     runs: [],
@@ -86,6 +87,27 @@ function decision(id: string, status: DecisionRecord["status"] = "pending"): Dec
 }
 
 describe("Bot conversations", () => {
+  it("includes pending provider input in the bot inbox", () => {
+    const { chats, count } = botConversations([
+      task("topic", 1, {
+        pendingElicitations: [
+          {
+            requestId: "input",
+            taskId: "topic",
+            runId: "lead",
+            nodeId: "local",
+            mode: "form",
+            message: "Pick a target",
+            fields: [],
+            createdAt: 2,
+          },
+        ],
+      }),
+    ]);
+    expect(count).toBe(1);
+    expect(botShortcut(chats)).toEqual({ pending: true, topicId: "topic", detail: true });
+  });
+
   it("keeps one row per connection and chat, sorted by latest activity, even for same-named groups", () => {
     const tasks = [
       task("older", 2),

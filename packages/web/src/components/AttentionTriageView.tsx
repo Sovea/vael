@@ -1,4 +1,10 @@
 import {
+  formatLocalizedAttentionDetail,
+  formatLocalizedAttentionWhyNow,
+  getLocalizedAttentionLabels,
+} from "@vael/i18n";
+import { useT } from "@vael/i18n/react";
+import {
   deriveTaskAttention,
   type PendingPermissionRequest,
   sortTasksByAttention,
@@ -64,6 +70,7 @@ export function AttentionTriageView({
   onOpenTask: (taskId: string, anchor: TaskAttentionAnchor | null) => void;
   onRefreshTasks: () => Promise<void>;
 }) {
+  const { t, tDynamic } = useT();
   const [focusedIdx, setFocusedIdx] = useState(0);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const rowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -149,7 +156,7 @@ export function AttentionTriageView({
       await onRefreshTasks();
       toast.success(successMessage);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Action failed");
+      toast.error(err instanceof Error ? err.message : t("tasks.triage.action.failed"));
     } finally {
       setBusyKey((curr) => (curr === key ? null : curr));
     }
@@ -173,7 +180,10 @@ export function AttentionTriageView({
             const reason = attention.primaryReason;
             if (!reason) return null;
             const meta = TASK_ATTENTION_META[reason.kind];
-            const display = deriveSidebarTaskDisplay(task);
+            const labels = getLocalizedAttentionLabels(reason.kind, t, reason.count);
+            const whyNow = formatLocalizedAttentionWhyNow(reason, tDynamic);
+            const detail = formatLocalizedAttentionDetail(reason, tDynamic);
+            const display = deriveSidebarTaskDisplay(task, { t, tDynamic });
             const primaryPerm =
               reason.kind === "permission" ? task.pendingPermissions?.[0] : undefined;
             const quickAllowOptionId = primaryPerm ? pickQuickAllowOptionId(primaryPerm) : null;
@@ -216,18 +226,20 @@ export function AttentionTriageView({
                       className={styles.kindPill}
                       style={{ background: meta.cssBgVar, color: meta.cssColorVar }}
                     >
-                      {meta.shortLabel}
+                      {labels.shortLabel}
                     </span>
                     <span className={styles.taskTitleText}>{task.title}</span>
-                    {hasStaleArtifact && <span className={styles.staleChip}>stale check</span>}
+                    {hasStaleArtifact && (
+                      <span className={styles.staleChip}>{t("tasks.triage.staleCheck")}</span>
+                    )}
                   </div>
-                  {reason.whyNow && <div className={styles.why}>{reason.whyNow}</div>}
+                  {whyNow && <div className={styles.why}>{whyNow}</div>}
                   {cmdPreview ? (
                     <div className={styles.cmdPreview} title={cmdPreview}>
                       {cmdPreview}
                     </div>
                   ) : (
-                    reason.detail && <div className={styles.detail}>{reason.detail}</div>
+                    detail && <div className={styles.detail}>{detail}</div>
                   )}
                   {hasMetaLine && (
                     <div className={styles.metaLine}>
@@ -246,7 +258,7 @@ export function AttentionTriageView({
                           startedAt={display.liveElapsedSinceMs}
                           createdAt={task.createdAt}
                           active
-                          paused={reason.kind !== "permission"}
+                          paused={reason.kind !== "permission" && reason.kind !== "elicitation"}
                         />
                       )}
                     </div>
@@ -270,11 +282,11 @@ export function AttentionTriageView({
                                 decision: "allow_once",
                               })
                               .then(() => undefined),
-                          `Approved permission on "${task.title}"`,
+                          t("tasks.triage.toast.approvedPermission", { title: task.title }),
                         )
                       }
                     >
-                      Allow
+                      {t("tasks.triage.action.allow")}
                     </button>
                   )}
 
@@ -292,11 +304,11 @@ export function AttentionTriageView({
                             void runQuickAction(
                               `${task.id}:hand`,
                               () => vaelApi.handReviewToLead(reviewId).then(() => undefined),
-                              `Handed review findings to Lead on "${task.title}"`,
+                              t("tasks.triage.toast.handedReview", { title: task.title }),
                             );
                           }}
                         >
-                          Hand to Lead
+                          {t("tasks.triage.action.handToLead")}
                         </button>
                         <button
                           type="button"
@@ -309,11 +321,11 @@ export function AttentionTriageView({
                             void runQuickAction(
                               `${task.id}:dismiss-review`,
                               () => vaelApi.dismissReview(reviewId).then(() => undefined),
-                              `Dismissed review on "${task.title}"`,
+                              t("tasks.triage.toast.dismissedReview", { title: task.title }),
                             );
                           }}
                         >
-                          Dismiss
+                          {t("tasks.triage.action.dismiss")}
                         </button>
                       </>
                     )}
@@ -330,11 +342,11 @@ export function AttentionTriageView({
                         void runQuickAction(
                           `${task.id}:dismiss-counsel`,
                           () => vaelApi.dismissCounsel(counselId).then(() => undefined),
-                          `Dismissed counsel on "${task.title}"`,
+                          t("tasks.triage.toast.dismissedCounsel", { title: task.title }),
                         );
                       }}
                     >
-                      Dismiss
+                      {t("tasks.triage.action.dismiss")}
                     </button>
                   )}
 
@@ -351,11 +363,11 @@ export function AttentionTriageView({
                           void runQuickAction(
                             `${task.id}:retry`,
                             () => vaelApi.retryRun(runId).then(() => undefined),
-                            `Retried failed run on "${task.title}"`,
+                            t("tasks.triage.toast.retriedRun", { title: task.title }),
                           );
                         }}
                       >
-                        Retry
+                        {t("tasks.triage.action.retry")}
                       </button>
                     )}
 
@@ -372,7 +384,7 @@ export function AttentionTriageView({
                     style={{ padding: "5px 11px", fontSize: 12 }}
                     onClick={() => onOpenTask(task.id, reason.anchor)}
                   >
-                    {meta.reviewActionLabel}
+                    {labels.reviewActionLabel}
                   </button>
                 </div>
               </div>
@@ -400,41 +412,35 @@ export function AttentionTriageView({
               <div className={styles.calmSeal} aria-hidden="true">
                 <Check size={20} />
               </div>
-              <h2 className={styles.calmTitle}>All clear</h2>
-              <p className={styles.calmBody}>
-                No tasks are blocked or waiting on review. Background runs will surface here only
-                when they need your input.
-              </p>
+              <h2 className={styles.calmTitle}>{t("tasks.triage.calm.title")}</h2>
+              <p className={styles.calmBody}>{t("tasks.triage.calm.body")}</p>
             </div>
           ) : (
             <>
               <header className={styles.header}>
                 <div>
-                  <h1 className={styles.title}>Needs attention</h1>
-                  <p className={styles.subtitle}>
-                    Focused view of tasks waiting on you. Resolving a task clears it here
-                    automatically.
-                  </p>
+                  <h1 className={styles.title}>{t("tasks.triage.title")}</h1>
+                  <p className={styles.subtitle}>{t("tasks.triage.subtitle")}</p>
                 </div>
                 <div className={styles.keyHints} aria-hidden="true">
                   <span className={styles.keyHint}>
                     <span className={styles.kbd}>J</span>
-                    <span className={styles.kbd}>K</span> move
+                    <span className={styles.kbd}>K</span> {t("tasks.triage.keyHint.move")}
                   </span>
                   <span className={styles.keyHint}>
-                    <span className={styles.kbd}>↵</span> jump
+                    <span className={styles.kbd}>↵</span> {t("tasks.triage.keyHint.jump")}
                   </span>
                 </div>
               </header>
 
               {renderTier(
-                "Blocked",
-                "Paused or waiting on you to continue · permissions & decisions count toward badge",
+                t("tasks.triage.tier.blockedTitle"),
+                t("tasks.triage.tier.blockedNote"),
                 blocked,
               )}
               {renderTier(
-                "Results ready",
-                "Manual reviews and counsel you requested · no badge",
+                t("tasks.triage.tier.resultsTitle"),
+                t("tasks.triage.tier.resultsNote"),
                 results,
               )}
             </>

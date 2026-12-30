@@ -1,4 +1,5 @@
-import { BRAND, type PushStatus } from "@vael/shared";
+import { useT } from "@vael/i18n/react";
+import type { PushStatus } from "@vael/shared";
 import {
   Bell,
   BellOff,
@@ -38,46 +39,8 @@ import {
   useSettingHighlight,
 } from "./SettingsLayout.js";
 
-const EXPAND_OPTIONS: Array<{
-  value: DiffDefaultExpand;
-  label: string;
-  hint: string;
-}> = [
-  {
-    value: "auto",
-    label: "Auto",
-    hint: "Expands when 5 or fewer files changed; collapses larger diffs automatically.",
-  },
-  {
-    value: "expanded",
-    label: "Expanded",
-    hint: "Opens every changed file patch inline by default.",
-  },
-  {
-    value: "collapsed",
-    label: "Collapsed",
-    hint: "Starts with a compact file list and expands patches on demand.",
-  },
-];
-
-const STYLE_OPTIONS: Array<{
-  value: DiffDefaultStyle;
-  label: string;
-  hint: string;
-}> = [
-  {
-    value: "unified",
-    label: "Unified",
-    hint: "Single-column inline additions and deletions.",
-  },
-  {
-    value: "split",
-    label: "Split",
-    hint: "Side-by-side comparison of base and updated lines.",
-  },
-];
-
 export function InterfaceSettings() {
+  const { t, locale } = useT();
   const uiPreferences = useVaelStore((s) => s.uiPreferences);
   const setUiPreferences = useVaelStore((s) => s.setUiPreferences);
   const inspectorTabs = useVaelStore((s) => s.inspectorTabs);
@@ -89,6 +52,37 @@ export function InterfaceSettings() {
   const [pushBusy, setPushBusy] = useState(false);
   const [pushTesting, setPushTesting] = useState(false);
   const [pushNotice, setPushNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+
+  const expandOptions: Array<{ value: DiffDefaultExpand; label: string; hint: string }> = [
+    {
+      value: "auto",
+      label: t("settings.interface.diffExpand.auto.label"),
+      hint: t("settings.interface.diffExpand.auto.hint"),
+    },
+    {
+      value: "expanded",
+      label: t("settings.interface.diffExpand.expanded.label"),
+      hint: t("settings.interface.diffExpand.expanded.hint"),
+    },
+    {
+      value: "collapsed",
+      label: t("settings.interface.diffExpand.collapsed.label"),
+      hint: t("settings.interface.diffExpand.collapsed.hint"),
+    },
+  ];
+
+  const styleOptions: Array<{ value: DiffDefaultStyle; label: string; hint: string }> = [
+    {
+      value: "unified",
+      label: t("settings.interface.diffLayout.unified.label"),
+      hint: t("settings.interface.diffLayout.unified.hint"),
+    },
+    {
+      value: "split",
+      label: t("settings.interface.diffLayout.split.label"),
+      hint: t("settings.interface.diffLayout.split.hint"),
+    },
+  ];
 
   const loadPushState = useCallback(async () => {
     setPushEnv(getPwaEnvironment());
@@ -111,13 +105,13 @@ export function InterfaceSettings() {
     setPushNotice(null);
     try {
       const status = pushStatus ?? (await vaelApi.getPushStatus());
-      const sub = await subscribeBrowserWebPush(status.vapidPublicKey);
-      const saved = await vaelApi.subscribePush(sub);
+      const sub = await subscribeBrowserWebPush(status.vapidPublicKey, t);
+      const saved = await vaelApi.subscribePush({ ...sub, locale });
       setPushStatus(saved.status);
       setPushEnv(getPwaEnvironment());
       setPushNotice({
         kind: "ok",
-        text: "Push notifications enabled on this device.",
+        text: t("settings.interface.push.enabledNotice"),
       });
     } catch (err) {
       setPushEnv(getPwaEnvironment());
@@ -143,7 +137,7 @@ export function InterfaceSettings() {
       }
       setPushNotice({
         kind: "ok",
-        text: "Push notifications disabled for this device.",
+        text: t("settings.interface.push.disabledNotice"),
       });
     } catch (err) {
       setPushNotice({
@@ -163,7 +157,7 @@ export function InterfaceSettings() {
       if (result.sent > 0) {
         setPushNotice({
           kind: "ok",
-          text: `Delivered test notification to ${result.sent} device${result.sent === 1 ? "" : "s"}.`,
+          text: t("settings.interface.push.delivered", { count: result.sent }),
         });
       } else {
         const detail =
@@ -172,8 +166,8 @@ export function InterfaceSettings() {
           kind: "error",
           text:
             result.failed > 0
-              ? `Delivery failed for ${result.failed} subscription${result.failed === 1 ? "" : "s"}${detail}. Check daemon logs or re-enable push on this device.`
-              : "No active push subscriptions found. Enable push notifications first.",
+              ? t("settings.interface.push.deliveryFailed", { count: result.failed, detail })
+              : t("settings.interface.push.noSubscriptions"),
         });
       }
       await loadPushState();
@@ -191,32 +185,31 @@ export function InterfaceSettings() {
   const sendShortcutNote =
     uiPreferences.sendShortcut === "mod_enter"
       ? isApple
-        ? "⌘+Enter sends, Enter adds a new line, ⌘+Shift+Enter steers."
-        : "Ctrl+Enter sends, Enter adds a new line, Ctrl+Shift+Enter steers."
+        ? t("settings.interface.sendShortcut.noteModEnterApple")
+        : t("settings.interface.sendShortcut.noteModEnterOther")
       : isApple
-        ? "Enter sends, Shift+Enter adds a new line, ⌘+Enter steers."
-        : "Enter sends, Shift+Enter adds a new line, Ctrl+Enter steers.";
+        ? t("settings.interface.sendShortcut.noteEnterApple")
+        : t("settings.interface.sendShortcut.noteEnterOther");
 
   const activeExpandOption =
-    EXPAND_OPTIONS.find((opt) => opt.value === uiPreferences.diffDefaultExpand) ??
-    EXPAND_OPTIONS[0];
+    expandOptions.find((opt) => opt.value === uiPreferences.diffDefaultExpand) ?? expandOptions[0];
   const activeStyleOption =
-    STYLE_OPTIONS.find((opt) => opt.value === uiPreferences.diffDefaultStyle) ?? STYLE_OPTIONS[0];
+    styleOptions.find((opt) => opt.value === uiPreferences.diffDefaultStyle) ?? styleOptions[0];
 
   return (
     <SettingsPage
-      title="Interface"
-      subtitle="Keyboard behavior, diff viewer defaults, standalone app installation, and push alerts."
-      scopeLabel="This browser"
+      title={t("settings.interface.title")}
+      subtitle={t("settings.interface.subtitle")}
+      scopeLabel={t("settings.scope.hubAndDevice")}
     >
-      <SettingsSection title="Composer & Diff">
+      <SettingsSection title={t("settings.interface.composerSectionTitle")}>
         <SettingsSheet>
           <SettingsRow
             settingId="interface-send-shortcut"
             highlightedId={highlightedId}
             icon={<Keyboard size={14} />}
-            title="Send message shortcut"
-            description="Desktop composer key binding. Touch keyboards always insert a new line on Enter."
+            title={t("settings.interface.sendShortcut.title")}
+            description={t("settings.interface.sendShortcut.description")}
             dynamicNote={sendShortcutNote}
             control={
               <SegmentedControl<SendShortcutMode>
@@ -234,12 +227,12 @@ export function InterfaceSettings() {
             settingId="interface-diff-expand"
             highlightedId={highlightedId}
             icon={<FileDiff size={14} />}
-            title="Diff file expansion"
+            title={t("settings.interface.diffExpand.title")}
             description={activeExpandOption?.hint}
             control={
               <SegmentedControl<DiffDefaultExpand>
                 value={uiPreferences.diffDefaultExpand}
-                options={EXPAND_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label }))}
+                options={expandOptions.map((opt) => ({ value: opt.value, label: opt.label }))}
                 onChange={(expand) => setUiPreferences({ diffDefaultExpand: expand })}
               />
             }
@@ -249,12 +242,12 @@ export function InterfaceSettings() {
             settingId="interface-diff-layout"
             highlightedId={highlightedId}
             icon={<Columns2 size={14} />}
-            title="Default diff layout"
+            title={t("settings.interface.diffLayout.title")}
             description={activeStyleOption?.hint}
             control={
               <SegmentedControl<DiffDefaultStyle>
                 value={uiPreferences.diffDefaultStyle}
-                options={STYLE_OPTIONS.map((opt) => ({
+                options={styleOptions.map((opt) => ({
                   value: opt.value,
                   label: opt.label,
                   icon: opt.value === "unified" ? <Rows2 size={13} /> : <Columns2 size={13} />,
@@ -268,11 +261,13 @@ export function InterfaceSettings() {
             settingId="interface-side-panel"
             highlightedId={highlightedId}
             icon={<PanelRight size={14} />}
-            title="Side panel tabs"
+            title={t("settings.interface.sidePanel.title")}
             description={
               inspectorTabs.length === 0
-                ? "No saved tabs. Opening the side panel starts at the tool picker."
-                : `${inspectorTabs.length} open tool tab${inspectorTabs.length === 1 ? "" : "s"} remembered across sessions.`
+                ? t("settings.interface.sidePanel.descriptionEmpty")
+                : t("settings.interface.sidePanel.descriptionSaved", {
+                    count: inspectorTabs.length,
+                  })
             }
             control={
               <Button
@@ -281,14 +276,17 @@ export function InterfaceSettings() {
                 disabled={inspectorTabs.length === 0}
                 onClick={resetInspectorTabs}
               >
-                <RotateCcw size={13} /> Reset tabs
+                <RotateCcw size={13} /> {t("settings.interface.sidePanel.resetButton")}
               </Button>
             }
           />
         </SettingsSheet>
       </SettingsSection>
 
-      <SettingsSection title="This device" hint="App install & notifications">
+      <SettingsSection
+        title={t("settings.interface.deviceSectionTitle")}
+        hint={t("settings.interface.deviceSectionHint")}
+      >
         <SettingsSheet>
           <PwaInstallGeneralRow
             settingId="interface-pwa"
@@ -299,20 +297,19 @@ export function InterfaceSettings() {
             settingId="interface-push"
             highlightedId={highlightedId}
             icon={<Bell size={14} />}
-            title="Background push notifications"
+            title={t("settings.interface.push.title")}
             badge={
               pushStatus?.subscribed ? (
                 <span className={ui.badge} data-tone="review">
-                  Active
+                  {t("settings.interface.push.activeBadge")}
                 </span>
               ) : undefined
             }
             description={
               <>
-                Receive native alerts when an agent needs a decision, requests tool permission,
-                finishes a task, or fails — even while your phone is locked.
+                {t("settings.interface.push.description")}
                 {pushStatus && pushStatus.subscriptionCount > 0
-                  ? ` ${pushStatus.subscriptionCount} device${pushStatus.subscriptionCount === 1 ? "" : "s"} subscribed.`
+                  ? ` ${t("settings.interface.push.subscribedCount", { count: pushStatus.subscriptionCount })}`
                   : ""}
               </>
             }
@@ -326,7 +323,9 @@ export function InterfaceSettings() {
                     onClick={() => void handleTestPush()}
                   >
                     <Send size={13} />
-                    {pushTesting ? "Sending…" : "Send test"}
+                    {pushTesting
+                      ? t("settings.interface.push.sendingButton")
+                      : t("settings.interface.push.sendTestButton")}
                   </Button>
                   <Button
                     variant="default"
@@ -335,7 +334,7 @@ export function InterfaceSettings() {
                     onClick={() => void handleDisablePush()}
                   >
                     <BellOff size={13} />
-                    {pushBusy ? "Updating…" : "Disable"}
+                    {pushBusy ? t("common.status.updating") : t("common.actions.disable")}
                   </Button>
                 </>
               ) : (
@@ -346,22 +345,22 @@ export function InterfaceSettings() {
                   onClick={() => void handleEnablePush()}
                 >
                   <Bell size={13} />
-                  {pushBusy ? "Enabling…" : "Enable push"}
+                  {pushBusy
+                    ? t("settings.interface.push.enablingButton")
+                    : t("settings.interface.push.enableButton")}
                 </Button>
               )
             }
           >
             {!pushEnv.isSecureContext && (
               <span className={generalStyles.noticeLine} data-kind="warn">
-                Web Push requires HTTPS. Enable native TLS on {BRAND.daemonBin} under System &amp;
-                Security or open {BRAND.name} through an HTTPS reverse proxy.
+                {t("settings.interface.push.httpsWarning")}
               </span>
             )}
 
             {pushEnv.isSecureContext && pushEnv.isIos && !pushEnv.isStandalone && (
               <span className={generalStyles.noticeLine} data-kind="warn">
-                On iOS, tap Share → Add to Home Screen first, then open {BRAND.name} from your Home
-                Screen to enable push notifications.
+                {t("settings.interface.push.iosWarning")}
               </span>
             )}
 

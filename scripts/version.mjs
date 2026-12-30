@@ -8,6 +8,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 export const VERSION_MANIFEST_PATHS = [
   "package.json",
   "packages/shared/package.json",
+  "packages/i18n/package.json",
   "packages/node/package.json",
   "packages/mcp/package.json",
   "packages/daemon/package.json",

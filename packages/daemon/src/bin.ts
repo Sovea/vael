@@ -1,9 +1,16 @@
 #!/usr/bin/env node
 import os from "node:os";
 import path from "node:path";
-import { type LocalControlServerHandle, startLocalControlServer } from "@vael/node";
+import {
+  createVaelLogger,
+  extractDataDirFromArgv,
+  installProcessErrorLogging,
+  type LocalControlServerHandle,
+  loadDataDirEnvFileSync,
+  setGitCommandLogger,
+  startLocalControlServer,
+} from "@vael/node";
 import { BRAND, readBrandEnv } from "@vael/shared";
-import pino from "pino";
 import { VaelControlPlane } from "./control-plane.js";
 import {
   readDaemonConfig,
@@ -94,7 +101,14 @@ function parseArgs(argv: string[]): {
 }
 
 async function main() {
-  const cli = parseArgs(process.argv.slice(2));
+  const rawArgv = process.argv.slice(2);
+  const initialDataDir =
+    extractDataDirFromArgv(rawArgv) ??
+    readBrandEnv("DATA_DIR") ??
+    path.join(os.homedir(), BRAND.dataDirName);
+  loadDataDirEnvFileSync(initialDataDir);
+
+  const cli = parseArgs(rawArgv);
   const persisted = await readDaemonConfig(cli.dataDir);
 
   const host = cli.host ?? persisted?.host ?? "127.0.0.1";
@@ -109,16 +123,13 @@ async function main() {
     caPath: cli.tlsCaPath ?? persisted?.tlsCaPath,
   });
 
-  const loggerOptions = {
+  const logger = createVaelLogger({
     name: BRAND.daemonBin,
     level: readBrandEnv("LOG_LEVEL") ?? "info",
-  };
-  const logger = cli.logFile
-    ? pino(
-        loggerOptions,
-        pino.destination({ dest: path.resolve(cli.logFile), append: true, mkdir: true }),
-      )
-    : pino(loggerOptions);
+    logFile: cli.logFile,
+  });
+  installProcessErrorLogging(logger, BRAND.daemonBin);
+  setGitCommandLogger(logger.child({ component: "git" }));
 
   const auth = await resolveDaemonAuthToken({
     host,
@@ -174,27 +185,65 @@ async function main() {
 
   let shuttingDown = false;
   let controlIpc: LocalControlServerHandle | null = null;
-  const shutdown = async (signal: string) => {
+  const shutdown = async (signal: string, exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    logger.info({ signal }, `Shutting down ${BRAND.daemonBin}`);
+    logger.info({ signal, exitCode }, `Shutting down ${BRAND.daemonBin}`);
     await controlIpc?.close().catch(() => {});
     await server.stop();
     await removeDaemonPidFile(cli.dataDir, process.pid);
-    process.exit(0);
+    process.exit(exitCode);
   };
+
+  controlPlane.setHubDrainRestartHandler(({ reason }) => {
+    // Exit code 75 (EX_TEMPFAIL) signals OS supervisors configured with Restart=on-failure
+    // (systemd) or KeepAlive.SuccessfulExit=false (launchd) to immediately restart vaeld.
+    logger.info(
+      { reason, exitCode: 75 },
+      `${BRAND.daemonBin} post-turn drain complete; restarting`,
+    );
+    void shutdown("DRAIN_RESTART", 75);
+  });
 
   try {
     controlIpc = await startLocalControlServer({
       kind: "daemon",
       dataDir: cli.dataDir,
       handlers: {
-        status: () => ({
-          kind: "daemon",
-          pid: process.pid,
-          appVersion: server.appVersion,
-          mode: noLocalNode ? "hub-only" : "embedded",
-        }),
+        status: () => {
+          const runtime = controlPlane.getRuntimeHealth();
+          return {
+            kind: "daemon",
+            pid: process.pid,
+            dataDir: path.resolve(cli.dataDir),
+            host: bound.host,
+            port: bound.port,
+            appVersion: server.appVersion,
+            activeRuns: runtime.activeRuns,
+            draining: runtime.draining,
+            mode: runtime.mode,
+          };
+        },
+        drain: (opts) => {
+          const drain = controlPlane.scheduleHubDrainRestart({
+            reason: "restart",
+            waitForIdle: true,
+            triggerExit: opts?.exitWhenIdle ?? false,
+          });
+          return {
+            draining: drain.draining,
+            activeRuns: drain.activeRuns,
+            exiting: drain.draining && drain.activeRuns === 0 && Boolean(opts?.exitWhenIdle),
+          };
+        },
+        undrain: () => {
+          const drain = controlPlane.cancelHubDrainRestart();
+          return {
+            draining: drain.draining,
+            activeRuns: drain.activeRuns,
+            exiting: false,
+          };
+        },
         shutdown: () => void shutdown("IPC_SHUTDOWN"),
       },
     });

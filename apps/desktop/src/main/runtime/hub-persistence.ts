@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { isLocalePreference } from "@vael/i18n";
 import type {
   DesktopHubEntry,
   DesktopPrefsState,
@@ -17,6 +18,7 @@ export const DEFAULT_DESKTOP_PREFS: DesktopPrefsState = {
   keepLocalServiceOnQuit: false,
   reopenLastHubOnStartup: true,
   theme: "system",
+  locale: "system",
   preferredEditor: "vscode",
 };
 
@@ -167,6 +169,9 @@ export class DesktopConfigStore {
         theme: isDesktopThemePreference(rawPrefs?.theme)
           ? rawPrefs.theme
           : DEFAULT_DESKTOP_PREFS.theme,
+        locale: isLocalePreference(rawPrefs?.locale)
+          ? rawPrefs.locale
+          : DEFAULT_DESKTOP_PREFS.locale,
         preferredEditor:
           typeof rawPrefs?.preferredEditor === "string" && rawPrefs.preferredEditor.trim()
             ? rawPrefs.preferredEditor.trim()

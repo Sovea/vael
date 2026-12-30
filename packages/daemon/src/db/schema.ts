@@ -1,4 +1,4 @@
-import { integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { blob, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const nodes = sqliteTable("nodes", {
   id: text("id").primaryKey(),
@@ -104,6 +104,7 @@ export const tasks = sqliteTable("tasks", {
   titleSource: text("title_source").notNull().default("heuristic"),
   titleVersion: integer("title_version").notNull().default(0),
   titleContextHash: text("title_context_hash"),
+  titleOriginLocked: integer("title_origin_locked").notNull().default(0),
   specMd: text("spec_md").notNull(),
   status: text("status").notNull(),
   preferredNodeId: text("preferred_node_id").references(() => nodes.id),
@@ -464,9 +465,13 @@ export const pushSubscriptions = sqliteTable("push_subscriptions", {
   auth: text("auth").notNull(),
   deviceLabel: text("device_label").notNull().default(""),
   userAgent: text("user_agent").notNull().default(""),
+  locale: text("locale").notNull().default("en"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
   lastSentAt: integer("last_sent_at"),
+  consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+  lastError: text("last_error"),
+  lastFailedAt: integer("last_failed_at"),
 });
 
 export const agentProfiles = sqliteTable("agent_profiles", {
@@ -567,5 +572,14 @@ export const runTranscripts = sqliteTable("run_transcripts", {
     .primaryKey()
     .references(() => runs.id, { onDelete: "cascade" }),
   transcriptJson: text("transcript_json").notNull(),
+  compactBlob: blob("compact_blob", { mode: "buffer" }),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+export const runToolBlobs = sqliteTable("run_tool_blobs", {
+  runId: text("run_id")
+    .primaryKey()
+    .references(() => runs.id, { onDelete: "cascade" }),
+  payloadGz: blob("payload_gz", { mode: "buffer" }).notNull(),
   updatedAt: integer("updated_at").notNull(),
 });

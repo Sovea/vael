@@ -8,6 +8,7 @@ import type {
   NodeExecutor,
   PermissionMode,
   RunRole,
+  RunStreamMessage,
   RunStreamOp,
   RunTriggerKind,
   StartRunInput,
@@ -69,6 +70,11 @@ export interface RunIngestionContext {
   /** Ops not yet broadcast on `vael.runStream`. */
   streamPending: RunStreamOp[];
   streamTimer: NodeJS.Timeout | null;
+  /** Bounded ring buffer of recently broadcast stream messages for incremental client resume. */
+  streamHistory: RunStreamMessage[];
+  streamHistoryChars: number;
+  /** Earliest streamSeq covered continuously by `streamHistory` (clients behind this get a full snapshot). */
+  streamHistoryBaseSeq: number;
 }
 
 export function createRunIngestionContext(
@@ -79,6 +85,7 @@ export function createRunIngestionContext(
   transcript: TranscriptAccumulator,
   lastSeenNodeSeq: number,
   integrationLead: boolean,
+  initialStreamSeq = 0,
 ): RunIngestionContext {
   return {
     ...base,
@@ -91,6 +98,9 @@ export function createRunIngestionContext(
     journalTimer: null,
     streamPending: [],
     streamTimer: null,
+    streamHistory: [],
+    streamHistoryChars: 0,
+    streamHistoryBaseSeq: initialStreamSeq,
   };
 }
 

@@ -1,12 +1,13 @@
 import {
   BRAND,
-  GlobalSettingsSchema,
+  GlobalSettingsPatchSchema,
   HUB_CAPABILITIES,
   HubHandoffPushInputSchema,
   MIN_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
   PushSubscribeInputSchema,
   PushUnsubscribeInputSchema,
+  PushUpdateLocaleInputSchema,
   VaelError,
 } from "@vael/shared";
 import type { Hono } from "hono";
@@ -43,6 +44,21 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
     return c.json({ tls });
   });
 
+  // --- Storage Health & Database Compaction ---
+  app.get("/api/system/storage", async (c) => {
+    const storage = await ctx.controlPlane.getSystemStorageReport();
+    return c.json({ storage });
+  });
+
+  app.post("/api/system/compact-db", async (c) => {
+    const raw = (await c.req.json().catch(() => ({}))) as { forceVacuum?: unknown };
+    const result = ctx.controlPlane.compactDatabase({
+      forceVacuum: raw.forceVacuum === true,
+    });
+    const storage = await ctx.controlPlane.getSystemStorageReport();
+    return c.json({ result, storage });
+  });
+
   // --- System Version & Self-Update ---
   app.get("/api/system/update", (c) => {
     return c.json({ update: ctx.updateService.getStatus() });
@@ -53,15 +69,79 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
     return c.json({ update });
   });
 
+  app.get("/api/system/drain", (c) => {
+    return c.json({ drain: ctx.controlPlane.getHubDrainStatus() });
+  });
+
+  app.post("/api/system/drain-restart", async (c) => {
+    const raw = (await c.req.json().catch(() => ({}))) as {
+      waitForIdle?: unknown;
+      triggerExit?: unknown;
+    };
+    const drain = ctx.controlPlane.scheduleHubDrainRestart({
+      reason: "restart",
+      waitForIdle: raw.waitForIdle !== false,
+      triggerExit: raw.triggerExit !== false,
+    });
+    return c.json({ drain });
+  });
+
+  app.delete("/api/system/drain-restart", (c) => {
+    const drain = ctx.controlPlane.cancelHubDrainRestart();
+    return c.json({ drain });
+  });
+
   app.post("/api/system/update/apply", async (c) => {
     const raw = (await c.req.json().catch(() => ({}))) as {
       targetVersion?: unknown;
       force?: unknown;
+      waitForIdle?: unknown;
     };
     const health = ctx.controlPlane.getRuntimeHealth();
+    const targetVersion = typeof raw.targetVersion === "string" ? raw.targetVersion : undefined;
+    const force = raw.force === true;
+    const waitForIdle = raw.waitForIdle === true;
+
+    if (waitForIdle && health.activeRuns > 0 && !force) {
+      const updateStatus = ctx.updateService.getStatus();
+      if (updateStatus.updateStrategy === "manual") {
+        const result = ctx.updateService.applyHubUpdate({
+          targetVersion,
+          force: false,
+          activeRuns: health.activeRuns,
+          mode: health.mode,
+        });
+        return c.json({ result });
+      }
+      const requested = (targetVersion ?? updateStatus.latestVersion ?? "latest").trim();
+      const drain = ctx.controlPlane.scheduleHubDrainRestart({
+        reason: "update",
+        targetVersion: requested,
+        waitForIdle: true,
+        onReady: () => {
+          ctx.updateService.applyHubUpdate({
+            targetVersion: requested,
+            force: true,
+            activeRuns: 0,
+            mode: health.mode,
+          });
+        },
+      });
+      return c.json({
+        result: {
+          ok: true,
+          status: "draining",
+          currentVersion: updateStatus.currentVersion,
+          targetVersion: requested,
+          message: `Draining ${health.activeRuns} active run(s); will install ${updateStatus.packageName}@${requested} and restart once idle.`,
+        },
+        drain,
+      });
+    }
+
     const result = ctx.updateService.applyHubUpdate({
-      targetVersion: typeof raw.targetVersion === "string" ? raw.targetVersion : undefined,
-      force: raw.force === true,
+      targetVersion,
+      force,
       activeRuns: health.activeRuns,
       mode: health.mode,
     });
@@ -136,14 +216,8 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
   app.get("/api/settings", (c) => c.json({ settings: ctx.controlPlane.getSettings() }));
 
   app.put("/api/settings", async (c) => {
-    const raw = await c.req.json();
-    const body = GlobalSettingsSchema.omit({ leadOnboarding: true }).partial().parse(raw);
-    // Zod applies schema defaults to missing optional keys. Only persist the
-    // fields the client sent, so saving a preference cannot reset the lead.
-    const patch = Object.fromEntries(
-      Object.entries(body).filter(([key]) => Object.hasOwn(raw, key)),
-    );
-    const settings = ctx.controlPlane.updateSettings(patch);
+    const body = GlobalSettingsPatchSchema.parse(await c.req.json());
+    const settings = ctx.controlPlane.updateSettings(body);
     return c.json({ settings });
   });
   app.post("/api/settings/undo-auto-lead", (c) =>
@@ -167,6 +241,12 @@ export function registerSystemRoutes(app: Hono, ctx: ServerRouteContext): void {
     const body = PushUnsubscribeInputSchema.parse(await c.req.json());
     const res = ctx.controlPlane.unsubscribePush(body.endpoint);
     return c.json({ ...res, status: ctx.controlPlane.getPushStatus() });
+  });
+
+  app.patch("/api/push/locale", async (c) => {
+    const body = PushUpdateLocaleInputSchema.parse(await c.req.json());
+    const res = ctx.controlPlane.updatePushLocale(body.endpoint, body.locale);
+    return c.json(res);
   });
 
   app.post("/api/push/test", async (c) => {

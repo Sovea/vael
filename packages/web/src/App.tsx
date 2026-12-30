@@ -1,4 +1,10 @@
 import {
+  formatLocalizedAttentionWhyNow,
+  getLocalizedAttentionLabels,
+  isLocalePreference,
+} from "@vael/i18n";
+import { useT } from "@vael/i18n/react";
+import {
   BRAND,
   deriveTaskAttention,
   getHighestAttentionKind,
@@ -102,6 +108,7 @@ import {
   getVisibleInspectorTabs,
   shouldCloseInspectorAfterTabClose,
 } from "./lib/inspector-tabs.js";
+import { subscribeBrowserLanguageChange, subscribeLocaleStorage } from "./lib/locale.js";
 import {
   getMachineBeaconState,
   getTaskPrimaryNodeId,
@@ -112,6 +119,7 @@ import { applyPaletteToDocument, subscribePaletteStorage } from "./lib/palette.j
 import { registerVaelServiceWorker } from "./lib/pwa.js";
 import { deriveSidebarTaskDisplay, isTaskWorking } from "./lib/sidebar-task-status.js";
 import { formatCompactElapsedDuration, formatCompactRelativeTime } from "./lib/sidebar-time.js";
+import { resolvePostCloseNavigation } from "./lib/task-close-navigation.js";
 import { applyResolvedTheme, subscribeSystemTheme, subscribeThemeStorage } from "./lib/theme.js";
 import {
   DESKTOP_COMPACT_SIDEBAR_MAX_PX,
@@ -152,6 +160,64 @@ function getTaskMountSlugs(task: TaskDetail): string[] {
     }
   }
   return out;
+}
+
+function TaskStateGlyph({ tone }: { tone: string }) {
+  if (tone === "active") {
+    return (
+      <svg
+        className={`${layout.taskGlyph} ${layout.taskGlyphSpin}`}
+        viewBox="0 0 14 14"
+        fill="none"
+        aria-hidden="true"
+      >
+        <circle cx="7" cy="7" r="5" stroke="var(--border-strong)" strokeWidth="1.4" />
+        <path
+          d="M7 2 A5 5 0 0 1 12 7"
+          stroke="var(--status-active)"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+  if (tone === "approval" || tone === "decision") {
+    const color = tone === "approval" ? "var(--status-approval)" : "var(--status-decision)";
+    return (
+      <svg className={layout.taskGlyph} viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <circle cx="7" cy="7" r="5.1" stroke={color} strokeWidth="1.35" />
+        <circle cx="7" cy="7" r="2.1" fill={color} />
+      </svg>
+    );
+  }
+  if (tone === "unread") {
+    return (
+      <svg className={layout.taskGlyph} viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <circle cx="7" cy="7" r="5.1" stroke="var(--status-review)" strokeWidth="1.35" />
+        <path
+          d="M4.6 7.2 L6.3 8.9 L9.5 5.4"
+          stroke="var(--status-review)"
+          strokeWidth="1.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+  if (tone === "failed") {
+    return (
+      <svg className={layout.taskGlyph} viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <circle cx="7" cy="7" r="5.1" stroke="var(--status-failed)" strokeWidth="1.35" />
+        <path
+          d="M5.1 5.1 L8.9 8.9 M8.9 5.1 L5.1 8.9"
+          stroke="var(--status-failed)"
+          strokeWidth="1.35"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+  return <span className={layout.taskDot} data-tone={tone} />;
 }
 
 function SidebarTaskRow({
@@ -197,6 +263,7 @@ function SidebarTaskRow({
   onCommitRename?: (title: string) => void;
   onCancelRename?: () => void;
 }) {
+  const { t, tDynamic, locale } = useT();
   const hoverPrefetchTimerRef = useRef<number | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const renameSettledRef = useRef(false);
@@ -207,8 +274,11 @@ function SidebarTaskRow({
     unreadCompleted,
     showWorkingLabel,
     showFailedLabel,
+    t,
+    tDynamic,
   });
   const isArchived = task.status === "completed" || task.status === "killed";
+  const showStatusGlyph = !isArchived && display.tone !== "closed";
   const isOptimistic = isOptimisticTaskId(task.id);
   const showMounts = !hideRepoMeta && activeMounts.length > 0;
   const showMachine = Boolean(machineName);
@@ -229,7 +299,7 @@ function SidebarTaskRow({
       key: "subagents",
       node: (
         <span className={layout.taskRowMetaSub}>
-          +{display.activeSubagentCount} {display.activeSubagentCount === 1 ? "agent" : "agents"}
+          {t("tasks.sidebar.subagentsCount", { count: display.activeSubagentCount })}
         </span>
       ),
     });
@@ -237,7 +307,11 @@ function SidebarTaskRow({
   if (display.queuedCount > 0) {
     metaParts.push({
       key: "queued",
-      node: <span className={layout.taskRowMetaSub}>{display.queuedCount} queued</span>,
+      node: (
+        <span className={layout.taskRowMetaSub}>
+          {t("tasks.sidebar.queuedCount", { count: display.queuedCount })}
+        </span>
+      ),
     });
   }
   if (showMounts) {
@@ -261,8 +335,8 @@ function SidebarTaskRow({
   const isLiveClock = display.liveElapsedSinceMs !== null;
   const timeText =
     display.liveElapsedSinceMs !== null
-      ? formatCompactElapsedDuration(display.liveElapsedSinceMs, liveNowMs)
-      : formatCompactRelativeTime(task.updatedAt, nowMs);
+      ? formatCompactElapsedDuration(display.liveElapsedSinceMs, liveNowMs, locale)
+      : formatCompactRelativeTime(task.updatedAt, nowMs, locale);
 
   useEffect(() => {
     return () => {
@@ -313,6 +387,7 @@ function SidebarTaskRow({
       data-selected={selected}
       data-decision={display.tone === "decision" || display.tone === "approval"}
       data-tone={display.tone}
+      data-no-glyph={showStatusGlyph ? undefined : "true"}
       data-menu-open={menuOpen ? "true" : undefined}
     >
       {renaming ? (
@@ -323,14 +398,16 @@ function SidebarTaskRow({
             commitRenameOnce();
           }}
         >
-          <span className={layout.taskDotWrap} aria-hidden="true">
-            <span className={layout.taskDot} data-tone={display.tone} />
-          </span>
+          {showStatusGlyph && (
+            <span className={layout.taskDotWrap} aria-hidden="true">
+              <TaskStateGlyph tone={display.tone} />
+            </span>
+          )}
           <input
             ref={renameInputRef}
             type="text"
             className={layout.taskRowRenameInput}
-            aria-label="Rename task"
+            aria-label={t("tasks.sidebar.actions.renameInputAria")}
             value={renameDraft}
             onChange={(e) => setRenameDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -350,24 +427,33 @@ function SidebarTaskRow({
             className={layout.taskRowMain}
             onClick={onSelect}
             onContextMenu={handleContextMenu}
-            onPointerDown={() => {
+            onPointerDown={(e) => {
               clearHoverPrefetch();
-              onPrefetch?.();
+              if (e.pointerType !== "touch") {
+                onPrefetch?.();
+              }
             }}
-            onMouseEnter={() => {
-              if (!onPrefetch || selected) return;
+            onPointerEnter={(e) => {
+              if (e.pointerType !== "mouse" || !onPrefetch || selected) return;
               clearHoverPrefetch();
               hoverPrefetchTimerRef.current = window.setTimeout(() => {
                 hoverPrefetchTimerRef.current = null;
                 onPrefetch();
               }, SIDEBAR_HOVER_PREFETCH_DELAY_MS);
             }}
-            onMouseLeave={() => {
+            onPointerLeave={(e) => {
+              if (e.pointerType !== "mouse") return;
               clearHoverPrefetch();
               onCancelPrefetch?.();
             }}
-            onFocus={() => {
+            onFocus={(e) => {
               if (!onPrefetch || selected) return;
+              if (
+                typeof e.currentTarget.matches === "function" &&
+                !e.currentTarget.matches(":focus-visible")
+              ) {
+                return;
+              }
               clearHoverPrefetch();
               hoverPrefetchTimerRef.current = window.setTimeout(() => {
                 hoverPrefetchTimerRef.current = null;
@@ -380,9 +466,11 @@ function SidebarTaskRow({
             }}
           >
             <div className={layout.taskRowTop}>
-              <span className={layout.taskDotWrap} aria-hidden="true">
-                <span className={layout.taskDot} data-tone={display.tone} />
-              </span>
+              {showStatusGlyph && (
+                <span className={layout.taskDotWrap} aria-hidden="true">
+                  <TaskStateGlyph tone={display.tone} />
+                </span>
+              )}
               <span className={layout.taskRowTitle}>{task.title}</span>
             </div>
             {display.whyNow && (
@@ -420,8 +508,8 @@ function SidebarTaskRow({
                   type="button"
                   className={layout.taskRowIconBtn}
                   data-intent="archive"
-                  title="Reopen task"
-                  aria-label={`Reopen ${task.title}`}
+                  title={t("tasks.sidebar.actions.reopenTask")}
+                  aria-label={t("tasks.sidebar.actions.reopenAria", { title: task.title })}
                   disabled={busy}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -435,8 +523,8 @@ function SidebarTaskRow({
                   type="button"
                   className={layout.taskRowIconBtn}
                   data-intent="archive"
-                  title="Archive task"
-                  aria-label={`Archive ${task.title}`}
+                  title={t("tasks.sidebar.actions.archiveTask")}
+                  aria-label={t("tasks.sidebar.actions.archiveAria", { title: task.title })}
                   disabled={busy}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -451,8 +539,8 @@ function SidebarTaskRow({
                 <button
                   type="button"
                   className={layout.taskRowIconBtn}
-                  title="More task actions"
-                  aria-label={`More actions for ${task.title}`}
+                  title={t("tasks.sidebar.actions.moreActions")}
+                  aria-label={t("tasks.sidebar.actions.moreActionsForAria", { title: task.title })}
                   aria-haspopup="menu"
                   aria-expanded={menuOpen}
                   disabled={busy}
@@ -474,6 +562,7 @@ function SidebarTaskRow({
 }
 
 export function App() {
+  const { t, tDynamic, rich } = useT();
   const connection = useVaelStore((s) => s.connection);
   const hubAuthStatus = useVaelStore((s) => s.hubAuthStatus);
   const bootstrapped = useVaelStore((s) => s.bootstrapped);
@@ -486,6 +575,8 @@ export function App() {
   const syncSystemTheme = useVaelStore((s) => s.syncSystemTheme);
   const syncThemePreferenceFromStorage = useVaelStore((s) => s.syncThemePreferenceFromStorage);
   const syncPalettePreferenceFromStorage = useVaelStore((s) => s.syncPalettePreferenceFromStorage);
+  const syncLocalePreferenceFromExternal = useVaelStore((s) => s.syncLocalePreferenceFromExternal);
+  const syncSystemLocale = useVaelStore((s) => s.syncSystemLocale);
   const nav = useVaelStore((s) => s.nav);
   const setNav = useVaelStore((s) => s.setNav);
   const openSettings = useVaelStore((s) => s.openSettings);
@@ -590,6 +681,7 @@ export function App() {
     message: string;
   } | null>(null);
   const [sidebarForceArchiving, setSidebarForceArchiving] = useState(false);
+  const orderedVisibleOpenTaskIdsRef = useRef<string[]>([]);
 
   const hasAnyWorkingTask = useMemo(() => tasks.some((t) => isTaskWorking(t)), [tasks]);
 
@@ -752,6 +844,79 @@ export function App() {
     [refreshTasks, setTaskBusy],
   );
 
+  const navigateAfterTaskRemoved = useCallback(
+    (closedTaskId: string) => {
+      const decision = resolvePostCloseNavigation({
+        selectedTaskId,
+        closedTaskId,
+        allTasks: tasks,
+        orderedVisibleOpenIds: orderedVisibleOpenTaskIdsRef.current,
+      });
+      if (decision.kind === "stay") {
+        return;
+      }
+      setInspectorOpen(false);
+      setBottomTerminalOpen(false);
+      if (decision.kind === "select_task") {
+        selectTask(decision.taskId, { replace: true });
+        return;
+      }
+      const seededRepos = scopeFilter.kind === "repo" ? [scopeFilter.slug] : undefined;
+      const resolvedNodeId =
+        machineFilterId ??
+        (seededRepos ? resolvePreferredNodeIdForRepos(seededRepos, repos, nodes) : undefined);
+      openNewTaskDraft({
+        repos: seededRepos,
+        nodeId: resolvedNodeId ?? undefined,
+      });
+    },
+    [
+      selectedTaskId,
+      tasks,
+      selectTask,
+      openNewTaskDraft,
+      scopeFilter,
+      machineFilterId,
+      repos,
+      nodes,
+    ],
+  );
+
+  const reopenArchivedTaskAndSelect = useCallback(
+    async (taskInfo: { id: string; title: string }) => {
+      setTaskBusy(taskInfo.id, true);
+      try {
+        await vaelApi.reopenTask(taskInfo.id);
+        await refreshTasks();
+        selectTask(taskInfo.id);
+        toast.success(t("tasks.sidebar.toast.reopened"), taskInfo.title);
+      } catch (err) {
+        toast.error(
+          t("tasks.detail.menu.reopenTask"),
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        setTaskBusy(taskInfo.id, false);
+      }
+    },
+    [refreshTasks, selectTask, setTaskBusy, t],
+  );
+
+  const showArchivedToastWithUndo = useCallback(
+    (taskInfo: { id: string; title: string }) => {
+      toast.info(t("tasks.sidebar.toast.archived"), taskInfo.title, {
+        timeout: 5500,
+        action: {
+          label: t("tasks.detail.closed.reopen"),
+          onClick: () => {
+            void reopenArchivedTaskAndSelect(taskInfo);
+          },
+        },
+      });
+    },
+    [reopenArchivedTaskAndSelect, t],
+  );
+
   const handleSidebarArchiveTask = useCallback(
     async (task: TaskDetail, force = false) => {
       setTaskContextMenu(null);
@@ -762,12 +927,9 @@ export function App() {
         await vaelApi.closeTask(task.id, "completed", false, force);
         deleteComposerDraft(task.id);
         setPendingForceArchive(null);
-        if (selectedTaskId === task.id) {
-          setInspectorOpen(false);
-          setBottomTerminalOpen(false);
-        }
+        navigateAfterTaskRemoved(task.id);
         await refreshTasks();
-        toast.info("Task archived", task.title);
+        showArchivedToastWithUndo({ id: task.id, title: task.title });
       } catch (err) {
         if (!force && err instanceof ApiError && Array.isArray(err.details?.dirtyMounts)) {
           setPendingForceArchive({
@@ -782,7 +944,7 @@ export function App() {
         if (force) setSidebarForceArchiving(false);
       }
     },
-    [refreshTasks, selectedTaskId, setTaskBusy],
+    [navigateAfterTaskRemoved, refreshTasks, setTaskBusy, showArchivedToastWithUndo],
   );
 
   const handleSidebarReopenTask = useCallback(
@@ -793,14 +955,14 @@ export function App() {
       try {
         await vaelApi.reopenTask(task.id);
         await refreshTasks();
-        toast.success("Task reopened", task.title);
+        toast.success(t("tasks.sidebar.toast.reopened"), task.title);
       } catch (err) {
         setSidebarActionError(err instanceof Error ? err.message : String(err));
       } finally {
         setTaskBusy(task.id, false);
       }
     },
-    [refreshTasks, setTaskBusy],
+    [refreshTasks, setTaskBusy, t],
   );
 
   const handleSidebarRenameTask = useCallback(
@@ -811,28 +973,34 @@ export function App() {
       try {
         await vaelApi.updateTask(task.id, { title: nextTitle });
         await refreshTasks();
-        toast.success("Task renamed", nextTitle);
+        toast.success(t("tasks.sidebar.toast.renamed"), nextTitle);
       } catch (err) {
         setSidebarActionError(err instanceof Error ? err.message : String(err));
       } finally {
         setTaskBusy(task.id, false);
       }
     },
-    [refreshTasks, setTaskBusy],
+    [refreshTasks, setTaskBusy, t],
   );
 
-  const handleSidebarCopyLink = useCallback((task: TaskDetail) => {
-    setTaskContextMenu(null);
-    const url = `${window.location.origin}/?task=${encodeURIComponent(task.id)}`;
-    if (!navigator.clipboard?.writeText) {
-      toast.error("Clipboard unavailable", "Copy the URL from your address bar instead.");
-      return;
-    }
-    void navigator.clipboard.writeText(url).then(
-      () => toast.success("Task link copied"),
-      () => toast.error("Could not copy task link"),
-    );
-  }, []);
+  const handleSidebarCopyLink = useCallback(
+    (task: TaskDetail) => {
+      setTaskContextMenu(null);
+      const url = `${window.location.origin}/?task=${encodeURIComponent(task.id)}`;
+      if (!navigator.clipboard?.writeText) {
+        toast.error(
+          t("tasks.sidebar.toast.clipboardUnavailableTitle"),
+          t("tasks.sidebar.toast.clipboardUnavailableBody"),
+        );
+        return;
+      }
+      void navigator.clipboard.writeText(url).then(
+        () => toast.success(t("tasks.sidebar.toast.linkCopied")),
+        () => toast.error(t("tasks.sidebar.toast.copyLinkFailed")),
+      );
+    },
+    [t],
+  );
 
   const handleConfirmSidebarDelete = useCallback(async () => {
     if (!pendingSidebarDeleteTask || sidebarDeleting) return;
@@ -843,19 +1011,15 @@ export function App() {
       await vaelApi.deleteTask(target.id, { deleteBranches: true, force: true });
       deleteComposerDraft(target.id);
       setPendingSidebarDeleteTask(null);
-      if (selectedTaskId === target.id) {
-        openNewTaskDraft();
-        setInspectorOpen(false);
-        setBottomTerminalOpen(false);
-      }
+      navigateAfterTaskRemoved(target.id);
       await refreshTasks();
-      toast.info("Task deleted", target.title);
+      toast.info(t("tasks.sidebar.toast.deleted"), target.title);
     } catch (err) {
       setSidebarDeleteError(err instanceof Error ? err.message : String(err));
     } finally {
       setSidebarDeleting(false);
     }
-  }, [openNewTaskDraft, pendingSidebarDeleteTask, refreshTasks, selectedTaskId, sidebarDeleting]);
+  }, [navigateAfterTaskRemoved, pendingSidebarDeleteTask, refreshTasks, sidebarDeleting, t]);
 
   useEffect(() => {
     void bootstrap();
@@ -876,12 +1040,28 @@ export function App() {
     const unsubSystem = subscribeSystemTheme(syncSystemTheme);
     const unsubStorage = subscribeThemeStorage(syncThemePreferenceFromStorage);
     const unsubPalette = subscribePaletteStorage(syncPalettePreferenceFromStorage);
+    const unsubLocaleStorage = subscribeLocaleStorage(syncLocalePreferenceFromExternal);
+    const unsubBrowserLang = subscribeBrowserLanguageChange(syncSystemLocale);
+    const unsubHostLocale = getHostBridge().subscribeLocale?.((pref) => {
+      if (isLocalePreference(pref)) {
+        syncLocalePreferenceFromExternal(pref);
+      }
+    });
     return () => {
       unsubSystem();
       unsubStorage();
       unsubPalette();
+      unsubLocaleStorage();
+      unsubBrowserLang();
+      unsubHostLocale?.();
     };
-  }, [syncSystemTheme, syncThemePreferenceFromStorage, syncPalettePreferenceFromStorage]);
+  }, [
+    syncSystemTheme,
+    syncThemePreferenceFromStorage,
+    syncPalettePreferenceFromStorage,
+    syncLocalePreferenceFromExternal,
+    syncSystemLocale,
+  ]);
 
   useEffect(() => installViewportSync(), []);
   useEffect(() => installHostDocumentSync(), []);
@@ -1208,15 +1388,15 @@ export function App() {
       }
     };
 
-    for (const t of restOpen) {
-      const slugs = getTaskMountSlugs(t);
+    for (const task of restOpen) {
+      const slugs = getTaskMountSlugs(task);
       if (slugs.length === 0) {
-        addToBucket("general", "General", "general", null, t);
+        addToBucket("general", t("tasks.sidebar.group.general"), "general", null, task);
       } else if (slugs.length === 1) {
         const onlySlug = slugs[0] ?? "repo";
-        addToBucket(`repo:${onlySlug}`, onlySlug, "repo", onlySlug, t);
+        addToBucket(`repo:${onlySlug}`, onlySlug, "repo", onlySlug, task);
       } else {
-        addToBucket("multi", "Multi-repo", "multi", null, t);
+        addToBucket("multi", t("tasks.sidebar.group.multiRepo"), "multi", null, task);
       }
     }
 
@@ -1227,7 +1407,7 @@ export function App() {
     });
 
     return { attention, buckets: sortedBuckets };
-  }, [needsAttentionTasks, activeTasks, failedTasks]);
+  }, [needsAttentionTasks, activeTasks, failedTasks, t]);
 
   const machineGroupedView = useMemo(() => {
     const attention = [...needsAttentionTasks];
@@ -1243,24 +1423,24 @@ export function App() {
     };
 
     const buckets = new Map<string, MachineGroupBucket>();
-    for (const t of restOpen) {
-      const nid = getTaskPrimaryNodeId(t);
+    for (const task of restOpen) {
+      const nid = getTaskPrimaryNodeId(task);
       const node = nid ? nodeById.get(nid) : undefined;
       const key = node ? `node:${node.id}` : "unlinked";
       const existing = buckets.get(key);
       if (existing) {
-        existing.tasks.push(t);
-        if (t.updatedAt > existing.latestUpdatedAt) {
-          existing.latestUpdatedAt = t.updatedAt;
+        existing.tasks.push(task);
+        if (task.updatedAt > existing.latestUpdatedAt) {
+          existing.latestUpdatedAt = task.updatedAt;
         }
       } else {
         buckets.set(key, {
           key,
-          label: node?.name ?? "Unlinked machine",
+          label: node?.name ?? t("tasks.sidebar.group.unlinkedMachine"),
           nodeId: node?.id ?? null,
           beaconState: getMachineBeaconState(node),
-          tasks: [t],
-          latestUpdatedAt: t.updatedAt,
+          tasks: [task],
+          latestUpdatedAt: task.updatedAt,
         });
       }
     }
@@ -1272,13 +1452,44 @@ export function App() {
     });
 
     return { attention, buckets: sortedBuckets };
-  }, [needsAttentionTasks, activeTasks, failedTasks, nodeById]);
+  }, [needsAttentionTasks, activeTasks, failedTasks, nodeById, t]);
+
+  // Keep a live reference to the top-to-bottom open task order currently rendered in the sidebar
+  // so archiving/deleting the active task smoothly advances to its visual neighbor.
+  orderedVisibleOpenTaskIdsRef.current = useMemo(() => {
+    if (effectiveGroupBy === "repo") {
+      return [
+        ...repoGroupedView.attention.map((item) => item.id),
+        ...repoGroupedView.buckets.flatMap((bucket) => bucket.tasks.map((item) => item.id)),
+      ];
+    }
+    if (effectiveGroupBy === "machine") {
+      return [
+        ...machineGroupedView.attention.map((item) => item.id),
+        ...machineGroupedView.buckets.flatMap((bucket) => bucket.tasks.map((item) => item.id)),
+      ];
+    }
+    return [
+      ...needsAttentionTasks.map((item) => item.id),
+      ...runningTasks.map((item) => item.id),
+      ...idleTasks.map((item) => item.id),
+      ...failedTasks.map((item) => item.id),
+    ];
+  }, [
+    effectiveGroupBy,
+    repoGroupedView,
+    machineGroupedView,
+    needsAttentionTasks,
+    runningTasks,
+    idleTasks,
+    failedTasks,
+  ]);
 
   const activeScopeChipLabel = useMemo(() => {
-    if (scopeFilter.kind === "repoless") return "Repo-less";
+    if (scopeFilter.kind === "repoless") return t("tasks.sidebar.filter.repoless");
     if (scopeFilter.kind === "repo") return scopeFilter.slug;
     return null;
-  }, [scopeFilter]);
+  }, [scopeFilter, t]);
 
   const activeMachineNode = useMemo(
     () => (machineFilterId ? (nodeById.get(machineFilterId) ?? null) : null),
@@ -1465,14 +1676,18 @@ export function App() {
     }
   }
 
-  function openTerminalInScope(cwdScope: string, title?: string) {
+  function openTerminalInScope(cwdScope: string, title?: string, nodeId?: string) {
     if (!selectedTask) return;
     const estCols = isCompactViewport
       ? Math.max(24, Math.floor((viewport.width - 20) / 6.95))
       : 100;
-    void createTaskTerminal(selectedTask.id, { cwdScope, title, cols: estCols, rows: 24 }).catch(
-      () => {},
-    );
+    void createTaskTerminal(selectedTask.id, {
+      cwdScope,
+      title,
+      nodeId,
+      cols: estCols,
+      rows: 24,
+    }).catch(() => {});
     if (effectiveTerminalDock === "bottom") {
       if (isCompactViewport) closeInspector();
       setBottomTerminalOpen(true);
@@ -1506,6 +1721,16 @@ export function App() {
     const primary = nextAttentionSummary?.primaryKind;
     return primary ? TASK_ATTENTION_META[primary] : null;
   }, [nextAttentionSummary]);
+  const nextAttentionLabels = useMemo(() => {
+    const primary = nextAttentionSummary?.primaryKind;
+    return primary
+      ? getLocalizedAttentionLabels(primary, t, nextAttentionSummary?.primaryReason?.count ?? 1)
+      : null;
+  }, [nextAttentionSummary, t]);
+  const nextAttentionWhyNow = useMemo(
+    () => formatLocalizedAttentionWhyNow(nextAttentionSummary?.primaryReason, tDynamic),
+    [nextAttentionSummary, tDynamic],
+  );
   const isTriageActive = triageOpen && !isSettingsView && !draftMode;
   const showAttentionBar =
     !isTriageActive &&
@@ -1590,12 +1815,12 @@ export function App() {
     }
     const label =
       connection === "reconnecting"
-        ? `Reconnecting to ${BRAND.name}…`
+        ? t("tasks.banners.boot.reconnecting")
         : connection === "connecting"
-          ? `Connecting to ${BRAND.name}…`
-          : "Loading workspace…";
+          ? t("tasks.banners.boot.connecting")
+          : t("tasks.banners.boot.loadingWorkspace");
     updateBootSplashLabel(label);
-  }, [bootSplashReady, connection]);
+  }, [bootSplashReady, connection, t]);
 
   if (uiKitOpen) {
     return (
@@ -1621,7 +1846,9 @@ export function App() {
   const activeMenuTask = taskContextMenu
     ? (tasks.find((t) => t.id === taskContextMenu.taskId) ?? null)
     : null;
-  const activeMenuDisplay = activeMenuTask ? deriveSidebarTaskDisplay(activeMenuTask) : null;
+  const activeMenuDisplay = activeMenuTask
+    ? deriveSidebarTaskDisplay(activeMenuTask, { t, tDynamic })
+    : null;
   const activeMenuIsArchived =
     activeMenuTask !== null &&
     (activeMenuTask.status === "completed" || activeMenuTask.status === "killed");
@@ -1690,7 +1917,7 @@ export function App() {
           type="button"
           className={layout.attentionGroupBtn}
           data-active={isTriageActive ? "true" : "false"}
-          title="Open focused triage view for tasks needing attention (I)"
+          title={t("tasks.sidebar.attention.openTriageTitle")}
           onClick={openTriageView}
         >
           <span className={ui.row} style={{ gap: 7, flexWrap: "nowrap", minWidth: 0 }}>
@@ -1703,11 +1930,13 @@ export function App() {
                 flexShrink: 0,
               }}
             />
-            <span>Needs attention</span>
+            <span>{t("tasks.sidebar.attention.heading")}</span>
           </span>
           <span className={layout.attentionGroupMeta}>
             <span className={layout.attentionGroupCue}>
-              {isTriageActive ? "Viewing" : "Triage"}
+              {isTriageActive
+                ? t("tasks.sidebar.attention.viewing")
+                : t("tasks.sidebar.attention.triage")}
             </span>
             <span className={layout.groupCount} data-alert="true">
               {attentionList.length}
@@ -1725,8 +1954,8 @@ export function App() {
         )}
         {blockedRows.length > 0 && resultRows.length > 0 && (
           <div className={layout.attentionSubsplit}>
-            <span>Results ready</span>
-            <span>no badge</span>
+            <span>{t("tasks.sidebar.attention.resultsReady")}</span>
+            <span>{t("tasks.sidebar.attention.noBadge")}</span>
           </div>
         )}
         {resultRows.map((t) =>
@@ -1747,21 +1976,21 @@ export function App() {
           <span className={layout.brandName}>{BRAND.name}</span>
         </div>
         <div className={layout.brandActions}>
-          <Tooltip content="Command palette" shortcut="⌘K">
+          <Tooltip content={t("tasks.sidebar.commandPalette")} shortcut="⌘K">
             <button
               type="button"
               className={layout.commandKeyBtn}
-              aria-label="Open command palette"
+              aria-label={t("tasks.sidebar.openCommandPalette")}
               onClick={() => setPaletteOpen(true)}
             >
               ⌘K
             </button>
           </Tooltip>
-          <Tooltip content="Hide sidebar" shortcut="⌘B">
+          <Tooltip content={t("tasks.sidebar.hideSidebar")} shortcut="⌘B">
             <button
               type="button"
               className={layout.sidebarToggleBtn}
-              aria-label="Hide sidebar"
+              aria-label={t("tasks.sidebar.hideSidebar")}
               onClick={toggleSidebar}
             >
               <PanelLeftClose size={14} />
@@ -1779,27 +2008,27 @@ export function App() {
             data-active={!isSettingsView && draftMode ? "true" : "false"}
             title={
               scopeFilter.kind === "repo" && activeMachineNode
-                ? `New task in ${scopeFilter.slug} on ${activeMachineNode.name} (⌘N)`
+                ? `${t("tasks.sidebar.newTaskInRepoOnMachine", { repo: scopeFilter.slug, machine: activeMachineNode.name })} (⌘N)`
                 : scopeFilter.kind === "repo"
-                  ? `New task in ${scopeFilter.slug} (⌘N)`
+                  ? `${t("tasks.sidebar.newTaskInRepo", { repo: scopeFilter.slug })} (⌘N)`
                   : activeMachineNode
-                    ? `New task on ${activeMachineNode.name} (⌘N)`
-                    : "New task (⌘N)"
+                    ? `${t("tasks.sidebar.newTaskOnMachine", { machine: activeMachineNode.name })} (⌘N)`
+                    : `${t("tasks.sidebar.newTask")} (⌘N)`
             }
             onClick={handleNewTaskClick}
           >
             <span className={layout.newTaskLabel}>
               <SquarePen size={13.5} className={layout.newTaskIcon} />
-              <span>New task</span>
+              <span>{t("tasks.sidebar.newTask")}</span>
             </span>
             <span className={layout.newTaskShortcut}>⌘N</span>
           </button>
 
-          <Tooltip content="Add repository">
+          <Tooltip content={t("tasks.sidebar.addRepo")}>
             <button
               type="button"
               className={layout.addRepoIconBtn}
-              aria-label="Add repository"
+              aria-label={t("tasks.sidebar.addRepo")}
               onClick={() => setAddRepoOpen(true)}
             >
               <FolderPlus size={14.5} />
@@ -1812,8 +2041,8 @@ export function App() {
           <input
             type="text"
             className={layout.railSearchInput}
-            placeholder="Filter tasks…"
-            aria-label="Filter tasks"
+            placeholder={t("tasks.sidebar.filterPlaceholder")}
+            aria-label={t("tasks.sidebar.filterPlaceholder")}
             value={taskSearch}
             onChange={(e) => setTaskSearch(e.target.value)}
           />
@@ -1821,7 +2050,7 @@ export function App() {
             <button
               type="button"
               className={layout.railSearchClear}
-              aria-label="Clear search"
+              aria-label={t("tasks.sidebar.clearSearch")}
               onClick={() => setTaskSearch("")}
             >
               <X size={11} />
@@ -1836,8 +2065,8 @@ export function App() {
                   ? "true"
                   : "false"
               }
-              title="Filter & group tasks"
-              aria-label="Filter and group tasks"
+              title={t("tasks.sidebar.filterAndGroup")}
+              aria-label={t("tasks.sidebar.filterAndGroup")}
             >
               <ListFilter size={12.5} />
               {(scopeFilter.kind !== "all" || machineFilterId !== null) && (
@@ -1845,14 +2074,16 @@ export function App() {
               )}
             </AdaptiveOverlay.Trigger>
             <AdaptiveOverlay.Content
-              title="Filter & group tasks"
+              title={t("tasks.sidebar.filterAndGroup")}
               side="bottom"
               align="end"
               sideOffset={6}
               className={layout.filterPopup}
             >
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span className={layout.filterSectionLabel}>Group by</span>
+                <span className={layout.filterSectionLabel}>
+                  {t("tasks.sidebar.groupBy.label")}
+                </span>
                 <div className={layout.segmentedGroup} data-cols={hasMultipleMachines ? "3" : "2"}>
                   <button
                     type="button"
@@ -1860,7 +2091,7 @@ export function App() {
                     data-active={effectiveGroupBy === "status" ? "true" : "false"}
                     onClick={() => setUiPreferences({ sidebarGroupBy: "status" })}
                   >
-                    Status
+                    {t("tasks.sidebar.groupBy.status")}
                   </button>
                   <button
                     type="button"
@@ -1868,7 +2099,9 @@ export function App() {
                     data-active={effectiveGroupBy === "repo" ? "true" : "false"}
                     onClick={() => setUiPreferences({ sidebarGroupBy: "repo" })}
                   >
-                    {hasMultipleMachines ? "Repo" : "Repository"}
+                    {hasMultipleMachines
+                      ? t("tasks.sidebar.groupBy.repoShort")
+                      : t("tasks.sidebar.groupBy.repo")}
                   </button>
                   {hasMultipleMachines && (
                     <button
@@ -1877,7 +2110,7 @@ export function App() {
                       data-active={effectiveGroupBy === "machine" ? "true" : "false"}
                       onClick={() => setUiPreferences({ sidebarGroupBy: "machine" })}
                     >
-                      Machine
+                      {t("tasks.sidebar.groupBy.machine")}
                     </button>
                   )}
                 </div>
@@ -1893,7 +2126,9 @@ export function App() {
                     gap: 4,
                   }}
                 >
-                  <span className={layout.filterSectionLabel}>Machine</span>
+                  <span className={layout.filterSectionLabel}>
+                    {t("tasks.sidebar.machineLabel")}
+                  </span>
                   <div className={layout.filterScopeScroll} style={{ maxHeight: 136 }}>
                     <button
                       type="button"
@@ -1905,7 +2140,7 @@ export function App() {
                         {machineFilterId === null && (
                           <Check size={12} color="var(--accent-interactive)" />
                         )}
-                        <span>All machines</span>
+                        <span>{t("tasks.sidebar.allMachines")}</span>
                       </span>
                       <span className={ui.countPill}>{openTasksAll.length}</span>
                     </button>
@@ -1946,7 +2181,9 @@ export function App() {
                   gap: 4,
                 }}
               >
-                <span className={layout.filterSectionLabel}>Workspace</span>
+                <span className={layout.filterSectionLabel}>
+                  {t("tasks.sidebar.filter.workspace")}
+                </span>
                 <div className={layout.filterScopeScroll}>
                   <button
                     type="button"
@@ -1961,7 +2198,7 @@ export function App() {
                       {scopeFilter.kind === "all" && (
                         <Check size={12} color="var(--accent-interactive)" />
                       )}
-                      <span>All workspaces</span>
+                      <span>{t("tasks.sidebar.filter.allWorkspaces")}</span>
                     </span>
                     <span className={ui.countPill}>{openTasksAll.length}</span>
                   </button>
@@ -1979,7 +2216,7 @@ export function App() {
                       {scopeFilter.kind === "repoless" && (
                         <Check size={12} color="var(--accent-interactive)" />
                       )}
-                      <span>Repo-less</span>
+                      <span>{t("tasks.sidebar.filter.repoless")}</span>
                     </span>
                     <span className={ui.countPill}>{repolessOpenCount}</span>
                   </button>
@@ -1987,7 +2224,7 @@ export function App() {
                   {repos.length > 0 && (
                     <>
                       <span className={layout.filterSectionLabel} style={{ marginTop: 6 }}>
-                        Repositories
+                        {t("tasks.sidebar.filter.repositories")}
                       </span>
                       {repos.map((r) => {
                         const active = scopeFilter.kind === "repo" && scopeFilter.slug === r.slug;
@@ -2036,7 +2273,9 @@ export function App() {
                 <button
                   type="button"
                   className={layout.activeFilterClear}
-                  aria-label={`Clear ${activeMachineNode.name} filter`}
+                  aria-label={t("tasks.sidebar.filter.clearMachineAria", {
+                    machine: activeMachineNode.name,
+                  })}
                   onClick={() => setMachineFilterId(null)}
                 >
                   <X size={11} />
@@ -2057,7 +2296,7 @@ export function App() {
                 <button
                   type="button"
                   className={layout.activeFilterClear}
-                  aria-label="Clear scope filter"
+                  aria-label={t("tasks.sidebar.filter.clearScopeAria")}
                   onClick={() => setScopeFilter({ kind: "all" })}
                 >
                   <X size={11} />
@@ -2091,8 +2330,8 @@ export function App() {
           <div className={layout.emptyFilterState}>
             <span>
               {activeMachineNode && !normalizedSearch && scopeFilter.kind === "all"
-                ? `No tasks on ${activeMachineNode.name} yet.`
-                : "No matching tasks"}
+                ? t("tasks.sidebar.filter.noTasksOnMachine", { machine: activeMachineNode.name })
+                : t("tasks.sidebar.filter.noMatchingTasks")}
             </span>
             <div className={ui.row} style={{ gap: 6, justifyContent: "center" }}>
               {activeMachineNode && (
@@ -2102,7 +2341,7 @@ export function App() {
                   style={{ padding: "4px 8px", fontSize: 11.5 }}
                   onClick={handleNewTaskClick}
                 >
-                  New task on {activeMachineNode.name}
+                  {t("tasks.sidebar.newTaskOnMachine", { machine: activeMachineNode.name })}
                 </button>
               )}
               <button
@@ -2115,7 +2354,7 @@ export function App() {
                   setMachineFilterId(null);
                 }}
               >
-                Clear filters
+                {t("tasks.sidebar.filter.clearFilters")}
               </button>
             </div>
           </div>
@@ -2129,7 +2368,7 @@ export function App() {
 
             {machineGroupedView.buckets.length === 0 &&
             machineGroupedView.attention.length === 0 ? (
-              <div className={layout.emptyGroupNote}>No active tasks</div>
+              <div className={layout.emptyGroupNote}>{t("tasks.sidebar.noActiveTasks")}</div>
             ) : (
               machineGroupedView.buckets.map((bucket) => {
                 const collapsed = Boolean(collapsedMachineGroups[bucket.key]);
@@ -2176,8 +2415,10 @@ export function App() {
                         <button
                           type="button"
                           className={layout.repoGroupNewBtn}
-                          title={`New task on ${bucket.label}`}
-                          aria-label={`New task on ${bucket.label}`}
+                          title={t("tasks.sidebar.newTaskOnMachine", { machine: bucket.label })}
+                          aria-label={t("tasks.sidebar.newTaskOnMachine", {
+                            machine: bucket.label,
+                          })}
                           onClick={() => {
                             if (isCompactViewport) setMobileDrawerOpen(false);
                             openNewTaskDraft({
@@ -2202,7 +2443,7 @@ export function App() {
             {renderAttentionSection(repoGroupedView.attention, getRowMachineName)}
 
             {repoGroupedView.buckets.length === 0 && repoGroupedView.attention.length === 0 ? (
-              <div className={layout.emptyGroupNote}>No active tasks</div>
+              <div className={layout.emptyGroupNote}>{t("tasks.sidebar.noActiveTasks")}</div>
             ) : (
               repoGroupedView.buckets.map((bucket) => {
                 const collapsed = Boolean(collapsedRepoGroups[bucket.key]);
@@ -2246,8 +2487,8 @@ export function App() {
                         <button
                           type="button"
                           className={layout.repoGroupNewBtn}
-                          title={`New task in ${bucket.repoSlug}`}
-                          aria-label={`New task in ${bucket.repoSlug}`}
+                          title={t("tasks.sidebar.newTaskInRepo", { repo: bucket.repoSlug })}
+                          aria-label={t("tasks.sidebar.newTaskInRepo", { repo: bucket.repoSlug })}
                           onClick={() => {
                             if (bucket.repoSlug) {
                               if (isCompactViewport) setMobileDrawerOpen(false);
@@ -2285,13 +2526,13 @@ export function App() {
             {runningTasks.length > 0 && (
               <div className={layout.groupSection}>
                 <div className={layout.groupHeader}>
-                  <span>Running</span>
+                  <span>{t("tasks.sidebar.running")}</span>
                   <span className={layout.groupCount}>{runningTasks.length}</span>
                 </div>
-                {runningTasks.map((t) =>
-                  renderSidebarTaskRow(t, {
+                {runningTasks.map((task) =>
+                  renderSidebarTaskRow(task, {
                     showWorkingLabel: false,
-                    machineName: getRowMachineName(t),
+                    machineName: getRowMachineName(task),
                   }),
                 )}
               </div>
@@ -2303,16 +2544,16 @@ export function App() {
                 failedTasks.length === 0)) && (
               <div className={layout.groupSection}>
                 <div className={layout.groupHeader}>
-                  <span>Idle</span>
+                  <span>{t("tasks.sidebar.idle")}</span>
                   <span className={layout.groupCount}>{idleTasks.length}</span>
                 </div>
                 {idleTasks.length === 0 ? (
-                  <div className={layout.emptyGroupNote}>No open tasks</div>
+                  <div className={layout.emptyGroupNote}>{t("tasks.sidebar.noOpenTasks")}</div>
                 ) : (
-                  idleTasks.map((t) =>
-                    renderSidebarTaskRow(t, {
+                  idleTasks.map((task) =>
+                    renderSidebarTaskRow(task, {
                       showWorkingLabel: false,
-                      machineName: getRowMachineName(t),
+                      machineName: getRowMachineName(task),
                     }),
                   )
                 )}
@@ -2322,14 +2563,14 @@ export function App() {
             {failedTasks.length > 0 && (
               <div className={layout.groupSection}>
                 <div className={layout.groupHeader}>
-                  <span style={{ color: "var(--status-failed)" }}>Failed</span>
+                  <span style={{ color: "var(--status-failed)" }}>{t("tasks.sidebar.failed")}</span>
                   <span className={layout.groupCount}>{failedTasks.length}</span>
                 </div>
-                {failedTasks.map((t) =>
-                  renderSidebarTaskRow(t, {
+                {failedTasks.map((task) =>
+                  renderSidebarTaskRow(task, {
                     showWorkingLabel: false,
                     showFailedLabel: false,
-                    machineName: getRowMachineName(t),
+                    machineName: getRowMachineName(task),
                   }),
                 )}
               </div>
@@ -2350,16 +2591,16 @@ export function App() {
                   className={layout.groupChevron}
                   data-open={effectiveArchiveOpen}
                 />
-                <span>Archive</span>
+                <span>{t("tasks.sidebar.archive")}</span>
               </span>
               <span className={layout.groupCount}>{archivedTasks.length}</span>
             </button>
             {effectiveArchiveOpen && (
               <>
-                {visibleArchivedTasks.map((t) =>
-                  renderSidebarTaskRow(t, {
+                {visibleArchivedTasks.map((task) =>
+                  renderSidebarTaskRow(task, {
                     showWorkingLabel: false,
-                    machineName: getRowMachineName(t),
+                    machineName: getRowMachineName(task),
                   }),
                 )}
                 {remainingArchivedCount > 0 && (
@@ -2368,7 +2609,7 @@ export function App() {
                     className={layout.showMoreBtn}
                     onClick={() => setArchiveLimit((prev) => prev + ARCHIVE_PAGE_SIZE)}
                   >
-                    Show more ({remainingArchivedCount} remaining)
+                    {t("tasks.sidebar.showMoreRemaining", { count: remainingArchivedCount })}
                   </button>
                 )}
               </>
@@ -2388,8 +2629,10 @@ export function App() {
           }}
         >
           <MessagesSquare size={16} />
-          Bot conversations
-          {botPending > 0 && <span title={`${botPending} pending requests`}>{botPending}</span>}
+          {t("fleet.bots.conversations")}
+          {botPending > 0 && (
+            <span title={t("fleet.bots.pending", { count: botPending })}>{botPending}</span>
+          )}
         </button>
       )}
 
@@ -2405,7 +2648,7 @@ export function App() {
           }}
         >
           <Link2 size={16} />
-          Connection requests
+          {t("fleet.bots.requests")}
           <span>{requests.length}</span>
         </button>
       )}
@@ -2424,12 +2667,14 @@ export function App() {
         <button
           type="button"
           className={layout.meshPill}
-          title="Connected machines"
+          title={t("tasks.sidebar.connectedMachines")}
           onClick={() => openSettingsAndCloseDrawer("nodes")}
         >
           <span className={layout.connDot} data-state={connection} />
           <span className={layout.meshPillLabel}>
-            {bootstrapped ? `${onlineNodeCount} online` : "Connecting"}
+            {bootstrapped
+              ? t("tasks.sidebar.onlineCount", { count: onlineNodeCount })
+              : t("tasks.sidebar.connecting")}
           </span>
         </button>
 
@@ -2440,16 +2685,18 @@ export function App() {
             data-active={isSettingsView && !inInbox}
             title={
               systemUpdate?.updateAvailable && systemUpdate.latestVersion
-                ? `Update available (v${systemUpdate.latestVersion})`
-                : "Settings"
+                ? t("tasks.sidebar.settingsUpdateAvailable", {
+                    version: systemUpdate.latestVersion,
+                  })
+                : t("tasks.sidebar.settings")
             }
-            aria-label="Settings"
+            aria-label={t("tasks.sidebar.settings")}
             onClick={() =>
               openSettingsAndCloseDrawer(systemUpdate?.updateAvailable ? "system" : "providers")
             }
           >
             <Settings size={13.5} />
-            <span className={layout.footerSettingsLabel}>Settings</span>
+            <span className={layout.footerSettingsLabel}>{t("tasks.sidebar.settings")}</span>
             {bootstrapped && (configuredProviderCount === 0 || systemUpdate?.updateAvailable) && (
               <span className={layout.footerAlertDot} aria-hidden="true" />
             )}
@@ -2502,7 +2749,7 @@ export function App() {
                   setSidebarActionError(null);
                 }}
               >
-                Dismiss
+                {t("common.actions.dismiss")}
               </button>
             </span>
           </m.div>
@@ -2522,9 +2769,9 @@ export function App() {
                 aria-hidden="true"
               />
               <span className={layout.bannerCopy}>
-                <strong>Proxy session expired</strong>
+                <strong>{t("tasks.banners.proxyAuth.title")}</strong>
                 <span style={{ color: "var(--text-secondary)" }}>
-                  Sign in again to resume syncing — your current task and draft are preserved.
+                  {t("tasks.banners.proxyAuth.body")}
                 </span>
               </span>
             </span>
@@ -2536,7 +2783,9 @@ export function App() {
                 disabled={reauthenticatingProxy}
                 onClick={() => void reauthenticateProxySession()}
               >
-                {reauthenticatingProxy ? "Signing in…" : "Sign in to resume"}
+                {reauthenticatingProxy
+                  ? t("tasks.banners.proxyAuth.signingIn")
+                  : t("tasks.banners.proxyAuth.signIn")}
               </button>
             </span>
           </m.div>
@@ -2556,10 +2805,13 @@ export function App() {
                 aria-hidden="true"
               />
               <span className={layout.bannerCopy}>
-                <strong>Hub migrated</strong>
+                <strong>{t("tasks.banners.hubMigrated.title")}</strong>
                 <span style={{ color: "var(--text-secondary)" }}>
-                  Moved to <span className="mono">{hubMigrated.migratedToUrl}</span> — this Hub is
-                  read-only to prevent split-brain.
+                  {rich(
+                    "tasks.banners.hubMigrated.body",
+                    { url: hubMigrated.migratedToUrl },
+                    { mono: (children) => <span className="mono">{children}</span> },
+                  )}
                 </span>
               </span>
             </span>
@@ -2570,14 +2822,14 @@ export function App() {
                 style={{ padding: "4px 9px", fontSize: 12 }}
                 onClick={() => openSettingsAndCloseDrawer("backup")}
               >
-                Manage
+                {t("tasks.banners.hubMigrated.manage")}
               </button>
               <a
                 href={hubMigrated.migratedToUrl}
                 className={`${ui.btn} ${ui.btnPrimary}`}
                 style={{ padding: "4px 10px", fontSize: 12, textDecoration: "none" }}
               >
-                <ExternalLink size={12} /> Open new Hub
+                <ExternalLink size={12} /> {t("tasks.banners.hubMigrated.openNewHub")}
               </a>
             </span>
           </m.div>
@@ -2597,18 +2849,24 @@ export function App() {
                 <strong>
                   {reloadUiState === "reloading"
                     ? serverVersion
-                      ? `Switching to v${serverVersion}…`
-                      : `Updating ${BRAND.name}…`
+                      ? t("tasks.banners.staleUi.titleReloadingVersion", {
+                          version: serverVersion,
+                        })
+                      : t("tasks.banners.staleUi.titleReloadingGeneric")
                     : reloadUiState === "stalled"
-                      ? "Still waiting for server"
-                      : `${BRAND.name} updated${serverVersion ? ` to v${serverVersion}` : ""}`}
+                      ? t("tasks.banners.staleUi.titleStalled")
+                      : serverVersion
+                        ? t("tasks.banners.staleUi.titleUpdatedVersion", {
+                            version: serverVersion,
+                          })
+                        : t("tasks.banners.staleUi.titleUpdatedGeneric")}
                 </strong>
                 <span style={{ color: "var(--text-secondary)" }}>
                   {reloadUiState === "reloading"
-                    ? "Loading latest interface…"
+                    ? t("tasks.banners.staleUi.bodyReloading")
                     : reloadUiState === "stalled"
-                      ? "Check connection or retry."
-                      : "Reload to switch to the latest interface."}
+                      ? t("tasks.banners.staleUi.bodyStalled")
+                      : t("tasks.banners.staleUi.bodyDefault")}
                 </span>
               </span>
             </span>
@@ -2625,10 +2883,10 @@ export function App() {
                   className={reloadUiState === "reloading" ? layout.spinIcon : undefined}
                 />
                 {reloadUiState === "reloading"
-                  ? "Reloading…"
+                  ? t("tasks.banners.staleUi.reloading")
                   : reloadUiState === "stalled"
-                    ? "Retry"
-                    : "Reload"}
+                    ? t("common.actions.retry")
+                    : t("common.actions.reload")}
               </button>
             </span>
             <div className={layout.reloadProgressTrack} aria-hidden="true">
@@ -2637,7 +2895,7 @@ export function App() {
           </m.div>
         )}
 
-        {showAttentionBar && nextAttentionTask && nextAttentionMeta && (
+        {showAttentionBar && nextAttentionTask && nextAttentionMeta && nextAttentionLabels && (
           <m.div
             key="banner-task-attention"
             className={layout.attentionBar}
@@ -2651,12 +2909,10 @@ export function App() {
                 aria-hidden="true"
               />
               <span className={layout.bannerCopy}>
-                <strong>{nextAttentionMeta.shortLabel}</strong>
+                <strong>{nextAttentionLabels.shortLabel}</strong>
                 <span>{nextAttentionTask.title}</span>
-                {nextAttentionSummary?.primaryReason?.whyNow && (
-                  <span style={{ color: "var(--text-secondary)" }}>
-                    — {nextAttentionSummary.primaryReason.whyNow}
-                  </span>
+                {nextAttentionWhyNow && (
+                  <span style={{ color: "var(--text-secondary)" }}>— {nextAttentionWhyNow}</span>
                 )}
               </span>
             </span>
@@ -2668,7 +2924,9 @@ export function App() {
                   style={{ padding: "4px 9px", fontSize: 12 }}
                   onClick={openTriageView}
                 >
-                  All ({allNeedsAttentionTasks.length})
+                  {t("tasks.banners.attention.allCount", {
+                    count: allNeedsAttentionTasks.length,
+                  })}
                 </button>
               )}
               <button
@@ -2683,7 +2941,7 @@ export function App() {
                   )
                 }
               >
-                {nextAttentionMeta.reviewActionLabel}
+                {nextAttentionLabels.reviewActionLabel}
               </button>
             </span>
           </m.div>
@@ -2752,9 +3010,10 @@ export function App() {
             })
           }
         >
-          <ArrowLeft size={14} /> Bot conversations
+          <ArrowLeft size={14} /> {t("fleet.bots.conversations")}
           <span>
-            {stageTask.botOrigin.botLabel} / {stageTask.botOrigin.chatName || "Historical chat"}
+            {stageTask.botOrigin.botLabel} /{" "}
+            {stageTask.botOrigin.chatName || t("fleet.bots.historicalChat")}
           </span>
         </button>
       )}
@@ -2771,9 +3030,11 @@ export function App() {
         onToggleTerminal={toggleTerminal}
         onOpenInspectorTool={openInspectorTool}
         onOpenPreview={openPreviewInInspector}
-        onTaskClosed={() => {
-          setInspectorOpen(false);
-          setBottomTerminalOpen(false);
+        onTaskClosed={(closedInfo) => {
+          navigateAfterTaskRemoved(closedInfo.taskId);
+          if (closedInfo.action === "archived") {
+            showArchivedToastWithUndo({ id: closedInfo.taskId, title: closedInfo.title });
+          }
         }}
         mountOpen={mountOpen}
         setMountOpen={setMountOpen}
@@ -2871,13 +3132,17 @@ export function App() {
           if (!open) setTaskContextMenu(null);
         }}
         anchorPoint={taskContextMenu ? { x: taskContextMenu.x, y: taskContextMenu.y } : null}
-        ariaLabel={activeMenuTask ? `Actions for ${activeMenuTask.title}` : "Task actions"}
+        ariaLabel={
+          activeMenuTask
+            ? t("tasks.sidebar.actions.forTaskAria", { title: activeMenuTask.title })
+            : t("tasks.sidebar.actions.menuAria")
+        }
         items={
           activeMenuTask
             ? ([
                 {
                   id: "rename",
-                  label: "Rename",
+                  label: t("tasks.sidebar.actions.rename"),
                   icon: <Pencil size={13} />,
                   onSelect: () => {
                     setTaskContextMenu(null);
@@ -2886,7 +3151,7 @@ export function App() {
                 },
                 {
                   id: "copy-link",
-                  label: "Copy task link",
+                  label: t("tasks.sidebar.actions.copyLink"),
                   icon: <Link2 size={13} />,
                   onSelect: () => handleSidebarCopyLink(activeMenuTask),
                 },
@@ -2894,7 +3159,7 @@ export function App() {
                   ? [
                       {
                         id: "stop",
-                        label: "Stop active run",
+                        label: t("tasks.sidebar.actions.stopActiveRun"),
                         icon: <Square size={11} fill="currentColor" />,
                         disabled: busyTaskIds.has(activeMenuTask.id),
                         onSelect: () => void handleSidebarStopTask(activeMenuTask),
@@ -2904,14 +3169,14 @@ export function App() {
                 activeMenuIsArchived
                   ? {
                       id: "reopen",
-                      label: "Reopen task",
+                      label: t("tasks.sidebar.actions.reopenTask"),
                       icon: <RotateCcw size={13} />,
                       disabled: busyTaskIds.has(activeMenuTask.id),
                       onSelect: () => void handleSidebarReopenTask(activeMenuTask),
                     }
                   : {
                       id: "archive",
-                      label: "Archive task",
+                      label: t("tasks.sidebar.actions.archiveTask"),
                       icon: <Archive size={13} />,
                       disabled: busyTaskIds.has(activeMenuTask.id),
                       onSelect: () => void handleSidebarArchiveTask(activeMenuTask, false),
@@ -2919,7 +3184,7 @@ export function App() {
                 { type: "separator", id: "danger-sep" },
                 {
                   id: "delete",
-                  label: "Delete task",
+                  label: t("tasks.sidebar.actions.deleteTask"),
                   icon: <Trash2 size={13} />,
                   tone: "danger",
                   disabled: busyTaskIds.has(activeMenuTask.id),
@@ -2939,12 +3204,12 @@ export function App() {
         onOpenChange={(open) => {
           if (!open) setPendingForceArchive(null);
         }}
-        title="Uncommitted changes"
+        title={t("tasks.sidebar.forceArchive.title")}
         description={pendingForceArchive?.message}
         tone="danger"
-        confirmLabel="Archive anyway"
+        confirmLabel={t("tasks.sidebar.forceArchive.confirmLabel")}
         busy={sidebarForceArchiving}
-        busyLabel="Archiving…"
+        busyLabel={t("tasks.sidebar.forceArchive.busyLabel")}
         onConfirm={() => {
           if (pendingForceArchive) {
             void handleSidebarArchiveTask(pendingForceArchive.task, true);
@@ -2961,7 +3226,7 @@ export function App() {
                 selectTaskAndCloseDrawer(targetId);
               }}
             >
-              Open task
+              {t("tasks.sidebar.forceArchive.openTask")}
             </Button>
           ) : null
         }
@@ -2975,20 +3240,21 @@ export function App() {
             setSidebarDeleteError(null);
           }
         }}
-        title="Delete task permanently?"
+        title={t("tasks.sidebar.deleteDialog.title")}
         description={
-          pendingSidebarDeleteTask ? (
-            <>
-              This permanently deletes <strong>{pendingSidebarDeleteTask.title}</strong>, its
-              conversation history, temporary worktrees, and task branches. This cannot be undone.
-            </>
-          ) : null
+          pendingSidebarDeleteTask
+            ? rich(
+                "tasks.sidebar.deleteDialog.description",
+                { title: pendingSidebarDeleteTask.title },
+                { strong: (children) => <strong>{children}</strong> },
+              )
+            : null
         }
         error={sidebarDeleteError}
         tone="danger"
-        confirmLabel="Delete permanently"
+        confirmLabel={t("tasks.sidebar.deleteDialog.confirmLabel")}
         busy={sidebarDeleting}
-        busyLabel="Deleting…"
+        busyLabel={t("tasks.sidebar.deleteDialog.busyLabel")}
         onConfirm={() => void handleConfirmSidebarDelete()}
       />
     </>

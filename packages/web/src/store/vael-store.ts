@@ -1,4 +1,13 @@
 import {
+  createTranslator,
+  isLocalePreference,
+  type LocalePreference,
+  type MessageCatalog,
+  PSEUDO_LOCALE,
+  type RuntimeLocale,
+} from "@vael/i18n";
+import { getCachedWebLocaleCatalog, loadWebLocaleCatalog, webEnMessages } from "@vael/i18n/web";
+import {
   type AgentCatalogEntry,
   type AgentProbeResult,
   type AgentProfile,
@@ -7,21 +16,27 @@ import {
   type BotConnectionRequest,
   BotConnectionRequestsSchema,
   BRAND,
+  type ClientSyncDelta,
+  type ClientSyncMode,
   countAttentionBadge,
   type GlobalSettings,
+  type GlobalSettingsPatch,
   type GlobalSkillRecord,
   type HubMigrationState,
   type NodeRecord,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
   type RelayAuthCallbackResult,
   type RepoEdgeRecord,
   type RepoWithLocations,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
+  type RespondRunElicitationInput,
   type RunRecord,
   type RunStreamMessage,
   type RunTranscript,
   type StartAgentAuthInput,
+  type SyncedUiPreferences,
   type SystemUpdateStatus,
   type TaskDetail,
   type TerminalSessionRecord,
@@ -34,6 +49,7 @@ import {
   getSavedAuthToken,
   isProxyAuthError,
   isUnauthorizedError,
+  setApiErrorTranslator,
   setSavedAuthToken,
   subscribeProxyAuthRequired,
   vaelApi,
@@ -41,14 +57,15 @@ import {
 import { getHostBridge } from "../host/index.js";
 import { type BotInbox, defaultPersonalTask } from "../lib/bot-conversations.js";
 import { deleteComposerDraft } from "../lib/composer-drafts.js";
-import {
-  type ConnectionWakeupReason,
-  decideForegroundAction,
-  shouldResyncAfterPong,
-  subscribeConnectionWakeup,
-  toSocketLifecycleState,
-} from "../lib/connection-lifecycle.js";
+import { shouldResyncAfterPong } from "../lib/connection-lifecycle.js";
 import type { SendShortcutMode } from "../lib/input-device.js";
+import {
+  applyResolvedLocale,
+  loadLocalePreference,
+  readUrlLocaleOverride,
+  resolveBrowserLocale,
+  saveLocalePreference,
+} from "../lib/locale.js";
 import { resolveDefaultOnlineNodeId } from "../lib/machines.js";
 import {
   applyPaletteToDocument,
@@ -61,6 +78,7 @@ import {
   sanitizeStoredInspectorWidth,
   sanitizeStoredSidebarWidth,
 } from "../lib/pane-sizing.js";
+import { getExistingPushSubscription } from "../lib/pwa.js";
 import { normalizeSettingsTab, type SettingsTab } from "../lib/settings-directory.js";
 import {
   applyResolvedTheme,
@@ -72,9 +90,18 @@ import {
   type ThemePreference,
 } from "../lib/theme.js";
 import {
+  arePalettePreferencesEqual,
+  extractSyncedUiPreferencePatch,
+  readExplicitLocalSyncedPreferences,
+  reconcileHubUiPreferences,
+  UI_PREFS_STORAGE_KEY,
+} from "../lib/ui-preferences-sync.js";
+import { ManagedWsTransport } from "../lib/ws-transport.js";
+import {
   appendEventBounded,
   appendOptimisticRun,
   appendOptimisticTask,
+  applyClientSyncDelta,
   applyEventSnapshot,
   applyRunUpdate,
   isDetailEventType,
@@ -86,9 +113,11 @@ import {
   reconcileOptimisticTask,
   removeOptimisticRun,
   removeOptimisticTask,
+  removeTaskElicitation,
   removeTaskPermission,
   replaceRun,
   type TaskDetailCache,
+  upsertTaskElicitation,
   upsertTaskPermission,
 } from "./event-snapshots.js";
 import { LiveRunTracker } from "./live-runs.js";
@@ -126,6 +155,7 @@ export type InspectorPreviewPayload =
       taskId: string;
       filePath: string;
       label: string;
+      nodeId?: string;
       startLine?: number;
       endLine?: number;
     }
@@ -163,7 +193,6 @@ export interface TimelineFocusTarget {
   seq: number;
 }
 
-const UI_PREFS_STORAGE_KEY = "vael.uiPreferences.v1";
 const INSPECTOR_TABS_STORAGE_KEY = "vael.inspectorTabs.v1";
 const LAST_ROUTE_STORAGE_KEY = "vael.lastRoute.v1";
 const VALID_TOOLS = new Set<InspectorToolId>([
@@ -494,8 +523,25 @@ const initialThemePreference = loadThemePreference();
 const initialSystemTheme = getSystemTheme();
 const initialResolvedTheme = resolveTheme(initialThemePreference, initialSystemTheme);
 const initialPalettePreference = loadPalettePreference();
+const initialLocalePreference = loadLocalePreference();
+const initialResolvedLocale = resolveBrowserLocale(initialLocalePreference);
+const initialLocaleMessages: MessageCatalog =
+  getCachedWebLocaleCatalog(initialResolvedLocale) ?? webEnMessages;
+
+function syncActiveStoreTranslator(locale: RuntimeLocale, messages: MessageCatalog): void {
+  const tr = createTranslator({
+    locale,
+    messages,
+    fallbackMessages: webEnMessages,
+    brand: BRAND,
+  });
+  setApiErrorTranslator(tr.tDynamic);
+}
+
+syncActiveStoreTranslator(initialResolvedLocale, initialLocaleMessages);
 applyResolvedTheme(initialResolvedTheme);
 applyPaletteToDocument(initialPalettePreference, initialResolvedTheme);
+applyResolvedLocale(initialResolvedLocale, initialLocaleMessages);
 const initialInspectorState = loadInspectorTabs();
 const initialRoute = loadInitialRoute();
 const INITIAL_RUN_PAGE_SIZE = 20;
@@ -505,7 +551,6 @@ const MAX_STORED_EVENTS_PER_TASK = 2000;
 const HELLO_RPC_ID = 1;
 const SUBSCRIBE_RPC_ID = 2;
 const PING_RPC_ID_START = 1000;
-const WS_PROBE_TIMEOUT_MS = 2_200;
 const RESYNC_COALESCE_COOLDOWN_MS = 500;
 const TASK_TAIL_EVENTS_LIMIT = 500;
 const RUN_EVENTS_PAGE_SIZE = 2000;
@@ -541,9 +586,10 @@ function isLiveRun(run: Pick<RunRecord, "status">): boolean {
   return run.status === "queued" || run.status === "starting" || run.status === "running";
 }
 
-/** Live run transcripts: `/api/runs/:id/live` snapshots plus `vael.runStream` messages. */
+/** Live run transcripts: `/api/runs/:id/live` snapshots/deltas plus `vael.runStream` messages. */
 const liveRuns = new LiveRunTracker({
-  fetchSnapshot: async (runId) => (await vaelApi.getRunLiveSnapshot(runId)).snapshot,
+  fetchSnapshot: async (runId, options) =>
+    (await vaelApi.getRunLiveSnapshot(runId, options)).snapshot,
   publish: (updates) => {
     useVaelStore.setState((s) => {
       const next = { ...s.liveTranscripts };
@@ -604,10 +650,14 @@ interface VaelStoreState {
   hubAuthRequired: boolean;
   bootstrapped: boolean;
   lastSeq: number;
+  syncEpoch: string | null;
   themePreference: ThemePreference;
   systemTheme: ResolvedTheme;
   theme: ResolvedTheme;
   palettePreference: PalettePreference;
+  localePreference: LocalePreference;
+  locale: RuntimeLocale;
+  localeMessages: MessageCatalog;
   nav: NavSection;
   settingsTab: SettingsTab;
   focusedSettingId: string | null;
@@ -626,6 +676,8 @@ interface VaelStoreState {
   timelineFocusTarget: TimelineFocusTarget | null;
 
   settings: GlobalSettings;
+  /** True once authoritative Hub settings have been loaded at least once in this session. */
+  settingsHydrated: boolean;
   systemUpdate: SystemUpdateStatus | null;
   serverVersion: string | null;
   initialWebBuildHash: string | null;
@@ -665,6 +717,10 @@ interface VaelStoreState {
   syncThemePreferenceFromStorage: (preference: ThemePreference) => void;
   setPalettePreference: (preference: PalettePreference) => void;
   syncPalettePreferenceFromStorage: (preference: PalettePreference) => void;
+  setLocalePreference: (preference: LocalePreference) => void;
+  syncLocalePreferenceFromExternal: (preference: LocalePreference) => void;
+  syncSystemLocale: () => void;
+  ensureLocaleCatalogLoaded: () => Promise<void>;
   setUiPreferences: (patch: Partial<UiPreferences>) => void;
   openInspectorTab: (tool: InspectorToolId) => void;
   openPreviewTab: (payload: InspectorPreviewPayload, options?: { pinned?: boolean }) => void;
@@ -765,6 +821,11 @@ interface VaelStoreState {
     requestId: string,
     input: RespondPermissionInput,
   ) => Promise<void>;
+  respondRunElicitation: (
+    runId: string,
+    requestId: string,
+    input: RespondRunElicitationInput,
+  ) => Promise<void>;
   updateRunPermissionMode: (
     runId: string,
     permissionMode: "ask" | "auto_edits" | "full_auto",
@@ -777,7 +838,8 @@ interface VaelStoreState {
   checkSystemUpdate: () => Promise<SystemUpdateStatus | null>;
   refreshAgents: (forceRegistryRefresh?: boolean, nodeId?: string) => Promise<void>;
   refreshProfiles: () => Promise<void>;
-  updateSettings: (patch: Partial<GlobalSettings>) => Promise<GlobalSettings>;
+  refreshSettings: () => Promise<GlobalSettings | null>;
+  updateSettings: (patch: GlobalSettingsPatch) => Promise<GlobalSettings>;
   upsertProfile: (input: UpsertAgentProfileInput) => Promise<AgentProfile>;
   deleteProfile: (profileId: string) => Promise<void>;
   probeAgent: (agentId: string, nodeId?: string) => Promise<AgentProbeResult>;
@@ -807,15 +869,23 @@ interface VaelStoreState {
 }
 
 function maybeNotifyUser(ev: VaelEvent): void {
+  const { locale, localeMessages } = useVaelStore.getState();
+  const tr = createTranslator({
+    locale,
+    messages: localeMessages,
+    fallbackMessages: webEnMessages,
+    brand: BRAND,
+  });
+
   let title: string | null = null;
   let body = "";
 
   if (ev.type === "decision.requested") {
-    title = `${BRAND.name} — Decision Needed`;
-    body = String(ev.payload.title ?? "An agent needs your decision");
+    title = tr.t("push.decisionNeeded.title");
+    body = String(ev.payload.title ?? tr.t("push.decisionNeeded.bodyFallback"));
   } else if (ev.type === "run.failed") {
-    title = `${BRAND.name} — Run Failed`;
-    body = String(ev.payload.error ?? "An agent run encountered an error");
+    title = tr.t("push.runFailed.title");
+    body = String(ev.payload.error ?? tr.t("push.runFailed.bodyFallback"));
   }
   if (!title) return;
 
@@ -830,9 +900,148 @@ function syncAppBadge(tasks: readonly TaskDetail[]): void {
   void getHostBridge().setBadgeCount(countAttentionBadge(tasks));
 }
 
+let pendingHubUiPrefsPatch: SyncedUiPreferences = {};
+let hubUiPrefsSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let hubUiPrefsSyncGeneration = 0;
+let hubUiPrefsBackfillInFlight = false;
+
+function scheduleHubUiPreferencesPush(patch: SyncedUiPreferences, debounceMs = 150): void {
+  if (useVaelStore.getState().hubAuthStatus !== "authenticated") return;
+  pendingHubUiPrefsPatch = { ...pendingHubUiPrefsPatch, ...patch };
+  hubUiPrefsSyncGeneration += 1;
+  const gen = hubUiPrefsSyncGeneration;
+  if (hubUiPrefsSyncTimer) {
+    clearTimeout(hubUiPrefsSyncTimer);
+  }
+  hubUiPrefsSyncTimer = setTimeout(() => {
+    hubUiPrefsSyncTimer = null;
+    const toSend = pendingHubUiPrefsPatch;
+    pendingHubUiPrefsPatch = {};
+    if (Object.keys(toSend).length === 0) return;
+    if (useVaelStore.getState().hubAuthStatus !== "authenticated") return;
+    void vaelApi
+      .updateSettings({ uiPreferences: toSend })
+      .then((res) => {
+        if (hubUiPrefsSyncGeneration === gen) {
+          useVaelStore.setState({ settings: res.settings, settingsHydrated: true });
+        }
+      })
+      .catch(() => {
+        // Offline or auth error: localStorage boot cache keeps the preference active locally.
+      });
+  }, debounceMs);
+}
+
+function applyLocaleFromHub(preference: LocalePreference): void {
+  const current = useVaelStore.getState();
+  if (current.localePreference === preference) return;
+  saveLocalePreference(preference);
+  const resolved = resolveBrowserLocale(preference);
+  const cached = getCachedWebLocaleCatalog(resolved);
+  if (cached) {
+    applyResolvedLocale(resolved, cached);
+    syncActiveStoreTranslator(resolved, cached);
+    useVaelStore.setState({
+      localePreference: preference,
+      locale: resolved,
+      localeMessages: cached,
+    });
+  } else {
+    useVaelStore.setState({ localePreference: preference, locale: resolved });
+    void loadWebLocaleCatalog(resolved).then((messages) => {
+      if (useVaelStore.getState().locale !== resolved) return;
+      applyResolvedLocale(resolved, messages);
+      syncActiveStoreTranslator(resolved, messages);
+      useVaelStore.setState({ localeMessages: messages });
+    });
+  }
+  const host = getHostBridge();
+  if (host.setLocale) {
+    void host.setLocale(preference);
+  }
+  void getExistingPushSubscription().then((sub) => {
+    if (sub?.endpoint) {
+      void vaelApi.updatePushLocale(sub.endpoint, resolved).catch(() => undefined);
+    }
+  });
+}
+
+function applyHubSettings(settings: GlobalSettings): void {
+  useVaelStore.setState({ settings, settingsHydrated: true });
+
+  const pendingKeys = new Set(
+    Object.keys(pendingHubUiPrefsPatch) as Array<keyof SyncedUiPreferences>,
+  );
+  const localExplicit = readExplicitLocalSyncedPreferences();
+  const { toApply, backfillPatch } = reconcileHubUiPreferences(
+    settings.uiPreferences,
+    localExplicit,
+    {
+      hasUrlLocaleOverride: Boolean(readUrlLocaleOverride()),
+      pendingKeys,
+    },
+  );
+
+  const state = useVaelStore.getState();
+
+  if (toApply.theme && toApply.theme !== state.themePreference) {
+    saveThemePreference(toApply.theme);
+    const resolved = resolveTheme(toApply.theme, state.systemTheme);
+    applyResolvedTheme(resolved);
+    applyPaletteToDocument(toApply.palette ?? state.palettePreference, resolved);
+    useVaelStore.setState({ themePreference: toApply.theme, theme: resolved });
+  }
+
+  if (toApply.palette && !arePalettePreferencesEqual(toApply.palette, state.palettePreference)) {
+    savePalettePreference(toApply.palette);
+    applyPaletteToDocument(toApply.palette, useVaelStore.getState().theme);
+    useVaelStore.setState({ palettePreference: toApply.palette });
+  }
+
+  if (toApply.locale) {
+    applyLocaleFromHub(toApply.locale);
+  }
+
+  if (toApply.uiPatch) {
+    const curUi = useVaelStore.getState().uiPreferences;
+    const nextUi: UiPreferences = { ...curUi, ...toApply.uiPatch };
+    const changed =
+      nextUi.sendShortcut !== curUi.sendShortcut ||
+      nextUi.diffDefaultExpand !== curUi.diffDefaultExpand ||
+      nextUi.diffDefaultStyle !== curUi.diffDefaultStyle ||
+      nextUi.sidebarGroupBy !== curUi.sidebarGroupBy ||
+      nextUi.terminalDock !== curUi.terminalDock;
+    if (changed) {
+      saveUiPreferences(nextUi);
+      useVaelStore.setState({ uiPreferences: nextUi });
+    }
+  }
+
+  if (
+    backfillPatch &&
+    !hubUiPrefsBackfillInFlight &&
+    useVaelStore.getState().hubAuthStatus === "authenticated"
+  ) {
+    hubUiPrefsBackfillInFlight = true;
+    void vaelApi
+      .updateSettings({ uiPreferences: backfillPatch })
+      .then((res) => {
+        useVaelStore.setState({ settings: res.settings, settingsHydrated: true });
+      })
+      .catch(() => {
+        // Retry naturally on next settings hydration if offline.
+      })
+      .finally(() => {
+        hubUiPrefsBackfillInFlight = false;
+      });
+  }
+}
+
 type LivePermissionDelta =
-  | { kind: "add"; perm: PendingPermissionRequest; at: number }
-  | { kind: "remove"; requestId: string; taskId?: string; at: number };
+  | { kind: "add_perm"; perm: PendingPermissionRequest; at: number }
+  | { kind: "remove_perm"; requestId: string; taskId?: string; at: number }
+  | { kind: "add_elicit"; elicitation: PendingElicitationRequest; at: number }
+  | { kind: "remove_elicit"; requestId: string; taskId?: string; at: number };
 
 const PERMISSION_DELTA_WINDOW_MS = 30_000;
 const recentPermissionDeltas: LivePermissionDelta[] = [];
@@ -846,17 +1055,27 @@ function recordPermissionDelta(delta: LivePermissionDelta): void {
 }
 
 /**
- * Replays any live WebSocket permission events observed since an HTTP task fetch began so a
- * slower `listTasks` / `getTask` response can never overwrite a fresher transient permission.
+ * Replays any live WebSocket permission/elicitation events observed since an HTTP task fetch began
+ * so a slower `listTasks` / `getTask` response can never overwrite fresher transient requests.
  */
 function replayPermissionDeltasSince(tasks: TaskDetail[], sinceMs: number): TaskDetail[] {
   let next = tasks;
   for (const delta of recentPermissionDeltas) {
     if (delta.at < sinceMs) continue;
-    next =
-      delta.kind === "add"
-        ? upsertTaskPermission(next, delta.perm)
-        : removeTaskPermission(next, delta.requestId, delta.taskId);
+    switch (delta.kind) {
+      case "add_perm":
+        next = upsertTaskPermission(next, delta.perm);
+        break;
+      case "remove_perm":
+        next = removeTaskPermission(next, delta.requestId, delta.taskId);
+        break;
+      case "add_elicit":
+        next = upsertTaskElicitation(next, delta.elicitation);
+        break;
+      case "remove_elicit":
+        next = removeTaskElicitation(next, delta.requestId, delta.taskId);
+        break;
+    }
   }
   return next;
 }
@@ -869,10 +1088,14 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
   hubAuthRequired: false,
   bootstrapped: false,
   lastSeq: 0,
+  syncEpoch: null,
   themePreference: initialThemePreference,
   systemTheme: initialSystemTheme,
   theme: initialResolvedTheme,
   palettePreference: initialPalettePreference,
+  localePreference: initialLocalePreference,
+  locale: initialResolvedLocale,
+  localeMessages: initialLocaleMessages,
   nav: initialRoute.nav,
   settingsTab: initialRoute.settingsTab,
   botInbox: initialRoute.botInbox,
@@ -910,7 +1133,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     },
     maxAttachmentSizeMb: 100,
     maxAttachmentsPerTurn: 50,
+    maxFileDownloadSizeMb: 100,
+    uiPreferences: {},
   },
+  settingsHydrated: false,
   systemUpdate: null,
   serverVersion: null,
   initialWebBuildHash: null,
@@ -949,6 +1175,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     applyResolvedTheme(resolved);
     applyPaletteToDocument(get().palettePreference, resolved);
     set({ themePreference: preference, theme: resolved });
+    scheduleHubUiPreferencesPush({ theme: preference }, 120);
   },
 
   setTheme(theme) {
@@ -973,6 +1200,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     savePalettePreference(preference);
     applyPaletteToDocument(preference, get().theme);
     set({ palettePreference: preference });
+    scheduleHubUiPreferencesPush({ palette: preference }, 250);
   },
 
   syncPalettePreferenceFromStorage(preference) {
@@ -980,10 +1208,96 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     set({ palettePreference: preference });
   },
 
+  setLocalePreference(preference) {
+    if (!isLocalePreference(preference)) return;
+    saveLocalePreference(preference);
+    const resolved = resolveBrowserLocale(preference);
+    const cached = getCachedWebLocaleCatalog(resolved);
+    if (cached) {
+      applyResolvedLocale(resolved, cached);
+      syncActiveStoreTranslator(resolved, cached);
+      set({ localePreference: preference, locale: resolved, localeMessages: cached });
+    } else {
+      set({ localePreference: preference, locale: resolved });
+      void loadWebLocaleCatalog(resolved).then((messages) => {
+        if (get().locale !== resolved) return;
+        applyResolvedLocale(resolved, messages);
+        syncActiveStoreTranslator(resolved, messages);
+        set({ localeMessages: messages });
+      });
+    }
+    const host = getHostBridge();
+    if (host.setLocale) {
+      void host.setLocale(preference);
+    }
+    void getExistingPushSubscription().then((sub) => {
+      if (sub?.endpoint) {
+        void vaelApi.updatePushLocale(sub.endpoint, resolved).catch(() => undefined);
+      }
+    });
+    if (preference !== PSEUDO_LOCALE) {
+      scheduleHubUiPreferencesPush({ locale: preference }, 120);
+    }
+  },
+
+  syncLocalePreferenceFromExternal(preference) {
+    if (!isLocalePreference(preference)) return;
+    saveLocalePreference(preference);
+    const resolved = resolveBrowserLocale(preference);
+    const cached = getCachedWebLocaleCatalog(resolved);
+    if (cached) {
+      applyResolvedLocale(resolved, cached);
+      syncActiveStoreTranslator(resolved, cached);
+      set({ localePreference: preference, locale: resolved, localeMessages: cached });
+      return;
+    }
+    set({ localePreference: preference, locale: resolved });
+    void loadWebLocaleCatalog(resolved).then((messages) => {
+      if (get().locale !== resolved) return;
+      applyResolvedLocale(resolved, messages);
+      syncActiveStoreTranslator(resolved, messages);
+      set({ localeMessages: messages });
+    });
+  },
+
+  syncSystemLocale() {
+    const preference = get().localePreference;
+    if (preference !== "system") return;
+    const resolved = resolveBrowserLocale(preference);
+    if (resolved === get().locale) return;
+    const cached = getCachedWebLocaleCatalog(resolved);
+    if (cached) {
+      applyResolvedLocale(resolved, cached);
+      syncActiveStoreTranslator(resolved, cached);
+      set({ locale: resolved, localeMessages: cached });
+      return;
+    }
+    set({ locale: resolved });
+    void loadWebLocaleCatalog(resolved).then((messages) => {
+      if (get().locale !== resolved) return;
+      applyResolvedLocale(resolved, messages);
+      syncActiveStoreTranslator(resolved, messages);
+      set({ localeMessages: messages });
+    });
+  },
+
+  async ensureLocaleCatalogLoaded() {
+    const resolved = get().locale;
+    const messages = await loadWebLocaleCatalog(resolved);
+    if (get().locale !== resolved) return;
+    applyResolvedLocale(resolved, messages);
+    syncActiveStoreTranslator(resolved, messages);
+    set({ localeMessages: messages });
+  },
+
   setUiPreferences(patch) {
     const next: UiPreferences = { ...get().uiPreferences, ...patch };
     saveUiPreferences(next);
     set({ uiPreferences: next });
+    const syncedPatch = extractSyncedUiPreferencePatch(patch);
+    if (syncedPatch) {
+      scheduleHubUiPreferencesPush(syncedPatch, 150);
+    }
   },
 
   openInspectorTab(tool) {
@@ -1552,6 +1866,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         hasBotConnections: !!tasksRes.hasBotConnections,
         nodes: nodesRes.nodes,
         settings: settingsRes?.settings ?? prevState.settings,
+        settingsHydrated: Boolean(settingsRes) || prevState.settingsHydrated,
         repos: reposRes?.repos ?? prevState.repos,
         repoEdges: edgesRes.edges,
         profiles: profilesRes?.profiles ?? prevState.profiles,
@@ -1566,6 +1881,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         bootstrapped: true,
         errorBanner: null,
       });
+      if (settingsRes?.settings) {
+        applyHubSettings(settingsRes.settings);
+      }
       syncAppBadge(hydratedTasks);
 
       // Hydrate default-node agent catalog non-blockingly so slow registry refreshes never stall first paint.
@@ -2053,9 +2371,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   loadRunDetail(taskId, run, options) {
     if (isOptimisticRunId(run.id)) return;
-    void get().loadRunEvents(taskId, run.id, options);
     if (isLiveRun(run)) {
       void liveRuns.load(taskId, run.id, options);
+    } else {
+      void get().loadRunEvents(taskId, run.id, options);
     }
   },
 
@@ -2194,9 +2513,18 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   async respondRunPermission(runId, requestId, input) {
     await vaelApi.respondRunPermission(runId, requestId, input);
-    recordPermissionDelta({ kind: "remove", requestId, at: Date.now() });
+    recordPermissionDelta({ kind: "remove_perm", requestId, at: Date.now() });
     set((s) => ({
       tasks: removeTaskPermission(s.tasks, requestId),
+    }));
+    syncAppBadge(get().tasks);
+  },
+
+  async respondRunElicitation(runId, requestId, input) {
+    await vaelApi.respondRunElicitation(runId, requestId, input);
+    recordPermissionDelta({ kind: "remove_elicit", requestId, at: Date.now() });
+    set((s) => ({
+      tasks: removeTaskElicitation(s.tasks, requestId),
     }));
     syncAppBadge(get().tasks);
   },
@@ -2210,7 +2538,11 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         const owningTask = nextTasks.find((t) => t.id === result.run.taskId);
         const matchingPerms = owningTask?.pendingPermissions.filter((p) => p.runId === runId) ?? [];
         for (const perm of matchingPerms) {
-          recordPermissionDelta({ kind: "remove", requestId: perm.requestId, at: Date.now() });
+          recordPermissionDelta({
+            kind: "remove_perm",
+            requestId: perm.requestId,
+            at: Date.now(),
+          });
           nextTasks = removeTaskPermission(nextTasks, perm.requestId);
         }
       }
@@ -2400,9 +2732,19 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     set({ profiles });
   },
 
+  async refreshSettings() {
+    try {
+      const { settings } = await vaelApi.getSettings();
+      applyHubSettings(settings);
+      return settings;
+    } catch {
+      return null;
+    }
+  },
+
   async updateSettings(patch) {
     const { settings } = await vaelApi.updateSettings(patch);
-    set({ settings });
+    applyHubSettings(settings);
     return settings;
   },
 
@@ -2454,6 +2796,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       resolveDefaultOnlineNodeId(get().nodes) ??
       undefined;
     const key = agentProgressKey(targetNode, agentId);
+    const setupTr = createTranslator({
+      locale: get().locale,
+      messages: get().localeMessages,
+      fallbackMessages: webEnMessages,
+      brand: BRAND,
+    });
     set((s) => ({
       agentProgress: {
         ...s.agentProgress,
@@ -2461,8 +2809,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           agentId,
           nodeId: targetNode,
           stage: "queued",
-          message: `Starting setup for ${agentId}`,
-          detail: "Preparing download and ACP probe...",
+          message: setupTr.t("fleet.providers.progress.startingSetup", { agentId }),
+          detail: setupTr.t("fleet.providers.progress.preparingDownload"),
           cancellable: true,
         },
       },
@@ -2499,6 +2847,12 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       resolveDefaultOnlineNodeId(get().nodes) ??
       undefined;
     const key = agentProgressKey(targetNode, agentId);
+    const installTr = createTranslator({
+      locale: get().locale,
+      messages: get().localeMessages,
+      fallbackMessages: webEnMessages,
+      brand: BRAND,
+    });
     set((s) => ({
       agentProgress: {
         ...s.agentProgress,
@@ -2506,8 +2860,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           agentId,
           nodeId: targetNode,
           stage: "queued",
-          message: `Starting update for ${agentId}`,
-          detail: "Connecting to download server...",
+          message: installTr.t("fleet.providers.progress.startingUpdate", { agentId }),
+          detail: installTr.t("fleet.providers.progress.connectingDownload"),
           cancellable: true,
         },
       },
@@ -2659,13 +3013,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
 
   connectWebSocket() {
     let closedByCleanup = false;
-    let socket: WebSocket | null = null;
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
-    let probeTimer: ReturnType<typeof setTimeout> | null = null;
     let pendingPingId: number | null = null;
     let nextPingId = PING_RPC_ID_START;
-    let lastWsActivityAt = 0;
     let awaitingHello = false;
     let inFlightResync: Promise<void> | null = null;
     let lastResyncCompletedAt = 0;
@@ -2690,33 +3040,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       }
     };
 
-    const updateSubscription = () => {
-      const next = desiredScope();
-      if (next.length === scope.length && next.every((id) => scope.includes(id))) return;
-      for (const id of scope) {
-        if (!next.includes(id)) liveRuns.untrackTask(id);
-      }
-      for (const id of next) {
-        if (!scope.includes(id)) tasksAwaitingResync.add(id);
-      }
-      scope = next;
-      if (socket?.readyState === WebSocket.OPEN) {
-        // Snapshots are taken once the hub confirms the subscription (see the response handler),
-        // so no stream message can fall between the snapshot and the first delivered one.
-        socket.send(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: SUBSCRIBE_RPC_ID,
-            method: "subscribe",
-            params: { taskIds: scope },
-          }),
-        );
-      }
-    };
-    const unsubscribeSelection = useVaelStore.subscribe((state, prev) => {
-      if (state.selectedTaskId !== prev.selectedTaskId) updateSubscription();
-    });
-
     const scheduleRefresh = () => {
       if (refreshTimer) return;
       refreshTimer = setTimeout(() => {
@@ -2730,14 +3053,6 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       return s === "required" || s === "mismatch";
     };
 
-    const clearProbe = () => {
-      if (probeTimer) {
-        clearTimeout(probeTimer);
-        probeTimer = null;
-      }
-      pendingPingId = null;
-    };
-
     const maybeClearSyncing = () => {
       if (inFlightResync || awaitingHello) return;
       if (get().connection !== "connected") return;
@@ -2747,9 +3062,9 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
     };
 
     /**
-     * Coalesced catch-up refresh triggered on foreground resume, reconnect, or `resyncRequired`.
-     * Runs task list/detail refresh and live run snapshot resync in parallel so updated output
-     * arrives immediately without waiting for sequential handshakes.
+     * Full-state fallback resync triggered ONLY when protocol v3 `hello` returns
+     * `syncMode: "full_resync"` (e.g. DB epoch change, >100 changed tasks, cold cursor)
+     * or when a liveness `pong` detects a per-socket sequence gap.
      */
     const runResync = (options?: { force?: boolean }): Promise<void> => {
       if (closedByCleanup || isAuthBlocked()) return Promise.resolve();
@@ -2763,7 +3078,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       }));
 
       const job = (async () => {
-        const resyncLivePromise = liveRuns.resyncAll().catch(() => {});
+        const resyncLivePromise = liveRuns.resyncAll({ incremental: true }).catch(() => {});
         const tasksPromise = get()
           .refreshTasks()
           .then(async () => {
@@ -2773,9 +3088,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             const extraLoads: Promise<void>[] = [];
             for (const run of activeTask.runs) {
               if (!run.transcript && isLiveRun(run) && !isOptimisticRunId(run.id)) {
-                void get().loadRunEvents(activeTask.id, run.id, { force: true });
                 if (!liveRuns.isTracking(run.id)) {
-                  extraLoads.push(liveRuns.load(activeTask.id, run.id, { force: true }));
+                  extraLoads.push(
+                    liveRuns.load(activeTask.id, run.id, { force: true, incremental: true }),
+                  );
                 }
               }
             }
@@ -2787,11 +3103,32 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         const nodesPromise = get()
           .refreshNodes()
           .catch(() => {});
+        const settingsPromise = get()
+          .refreshSettings()
+          .catch(() => {});
+        const profilesPromise = get()
+          .refreshProfiles()
+          .catch(() => {});
+        const reposPromise = get()
+          .refreshRepos()
+          .catch(() => {});
+        const agentsPromise = get()
+          .refreshAgents()
+          .catch(() => {});
         const updatePromise = get()
           .refreshSystemUpdate()
           .catch(() => {});
 
-        await Promise.allSettled([resyncLivePromise, tasksPromise, nodesPromise, updatePromise]);
+        await Promise.allSettled([
+          resyncLivePromise,
+          tasksPromise,
+          nodesPromise,
+          settingsPromise,
+          profilesPromise,
+          reposPromise,
+          agentsPromise,
+          updatePromise,
+        ]);
       })().finally(() => {
         inFlightResync = null;
         lastResyncCompletedAt = Date.now();
@@ -2802,45 +3139,15 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       return job;
     };
 
-    const scheduleReconnect = (delayMs: number) => {
-      if (closedByCleanup || isAuthBlocked()) return;
-      if (retryTimer) clearTimeout(retryTimer);
-      const isBrowserOffline =
-        typeof window !== "undefined" &&
-        typeof window.navigator !== "undefined" &&
-        window.navigator.onLine === false;
-      set((s) => ({
-        connection: isBrowserOffline ? "offline" : "reconnecting",
-        syncing: false,
-        syncStartedAt: s.syncStartedAt ?? Date.now(),
-      }));
-      retryTimer = setTimeout(() => {
-        retryTimer = null;
-        void connect();
-      }, delayMs);
-    };
-
-    const connect = async () => {
-      if (closedByCleanup || isAuthBlocked()) return;
-      if (
-        socket &&
-        (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)
-      ) {
-        return;
-      }
-      if (retryTimer) {
-        clearTimeout(retryTimer);
-        retryTimer = null;
-      }
-      clearProbe();
-      set((s) => ({
-        connection: s.lastSeq > 0 ? "reconnecting" : "connecting",
-        syncStartedAt: s.lastSeq > 0 ? (s.syncStartedAt ?? Date.now()) : s.syncStartedAt,
-      }));
-      let authParams: Record<string, string>;
-      try {
-        authParams = await buildWsAuthParams();
-      } catch (err) {
+    const transport = new ManagedWsTransport({
+      canConnect: () => !isAuthBlocked(),
+      buildUrl: async (signal) => {
+        const authParams = await buildWsAuthParams({ signal });
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const qs = new URLSearchParams(authParams).toString();
+        return `${proto}//${window.location.host}/ws/client${qs ? `?${qs}` : ""}`;
+      },
+      onBuildUrlError: (err) => {
         if (isProxyAuthError(err)) {
           set({
             proxyAuthRequired: true,
@@ -2848,7 +3155,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             syncing: false,
             syncStartedAt: null,
           });
-          return;
+          return false;
         }
         if (isUnauthorizedError(err)) {
           set({
@@ -2858,23 +3165,45 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             syncing: false,
             syncStartedAt: null,
           });
+          return false;
+        }
+        return true;
+      },
+      onPhaseChange: (phase, meta) => {
+        if (closedByCleanup) return;
+        if (phase === "open") {
+          set({
+            connection: "connected",
+            proxyAuthRequired: false,
+            errorBanner: null,
+          });
           return;
         }
-        if (!closedByCleanup) scheduleReconnect(2_000);
-        return;
-      }
-      if (closedByCleanup || isAuthBlocked()) return;
-      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const qs = new URLSearchParams(authParams).toString();
-      const wsUrl = `${proto}//${window.location.host}/ws/client${qs ? `?${qs}` : ""}`;
+        if (phase === "closed") return;
+        if (isAuthBlocked() || get().proxyAuthRequired) return;
 
-      const currentSocket = new WebSocket(wsUrl);
-      socket = currentSocket;
-
-      currentSocket.addEventListener("open", () => {
-        if (socket !== currentSocket) return;
-        lastWsActivityAt = Date.now();
-        const wasReconnect = get().lastSeq > 0;
+        const isReconnecting = meta.hasConnectedBefore || get().lastSeq > 0;
+        if (meta.browserOffline) {
+          set((s) => ({
+            connection: "offline",
+            syncing: false,
+            syncStartedAt: meta.resetElapsed ? Date.now() : (s.syncStartedAt ?? Date.now()),
+          }));
+          return;
+        }
+        set((s) => ({
+          connection: isReconnecting ? "reconnecting" : "connecting",
+          syncing: false,
+          syncStartedAt: isReconnecting
+            ? meta.resetElapsed
+              ? Date.now()
+              : (s.syncStartedAt ?? Date.now())
+            : s.syncStartedAt,
+        }));
+      },
+      onOpen: (currentSocket, { isReconnect }) => {
+        const state = get();
+        const wasReconnect = isReconnect || state.lastSeq > 0;
         awaitingHello = wasReconnect;
         set((s) => ({
           connection: "connected",
@@ -2884,24 +3213,49 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             ? { syncing: true, syncStartedAt: s.syncStartedAt ?? Date.now() }
             : { syncing: false, syncStartedAt: null }),
         }));
-        // Always handshake: the hub holds live events back until `hello` so they can never
-        // overtake the replay of missed events. First connects just join the live stream.
+
+        const selectedId = state.selectedTaskId;
+        const selectedDetailLoaded = Boolean(
+          selectedId &&
+            !isOptimisticTaskId(selectedId) &&
+            state.loadedTaskDetails[selectedId] === true,
+        );
+        const liveRunCursors = wasReconnect ? liveRuns.getTrackedCursors() : {};
+        const hasLiveCursors = Object.keys(liveRunCursors).length > 0;
+
+        // Always handshake with protocol v3 coalesced delta strategy: the hub holds live events
+        // back until the delta response is written, then flushes strictly newer live events.
         currentSocket.send(
           JSON.stringify({
             jsonrpc: "2.0",
             id: HELLO_RPC_ID,
             method: "hello",
-            params: { lastSeq: get().lastSeq, replay: wasReconnect, taskIds: scope },
+            params: {
+              lastSeq: state.lastSeq,
+              replay: wasReconnect,
+              syncStrategy: "delta",
+              ...(state.syncEpoch ? { syncEpoch: state.syncEpoch } : {}),
+              taskIds: scope,
+              ...(selectedDetailLoaded && selectedId ? { selectedTaskId: selectedId } : {}),
+              ...(hasLiveCursors ? { liveRunCursors } : {}),
+            },
           }),
         );
-        if (wasReconnect) {
-          void runResync({ force: true });
-        }
-      });
-
-      currentSocket.addEventListener("message", (msgEv) => {
-        if (socket !== currentSocket) return;
-        lastWsActivityAt = Date.now();
+      },
+      sendProbe: (ws) => {
+        const pingId = nextPingId++;
+        pendingPingId = pingId;
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: pingId,
+            method: "ping",
+            params: {},
+          }),
+        );
+        return true;
+      },
+      onMessage: (msgEv) => {
         try {
           const parsed = JSON.parse(String(msgEv.data)) as {
             id?: number | string | null;
@@ -2910,7 +3264,8 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             result?: unknown;
           };
           if (pendingPingId !== null && parsed.id === pendingPingId && !parsed.method) {
-            clearProbe();
+            pendingPingId = null;
+            transport.confirmProbe();
             if (
               shouldResyncAfterPong({
                 pongResult: parsed.result,
@@ -2934,17 +3289,17 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           }
           if (parsed.id === HELLO_RPC_ID && !parsed.method) {
             awaitingHello = false;
-            // Stream messages sent while disconnected are gone: re-snapshot tracked runs now that
-            // the hub applies this connection's scope.
-            if (!inFlightResync) {
-              void liveRuns.resyncAll();
-            }
             tasksAwaitingResync = new Set();
             const hello = parsed.result as
               | {
                   latestSeq?: number;
                   botConnectionRequests?: unknown;
+                  syncEpoch?: string;
+                  syncMode?: ClientSyncMode;
                   resyncRequired?: boolean;
+                  pendingPermissions?: PendingPermissionRequest[];
+                  pendingElicitations?: PendingElicitationRequest[];
+                  delta?: ClientSyncDelta;
                   serverVersion?: string;
                   webBuildHash?: string;
                   migrated?: HubMigrationState | null;
@@ -2954,6 +3309,10 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             set({ botConnectionRequests: requests.data ?? [] });
             if (hello && "migrated" in hello) {
               set({ hubMigrated: hello.migrated ?? null });
+            }
+            if (typeof hello?.syncEpoch === "string" && hello.syncEpoch.length > 0) {
+              const epoch = hello.syncEpoch;
+              set({ syncEpoch: epoch });
             }
             if (typeof hello?.latestSeq === "number") {
               const helloSeq = hello.latestSeq;
@@ -2985,10 +3344,115 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
                 void get().refreshSystemUpdate();
               }
             }
-            if (hello?.resyncRequired) {
-              // Too far behind for an event replay: coalesce with any active reconnect resync.
-              void runResync();
+
+            if (hello?.syncMode === "up_to_date" || hello?.syncMode === "delta") {
+              // Apply incremental live-stream ops or settled live snapshots directly from hello.
+              if (hello.delta?.liveRuns) {
+                for (const snap of hello.delta.liveRuns) {
+                  liveRuns.applySnapshot(snap);
+                }
+              }
+
+              const deltaResult = applyClientSyncDelta({
+                tasks: get().tasks,
+                loadedTaskDetails: get().loadedTaskDetails,
+                selectedTaskId: get().selectedTaskId,
+                pendingPermissions: hello.pendingPermissions,
+                pendingElicitations: hello.pendingElicitations,
+                delta: hello.delta,
+              });
+
+              if (
+                deltaResult.tasks !== get().tasks ||
+                deltaResult.loadedTaskDetails !== get().loadedTaskDetails ||
+                deltaResult.deletedTaskIds.length > 0
+              ) {
+                for (const deletedId of deltaResult.deletedTaskIds) {
+                  deleteComposerDraft(deletedId);
+                }
+                set((s) => {
+                  let nextLoadedEvents = s.loadedTaskEvents;
+                  let nextDetailErrors = s.taskDetailErrors;
+                  let nextTerminals = s.terminalsByTask;
+                  let nextActiveTerm = s.activeTerminalIdByTask;
+                  if (deltaResult.deletedTaskIds.length > 0) {
+                    nextLoadedEvents = { ...s.loadedTaskEvents };
+                    nextDetailErrors = { ...s.taskDetailErrors };
+                    nextTerminals = { ...s.terminalsByTask };
+                    nextActiveTerm = { ...s.activeTerminalIdByTask };
+                    for (const deletedId of deltaResult.deletedTaskIds) {
+                      delete nextLoadedEvents[deletedId];
+                      delete nextDetailErrors[deletedId];
+                      delete nextTerminals[deletedId];
+                      delete nextActiveTerm[deletedId];
+                    }
+                  }
+                  return {
+                    tasks: deltaResult.tasks,
+                    loadedTaskDetails: deltaResult.loadedTaskDetails,
+                    ...(deltaResult.deletedTaskIds.length > 0
+                      ? {
+                          loadedTaskEvents: nextLoadedEvents,
+                          taskDetailErrors: nextDetailErrors,
+                          terminalsByTask: nextTerminals,
+                          activeTerminalIdByTask: nextActiveTerm,
+                        }
+                      : {}),
+                    ...(deltaResult.selectedTaskDeleted
+                      ? { selectedTaskId: null, draftMode: true }
+                      : {}),
+                  };
+                });
+              }
+
+              const currentTasks = get().tasks;
+              pruneLiveTranscripts(currentTasks, get().liveTranscripts);
+              syncAppBadge(currentTasks);
+
+              // Ensure any newly started live run on the active task begins live-stream tracking.
+              const activeId = get().selectedTaskId;
+              const activeTask = activeId ? currentTasks.find((t) => t.id === activeId) : undefined;
+              if (activeTask && get().loadedTaskDetails[activeTask.id]) {
+                for (const run of activeTask.runs) {
+                  if (
+                    !run.transcript &&
+                    isLiveRun(run) &&
+                    !isOptimisticRunId(run.id) &&
+                    !liveRuns.isTracking(run.id)
+                  ) {
+                    void liveRuns.load(activeTask.id, run.id);
+                  }
+                }
+              }
+
+              if (
+                deltaResult.needSelectedDetailRefresh &&
+                activeId &&
+                !deltaResult.selectedTaskDeleted
+              ) {
+                void get().hydrateTask(activeId, { force: true });
+              }
+
+              const staleDomains = hello.delta?.staleDomains;
+              if (staleDomains?.nodes) void get().refreshNodes();
+              if (staleDomains?.repos) void get().refreshRepos();
+              if (staleDomains?.agents) void get().refreshAgents();
+              if (staleDomains?.profiles) void get().refreshProfiles();
+              if (staleDomains?.settings || !get().settingsHydrated) {
+                void get().refreshSettings();
+              }
+
+              maybeClearSyncing();
+              return;
+            }
+
+            if (hello?.syncMode === "full_resync" || hello?.resyncRequired) {
+              void runResync({ force: true });
             } else {
+              // Legacy protocol v2 daemon without `syncMode`: re-sync live runs incrementally.
+              if (!inFlightResync) {
+                void liveRuns.resyncAll({ incremental: true });
+              }
               maybeClearSyncing();
             }
             return;
@@ -3050,7 +3514,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
           }
           if (parsed.method === "vael.permissionRequest" && parsed.params) {
             const perm = parsed.params as PendingPermissionRequest;
-            recordPermissionDelta({ kind: "add", perm, at: Date.now() });
+            recordPermissionDelta({ kind: "add_perm", perm, at: Date.now() });
             set((s) => ({
               tasks: upsertTaskPermission(s.tasks, perm),
             }));
@@ -3062,13 +3526,39 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             if (p.requestId) {
               const requestId = p.requestId;
               recordPermissionDelta({
-                kind: "remove",
+                kind: "remove_perm",
                 requestId,
                 ...(p.taskId ? { taskId: p.taskId } : {}),
                 at: Date.now(),
               });
               set((s) => ({
                 tasks: removeTaskPermission(s.tasks, requestId, p.taskId),
+              }));
+              syncAppBadge(get().tasks);
+            }
+            return;
+          }
+          if (parsed.method === "vael.elicitationRequest" && parsed.params) {
+            const elicitation = parsed.params as PendingElicitationRequest;
+            recordPermissionDelta({ kind: "add_elicit", elicitation, at: Date.now() });
+            set((s) => ({
+              tasks: upsertTaskElicitation(s.tasks, elicitation),
+            }));
+            syncAppBadge(get().tasks);
+            return;
+          }
+          if (parsed.method === "vael.elicitationResolved" && parsed.params) {
+            const p = parsed.params as { requestId?: string; taskId?: string };
+            if (p.requestId) {
+              const requestId = p.requestId;
+              recordPermissionDelta({
+                kind: "remove_elicit",
+                requestId,
+                ...(p.taskId ? { taskId: p.taskId } : {}),
+                at: Date.now(),
+              });
+              set((s) => ({
+                tasks: removeTaskElicitation(s.tasks, requestId, p.taskId),
               }));
               syncAppBadge(get().tasks);
             }
@@ -3208,7 +3698,7 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
             } else if (ev.type.startsWith("profile.")) {
               void get().refreshProfiles();
             } else if (ev.type === "settings.updated") {
-              void vaelApi.getSettings().then((r) => set({ settings: r.settings }));
+              void get().refreshSettings();
             } else if (needsRefresh) {
               // Fallback for events whose effects the snapshots do not cover.
               scheduleRefresh();
@@ -3217,113 +3707,20 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
         } catch {
           // Ignore malformed frame
         }
-      });
-
-      currentSocket.addEventListener("close", (ev) => {
-        if (closedByCleanup || socket !== currentSocket) return;
-        socket = null;
+      },
+      onClose: () => {
         awaitingHello = false;
-        clearProbe();
+        pendingPingId = null;
         set({ botConnectionRequests: [] });
         if (isAuthBlocked()) {
           set({ connection: "offline", syncing: false, syncStartedAt: null });
-          return;
+          return false;
         }
-        scheduleReconnect(ev.code === 1012 ? 350 : 2_000);
-      });
-
-      currentSocket.addEventListener("error", () => {
-        if (socket !== currentSocket) return;
-        currentSocket.close();
-      });
-    };
-
-    /**
-     * Sends an application-level JSON-RPC `ping` on an apparently-open WebSocket.
-     * Mobile OSes and proxies frequently leave half-open zombie sockets in `OPEN` state
-     * after backgrounding; if no pong arrives within `WS_PROBE_TIMEOUT_MS`, we drop the
-     * dead socket immediately instead of waiting for OS TCP timeout.
-     */
-    const probeSocket = () => {
-      if (!socket || socket.readyState !== WebSocket.OPEN) return;
-      clearProbe();
-      const probedSocket = socket;
-      const pingId = nextPingId++;
-      pendingPingId = pingId;
-      try {
-        probedSocket.send(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: pingId,
-            method: "ping",
-            params: {},
-          }),
-        );
-      } catch {
-        clearProbe();
-        socket = null;
-        probedSocket.close();
-        void connect();
-        return;
-      }
-      probeTimer = setTimeout(() => {
-        probeTimer = null;
-        if (closedByCleanup || socket !== probedSocket || pendingPingId !== pingId) return;
-        pendingPingId = null;
-        socket = null;
-        awaitingHello = false;
-        probedSocket.close();
-        void connect();
-      }, WS_PROBE_TIMEOUT_MS);
-    };
-
-    const resumeConnection = (options: { reason: ConnectionWakeupReason; awayMs: number }) => {
-      if (closedByCleanup || isAuthBlocked()) return;
-      if (options.reason !== "manual" && !get().bootstrapped) return;
-
-      const action = decideForegroundAction({
-        reason: options.reason,
-        socketState: toSocketLifecycleState(socket),
-        connection: get().connection,
-        awayMs: options.awayMs,
-        msSinceLastActivity:
-          lastWsActivityAt > 0
-            ? Math.max(0, Date.now() - lastWsActivityAt)
-            : Number.POSITIVE_INFINITY,
-      });
-
-      if (action.kind === "noop") return;
-
-      if (action.kind === "probe") {
-        // Silent liveness probe: no HTTP resync and no syncing UI unless pong fails or reports a gap.
-        probeSocket();
-        return;
-      }
-
-      if (retryTimer) {
-        clearTimeout(retryTimer);
-        retryTimer = null;
-      }
-      clearProbe();
-      if (socket && socket.readyState !== WebSocket.CLOSED) {
-        const oldSocket = socket;
-        socket = null;
-        awaitingHello = false;
-        oldSocket.close();
-      }
-      if (action.resync) {
-        void runResync({ force: true });
-      }
-      void connect();
-    };
-
-    const unsubscribeWakeup = subscribeConnectionWakeup({
-      onWakeup: ({ reason, awayMs }) => {
-        resumeConnection({ reason, awayMs });
+        return true;
       },
       onOffline: () => {
-        if (closedByCleanup || isAuthBlocked()) return;
-        clearProbe();
+        awaitingHello = false;
+        pendingPingId = null;
         set((s) => ({
           connection: "offline",
           syncing: false,
@@ -3332,43 +3729,58 @@ export const useVaelStore = create<VaelStoreState>((set, get) => ({
       },
     });
 
+    const updateSubscription = () => {
+      const next = desiredScope();
+      if (next.length === scope.length && next.every((id) => scope.includes(id))) return;
+      for (const id of scope) {
+        if (!next.includes(id)) liveRuns.untrackTask(id);
+      }
+      for (const id of next) {
+        if (!scope.includes(id)) tasksAwaitingResync.add(id);
+      }
+      scope = next;
+      // Snapshots are taken once the hub confirms the subscription (see the response handler),
+      // so no stream message can fall between the snapshot and the first delivered one.
+      transport.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: SUBSCRIBE_RPC_ID,
+          method: "subscribe",
+          params: { taskIds: scope },
+        }),
+      );
+    };
+    const unsubscribeSelection = useVaelStore.subscribe((state, prev) => {
+      if (state.selectedTaskId !== prev.selectedTaskId) updateSubscription();
+    });
+
     set({
       reconnectNow: () => {
-        resumeConnection({ reason: "manual", awayMs: Number.POSITIVE_INFINITY });
+        transport.reconnectNow();
       },
     });
 
     const unsubscribeAuth = useVaelStore.subscribe((state, prev) => {
       if (state.hubAuthStatus === prev.hubAuthStatus) return;
       if (state.hubAuthStatus === "authenticated") {
-        void connect();
+        transport.ensureConnected();
       } else if (state.hubAuthStatus === "required" || state.hubAuthStatus === "mismatch") {
         set({ botConnectionRequests: [], botReviewTarget: undefined });
-        if (retryTimer) {
-          clearTimeout(retryTimer);
-          retryTimer = null;
-        }
-        clearProbe();
         awaitingHello = false;
-        socket?.close();
-        socket = null;
+        pendingPingId = null;
+        transport.suspend();
       }
     });
 
-    if (!isAuthBlocked()) {
-      void connect();
-    }
+    transport.start();
 
     return () => {
       closedByCleanup = true;
       unsubscribeSelection();
       unsubscribeAuth();
-      unsubscribeWakeup();
-      if (retryTimer) clearTimeout(retryTimer);
       if (refreshTimer) clearTimeout(refreshTimer);
-      clearProbe();
+      transport.stop();
       set({ reconnectNow: () => {}, syncing: false, syncStartedAt: null });
-      socket?.close();
     };
   },
 

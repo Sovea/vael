@@ -1,3 +1,4 @@
+import type { Translator, VaelMessageCatalog } from "@vael/i18n";
 import type { MountMode, NodeRecord, RepoWithLocations, TaskDetail } from "@vael/shared";
 
 export type MachineBeaconState = "online" | "draining" | "error" | "offline";
@@ -63,15 +64,34 @@ export function nodeHasCapability(
   return node.capabilities.includes(capability);
 }
 
-export function getMachineTopologyLabel(node: NodeRecord): string {
+export function getMachineTopologyLabel(
+  node: NodeRecord,
+  t?: Translator<VaelMessageCatalog>["t"],
+): string {
   const mode =
     node.connectionMode ?? (node.transport === "in_process" ? "in_process" : "node_outbound");
-  if (mode === "in_process" || node.transport === "in_process") return "Local host";
-  if (mode === "hub_outbound") return "Direct link";
-  return "NAT tunnel";
+  if (mode === "in_process" || node.transport === "in_process") {
+    return t ? t("composer.machine.topology.localHost") : "Local host";
+  }
+  if (mode === "hub_outbound") {
+    return t ? t("composer.machine.topology.directLink") : "Direct link";
+  }
+  return t ? t("composer.machine.topology.natTunnel") : "NAT tunnel";
 }
 
 export function getTaskPrimaryNodeId(task: TaskDetail): string | null {
+  for (let i = task.runs.length - 1; i >= 0; i -= 1) {
+    const run = task.runs[i];
+    if (
+      run &&
+      !run.parentRunId &&
+      run.triggerKind !== "review" &&
+      run.triggerKind !== "counsel" &&
+      run.nodeId
+    ) {
+      return run.nodeId;
+    }
+  }
   if (task.preferredNodeId) return task.preferredNodeId;
   const activeMount = task.mounts.find((m) => m.status === "mounted") ?? task.mounts[0];
   if (activeMount?.nodeId) return activeMount.nodeId;

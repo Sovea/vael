@@ -1,4 +1,4 @@
-import { BRAND } from "@vael/shared";
+import { useT } from "@vael/i18n/react";
 import { Camera, ImageUp, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import styles from "../styles/machines.module.css";
@@ -22,13 +22,13 @@ async function decodeQrFromImageData(imageData: ImageData): Promise<string | nul
   return hit?.data?.trim() || null;
 }
 
-async function decodeQrFromFile(file: File): Promise<string | null> {
+async function decodeQrFromFile(file: File, readImageError: string): Promise<string | null> {
   const objectUrl = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
       el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error("Could not read selected image."));
+      el.onerror = () => reject(new Error(readImageError));
       el.src = objectUrl;
     });
     const naturalW = img.naturalWidth || img.width;
@@ -60,6 +60,9 @@ export function QrScannerPanel({
   onClose: () => void;
   hint?: string;
 }) {
+  const { t } = useT();
+  const tRef = useRef(t);
+  tRef.current = t;
   const canUseLiveCamera = supportsLiveCameraQrScan();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -154,8 +157,9 @@ export function QrScannerPanel({
       } catch (err) {
         if (cancelled) return;
         setCameraState("unavailable");
-        const msg = err instanceof Error ? err.message : "Camera access was denied.";
-        setScanError(`${msg} You can still take a photo or upload a QR screenshot below.`);
+        const msg =
+          err instanceof Error ? err.message : tRef.current("fleet.qrScanner.cameraDenied");
+        setScanError(tRef.current("fleet.qrScanner.cameraUnavailableHint", { message: msg }));
       }
     })();
 
@@ -172,16 +176,14 @@ export function QrScannerPanel({
     setDecodingPhoto(true);
     setScanError(null);
     try {
-      const decoded = await decodeQrFromFile(file);
+      const decoded = await decodeQrFromFile(file, t("fleet.qrScanner.readImageFailed"));
       if (!decoded) {
-        setScanError(
-          `No QR code found in that image. Try framing the terminal QR printed by '${BRAND.cli} node serve' closer and sharper.`,
-        );
+        setScanError(t("fleet.qrScanner.noQrFound"));
         return;
       }
       onScanned(decoded);
     } catch (err) {
-      setScanError(err instanceof Error ? err.message : "Failed to decode QR image.");
+      setScanError(err instanceof Error ? err.message : t("fleet.qrScanner.decodeFailed"));
     } finally {
       setDecodingPhoto(false);
     }
@@ -206,7 +208,7 @@ export function QrScannerPanel({
               className={styles.qrVideo}
               muted
               playsInline
-              aria-label="QR camera viewfinder"
+              aria-label={t("fleet.qrScanner.viewfinderAria")}
             />
             <div className={styles.qrReticle} aria-hidden="true">
               <span className={`${styles.qrCorner} ${styles.qrCornerTl}`} />
@@ -217,8 +219,8 @@ export function QrScannerPanel({
             <div className={styles.qrViewfinderCaption}>
               <span>
                 {cameraState === "starting"
-                  ? "Starting rear camera…"
-                  : (hint ?? `Point at the QR code printed by ${BRAND.cli} node serve`)}
+                  ? t("fleet.qrScanner.startingCamera")
+                  : (hint ?? t("fleet.qrScanner.pointAtQr"))}
               </span>
             </div>
           </div>
@@ -231,21 +233,21 @@ export function QrScannerPanel({
               onClick={() => fileInputRef.current?.click()}
             >
               <ImageUp size={13} />
-              {decodingPhoto ? "Decoding…" : "Upload photo"}
+              {decodingPhoto ? t("fleet.qrScanner.decoding") : t("fleet.qrScanner.uploadPhoto")}
             </button>
             <button type="button" className={`${ui.btn} ${ui.btnGhost}`} onClick={onClose}>
               <X size={13} />
-              Close camera
+              {t("fleet.qrScanner.closeCamera")}
             </button>
           </div>
         </div>
       ) : (
         <div className={styles.qrPhotoFallback}>
-          <div className={styles.qrFallbackTitle}>Take a photo of the terminal QR</div>
+          <div className={styles.qrFallbackTitle}>{t("fleet.qrScanner.fallbackTitle")}</div>
           <p className={styles.fieldHint} style={{ margin: 0 }}>
             {canUseLiveCamera
-              ? "Camera stream is unavailable. Capture a photo or upload a screenshot of the QR code to decode it locally."
-              : "Live viewfinder requires HTTPS. Over local HTTP, capturing a photo with your phone camera decodes the QR directly in the browser."}
+              ? t("fleet.qrScanner.fallbackCameraUnavailable")
+              : t("fleet.qrScanner.fallbackRequiresHttps")}
           </p>
           <div className={styles.qrFooterRow}>
             <button
@@ -255,10 +257,12 @@ export function QrScannerPanel({
               onClick={() => fileInputRef.current?.click()}
             >
               <Camera size={13} />
-              {decodingPhoto ? "Decoding…" : "Take photo / Upload QR"}
+              {decodingPhoto
+                ? t("fleet.qrScanner.decoding")
+                : t("fleet.qrScanner.takeOrUploadPhoto")}
             </button>
             <button type="button" className={`${ui.btn} ${ui.btnGhost}`} onClick={onClose}>
-              Cancel
+              {t("common.actions.cancel")}
             </button>
           </div>
         </div>

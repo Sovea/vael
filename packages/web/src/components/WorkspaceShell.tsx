@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import { AnimatePresence } from "motion/react";
 import * as m from "motion/react-m";
 import {
@@ -80,6 +81,7 @@ export function WorkspaceShell({
   inspector,
   overlays,
 }: WorkspaceShellProps) {
+  const { t } = useT();
   const { isCompact } = useViewport();
   const shellRef = useRef<HTMLDivElement>(null);
   const railRef = useRef<HTMLElement>(null);
@@ -261,7 +263,7 @@ export function WorkspaceShell({
         {!isCompact && !desktopSidebarCollapsed && (
           <SplitSash
             edge="right"
-            ariaLabel="Resize sidebar"
+            ariaLabel={t("tasks.shell.resizeSidebarAria")}
             valueNow={sidebarWidth}
             valueMin={SIDEBAR_MIN_WIDTH}
             valueMax={SIDEBAR_MAX_WIDTH}
@@ -322,7 +324,7 @@ export function WorkspaceShell({
               {hasInspector && !isCompact && (
                 <SplitSash
                   edge="left"
-                  ariaLabel="Resize inspector panel"
+                  ariaLabel={t("tasks.shell.resizeInspectorAria")}
                   valueNow={inspectorWidth ?? 480}
                   valueMin={INSPECTOR_MIN_WIDTH}
                   valueMax={INSPECTOR_STORED_MAX_WIDTH}

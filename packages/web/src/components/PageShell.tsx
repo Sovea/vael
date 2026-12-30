@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import type { TaskAttentionTone } from "@vael/shared";
 import { PanelLeft } from "lucide-react";
 import type { ReactNode } from "react";
@@ -26,6 +27,7 @@ export function StageTopBar({
   syncContext?: FrontierSyncContext;
   className?: string;
 }) {
+  const { t } = useT();
   const showToggle = sidebarCollapsed && Boolean(onToggleSidebar);
   if (!showToggle && !leading && !trailing) {
     return (
@@ -46,8 +48,8 @@ export function StageTopBar({
           <button
             type="button"
             className={layout.sidebarToggleBtn}
-            title="Show sidebar (⌘B)"
-            aria-label="Show sidebar"
+            title={t("settings.sidebar.showSidebarTitle")}
+            aria-label={t("settings.sidebar.showSidebar")}
             onClick={onToggleSidebar}
           >
             <PanelLeft size={15} />

@@ -149,6 +149,17 @@ describe("Version negotiation, capability gating, pre-migration backups, and upd
           answered_at INTEGER,
           resume_pending INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE push_subscriptions (
+          id TEXT PRIMARY KEY,
+          endpoint TEXT NOT NULL UNIQUE,
+          p256dh TEXT NOT NULL,
+          auth TEXT NOT NULL,
+          device_label TEXT NOT NULL DEFAULT '',
+          user_agent TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          last_sent_at INTEGER
+        );
       `);
       for (let v = 1; v <= 30; v += 1) {
         sqlite

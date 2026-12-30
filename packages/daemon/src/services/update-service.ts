@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   primeToolchainEnvIfStripped,
@@ -9,6 +10,7 @@ import {
   spawnDetachedPackageUpdater,
 } from "@vael/node";
 import {
+  BRAND,
   isNewerVersion,
   isValidUpdateVersionTarget,
   MIN_PROTOCOL_VERSION,
@@ -40,6 +42,7 @@ export interface UpdateServiceOptions {
     packageName: string;
     registryUrl: string;
     updateStrategy: RuntimePackageMetadata["updateStrategy"];
+    currentVersion?: string;
     proxy?: NodeProxyConfig;
   }) => Promise<string | null>;
   spawnHubUpdaterFn?: (options: {
@@ -48,6 +51,7 @@ export interface UpdateServiceOptions {
     registryUrl: string;
     updateStrategy: "npm" | "pnpm";
     dataDir: string;
+    coLocatedNodeDataDir?: string | null;
     proxy?: NodeProxyConfig;
   }) => void;
 }
@@ -113,6 +117,11 @@ export class UpdateService {
         spawnDetachedPackageUpdater({
           kind: "daemon",
           ...opts,
+          coLocatedNodeDataDir:
+            opts.coLocatedNodeDataDir !== undefined
+              ? opts.coLocatedNodeDataDir
+              : (readBrandEnv("NODE_DATA_DIR", this.env) ??
+                path.join(os.homedir(), BRAND.nodeDataDirName)),
         }));
 
     this.loadCache();
@@ -198,6 +207,7 @@ export class UpdateService {
         packageName: this.meta.packageName,
         registryUrl: this.meta.registryUrl,
         updateStrategy: this.meta.updateStrategy,
+        currentVersion: this.meta.currentVersion,
         ...(proxy ? { proxy } : {}),
       });
       this.latestVersion = latest;

@@ -368,6 +368,49 @@ export const PendingPermissionRequestSchema = z.object({
 });
 export type PendingPermissionRequest = z.infer<typeof PendingPermissionRequestSchema>;
 
+export const ElicitationOptionSchema = z.object({
+  value: z.string(),
+  label: z.string(),
+  description: z.string().nullable().optional(),
+});
+export type ElicitationOption = z.infer<typeof ElicitationOptionSchema>;
+
+export const RunElicitationFieldSchema = z.object({
+  name: z.string(),
+  title: z.string(),
+  description: z.string().nullable().optional(),
+  type: z.enum(["string", "number", "integer", "boolean", "enum", "multiselect"]).default("string"),
+  required: z.boolean().default(false),
+  secret: z.boolean().default(false),
+  format: z.enum(["email", "uri", "date", "date-time"]).nullable().optional(),
+  minLength: z.number().int().nonnegative().nullable().optional(),
+  maxLength: z.number().int().nonnegative().nullable().optional(),
+  pattern: z.string().nullable().optional(),
+  minimum: z.number().nullable().optional(),
+  maximum: z.number().nullable().optional(),
+  minItems: z.number().int().nonnegative().nullable().optional(),
+  maxItems: z.number().int().nonnegative().nullable().optional(),
+  options: z.array(ElicitationOptionSchema).optional(),
+  defaultValue: z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]).optional(),
+});
+export type RunElicitationField = z.infer<typeof RunElicitationFieldSchema>;
+
+export const PendingElicitationRequestSchema = z.object({
+  requestId: z.string(),
+  taskId: z.string(),
+  runId: z.string(),
+  nodeId: z.string(),
+  toolCallId: z.string().nullable().optional(),
+  mode: z.enum(["form", "url"]),
+  title: z.string().nullable().optional(),
+  message: z.string(),
+  description: z.string().nullable().optional(),
+  url: z.string().nullable().optional(),
+  fields: z.array(RunElicitationFieldSchema).default([]),
+  createdAt: z.number().int(),
+});
+export type PendingElicitationRequest = z.infer<typeof PendingElicitationRequestSchema>;
+
 export const ProviderSessionRecordSchema = z.object({
   id: z.string(),
   taskId: z.string(),
@@ -698,6 +741,7 @@ export const TaskDetailSchema = TaskRecordSchema.extend({
   runs: z.array(RunRecordSchema).default([]),
   decisions: z.array(DecisionRecordSchema).default([]),
   pendingPermissions: z.array(PendingPermissionRequestSchema).default([]),
+  pendingElicitations: z.array(PendingElicitationRequestSchema).default([]),
   artifacts: z.array(ArtifactRecordSchema).default([]),
   rewinds: z.array(TaskRewindRecordSchema).default([]),
   reviews: z.array(ReviewRecordSchema).default([]),
@@ -977,6 +1021,14 @@ export const UtilityModelConfigSchema = z.object({
 });
 export type UtilityModelConfig = z.infer<typeof UtilityModelConfigSchema>;
 
+export const UtilityModelConfigPatchSchema = z.object({
+  mode: UtilityModelModeSchema.optional(),
+  nodeId: z.string().nullable().optional(),
+  agentId: z.string().nullable().optional(),
+  model: z.string().nullable().optional(),
+});
+export type UtilityModelConfigPatch = z.infer<typeof UtilityModelConfigPatchSchema>;
+
 export const DEFAULT_UTILITY_MODEL_CONFIG: UtilityModelConfig = {
   mode: "auto",
   nodeId: null,
@@ -988,9 +1040,89 @@ export const DEFAULT_MAX_ATTACHMENT_SIZE_MB = 100;
 export const MIN_ATTACHMENT_SIZE_MB = 1;
 export const MAX_ATTACHMENT_SIZE_MB = 2048;
 
+export const DEFAULT_MAX_FILE_DOWNLOAD_SIZE_MB = 100;
+export const MIN_FILE_DOWNLOAD_SIZE_MB = 1;
+export const MAX_FILE_DOWNLOAD_SIZE_MB = 2048;
+
 export const DEFAULT_MAX_ATTACHMENTS_PER_TURN = 50;
 export const MIN_ATTACHMENTS_PER_TURN = 5;
 export const MAX_ATTACHMENTS_PER_TURN = 200;
+
+export const SyncedThemePreferenceSchema = z.enum(["system", "dark", "light"]);
+export type SyncedThemePreference = z.infer<typeof SyncedThemePreferenceSchema>;
+
+export const SyncedPaletteIdSchema = z.enum([
+  "velvet",
+  "prism",
+  "atelier",
+  "jade",
+  "mono",
+  "custom",
+]);
+export type SyncedPaletteId = z.infer<typeof SyncedPaletteIdSchema>;
+
+export const SyncedPaletteHarmonySchema = z.enum([
+  "analogous",
+  "cool-split",
+  "warm-gold",
+  "monochrome",
+]);
+export type SyncedPaletteHarmony = z.infer<typeof SyncedPaletteHarmonySchema>;
+
+export const SyncedPaletteChromaSchema = z.enum(["muted", "balanced", "vivid"]);
+export type SyncedPaletteChroma = z.infer<typeof SyncedPaletteChromaSchema>;
+
+export const SyncedPaletteTintSchema = z.enum(["neutral", "subtle", "rich"]);
+export type SyncedPaletteTint = z.infer<typeof SyncedPaletteTintSchema>;
+
+export const SyncedCustomPaletteSeedSchema = z.object({
+  hue: z.number().finite(),
+  harmony: SyncedPaletteHarmonySchema,
+  chroma: SyncedPaletteChromaSchema,
+  tint: SyncedPaletteTintSchema,
+});
+export type SyncedCustomPaletteSeed = z.infer<typeof SyncedCustomPaletteSeedSchema>;
+
+export const SyncedPalettePreferenceSchema = z.object({
+  id: SyncedPaletteIdSchema,
+  custom: SyncedCustomPaletteSeedSchema,
+});
+export type SyncedPalettePreference = z.infer<typeof SyncedPalettePreferenceSchema>;
+
+export const SyncedSendShortcutSchema = z.enum(["mod_enter", "enter"]);
+export type SyncedSendShortcut = z.infer<typeof SyncedSendShortcutSchema>;
+
+export const SyncedDiffDefaultExpandSchema = z.enum(["auto", "expanded", "collapsed"]);
+export type SyncedDiffDefaultExpand = z.infer<typeof SyncedDiffDefaultExpandSchema>;
+
+export const SyncedDiffDefaultStyleSchema = z.enum(["unified", "split"]);
+export type SyncedDiffDefaultStyle = z.infer<typeof SyncedDiffDefaultStyleSchema>;
+
+export const SyncedSidebarGroupBySchema = z.enum(["status", "repo", "machine"]);
+export type SyncedSidebarGroupBy = z.infer<typeof SyncedSidebarGroupBySchema>;
+
+export const SyncedTerminalDockSchema = z.enum(["right", "bottom"]);
+export type SyncedTerminalDock = z.infer<typeof SyncedTerminalDockSchema>;
+
+/**
+ * Sparse user-level appearance & interface preferences synchronized via Hub settings.
+ *
+ * Every field is optional so `undefined` means "not configured on Hub yet" (preserving
+ * existing browser localStorage on first upgrade until seeded or explicitly changed).
+ * Viewport/device geometry (`sidebarWidth`, `sidebarCollapsed`, `inspectorWidth`, etc.)
+ * intentionally stays browser-local and is never placed here.
+ */
+export const SyncedUiPreferencesSchema = z.object({
+  locale: z.string().min(1).max(32).optional(),
+  theme: SyncedThemePreferenceSchema.optional(),
+  palette: SyncedPalettePreferenceSchema.optional(),
+  sendShortcut: SyncedSendShortcutSchema.optional(),
+  diffDefaultExpand: SyncedDiffDefaultExpandSchema.optional(),
+  diffDefaultStyle: SyncedDiffDefaultStyleSchema.optional(),
+  sidebarGroupBy: SyncedSidebarGroupBySchema.optional(),
+  terminalDock: SyncedTerminalDockSchema.optional(),
+});
+export type SyncedUiPreferences = z.infer<typeof SyncedUiPreferencesSchema>;
 
 export const GlobalSettingsSchema = z.object({
   /** Hub-managed. Absent after a manual choice, undo or upgrade from an older Hub. */
@@ -1025,8 +1157,56 @@ export const GlobalSettingsSchema = z.object({
     .min(MIN_ATTACHMENTS_PER_TURN)
     .max(MAX_ATTACHMENTS_PER_TURN)
     .default(DEFAULT_MAX_ATTACHMENTS_PER_TURN),
+  /** Maximum size in MiB allowed when downloading a single task workspace/repo/artifact file. */
+  maxFileDownloadSizeMb: z
+    .number()
+    .int()
+    .min(MIN_FILE_DOWNLOAD_SIZE_MB)
+    .max(MAX_FILE_DOWNLOAD_SIZE_MB)
+    .default(DEFAULT_MAX_FILE_DOWNLOAD_SIZE_MB),
+  /** Hub-persisted appearance & interface preferences (with localStorage used as zero-FOUC cache). */
+  uiPreferences: SyncedUiPreferencesSchema.default({}),
 });
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
+
+/**
+ * Sparse patch schema for `PUT /api/settings`.
+ *
+ * IMPORTANT: Fields intentionally omit `.default(...)` (unlike `GlobalSettingsSchema.partial()`
+ * where Zod still evaluates `.default(...)` on omitted keys!) so sparse partial updates never
+ * overwrite unrelated settings back to defaults.
+ */
+export const GlobalSettingsPatchSchema = z.object({
+  defaultLeadAgentId: z.string().optional(),
+  defaultLeadModel: z.string().optional(),
+  autoResumeInterruptedRuns: z.boolean().optional(),
+  delegationPolicy: DelegationPolicySchema.optional(),
+  defaultBaseStrategy: DefaultBaseStrategySchema.optional(),
+  defaultMountMode: MountModeSchema.optional(),
+  fetchRemoteOnMount: z.boolean().optional(),
+  counselEnabled: z.boolean().optional(),
+  utilityModel: UtilityModelConfigPatchSchema.optional(),
+  maxAttachmentSizeMb: z
+    .number()
+    .int()
+    .min(MIN_ATTACHMENT_SIZE_MB)
+    .max(MAX_ATTACHMENT_SIZE_MB)
+    .optional(),
+  maxAttachmentsPerTurn: z
+    .number()
+    .int()
+    .min(MIN_ATTACHMENTS_PER_TURN)
+    .max(MAX_ATTACHMENTS_PER_TURN)
+    .optional(),
+  maxFileDownloadSizeMb: z
+    .number()
+    .int()
+    .min(MIN_FILE_DOWNLOAD_SIZE_MB)
+    .max(MAX_FILE_DOWNLOAD_SIZE_MB)
+    .optional(),
+  uiPreferences: SyncedUiPreferencesSchema.optional(),
+});
+export type GlobalSettingsPatch = z.infer<typeof GlobalSettingsPatchSchema>;
 
 export const AgentProfileSchema = z.object({
   id: z.string(),
@@ -1298,6 +1478,8 @@ export const PushSubscriptionSummarySchema = z.object({
   deviceLabel: z.string(),
   createdAt: z.number().int(),
   lastSentAt: z.number().int().nullable(),
+  consecutiveFailures: z.number().int().nonnegative().optional(),
+  lastError: z.string().nullable().optional(),
 });
 export type PushSubscriptionSummary = z.infer<typeof PushSubscriptionSummarySchema>;
 

@@ -1,0 +1,318 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 18px 20px;
+  transition: background-color 240ms var(--ease-out);
+}
+
+.root[data-highlighted="true"] {
+  background: var(--accent-theme-soft);
+}
+
+.headerRow {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.headerCopy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.titleLine {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sectionHeading {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.totalFigure {
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.subtitle {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Proportional breakdown bar — visual structure encodes real storage share */
+.barTrack {
+  display: flex;
+  width: 100%;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-rail);
+  overflow: hidden;
+  gap: 2px;
+}
+
+.barSegment {
+  height: 100%;
+  min-width: 3px;
+  border-radius: 2px;
+  transition: width 260ms var(--ease-out);
+}
+
+.segTranscripts {
+  background: var(--accent-interactive);
+}
+
+.segEvents {
+  background: var(--text-muted);
+}
+
+.segReclaimable {
+  background: var(--brand-gold);
+}
+
+.segFiles {
+  background: color-mix(in srgb, var(--text-secondary) 55%, transparent);
+}
+
+.ledger {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px 18px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.metric {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.metricLabelRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.swatch {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.metricLabel {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.metricValue {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.metricDetail {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.reclaimableNote {
+  color: var(--status-decision);
+}
+
+/* Nodes breakdown */
+.nodesBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.nodeRow {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-rail);
+}
+
+.nodeHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.nodeIdentity {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.nodeNameRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.statusDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+
+.statusDot[data-status="online"] {
+  background: var(--status-review);
+}
+
+.statusDot[data-status="draining"] {
+  background: var(--brand-gold);
+}
+
+.nodeName {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.nodeStatus {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.nodeStats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.nodeStatVal {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.worktreeList {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-hairline);
+  padding-top: 6px;
+}
+
+.worktreeItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 5px 6px;
+  margin: 0 -6px;
+  border-radius: var(--radius-sm);
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+  transition: background-color 140ms var(--ease-out);
+}
+
+.worktreeItem:hover {
+  background: var(--bg-surface-hover);
+}
+
+.worktreeItem:focus-visible {
+  outline: 2px solid var(--accent-interactive);
+  outline-offset: -1px;
+}
+
+.worktreeTitleGroup {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.worktreeTitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.archivedTag {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+}
+
+.worktreeBytes {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.loadingState {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.errorBox {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--status-failed) 45%, transparent);
+  background: color-mix(in srgb, var(--status-failed) 8%, transparent);
+  color: var(--status-failed);
+  font-size: 12.5px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .barSegment,
+  .worktreeItem,
+  .root {
+    transition: none;
+  }
+}

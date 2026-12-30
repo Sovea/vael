@@ -1,8 +1,9 @@
 import { Menu } from "@base-ui/react/menu";
 import { Radio } from "@base-ui/react/radio";
 import { RadioGroup } from "@base-ui/react/radio-group";
+import { useT } from "@vael/i18n/react";
 import { Check, Copy, Download, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
-import { useId, useState } from "react";
+import { useState } from "react";
 import {
   CURATED_PALETTE_PRESETS,
   contrastRatio,
@@ -38,92 +39,37 @@ export function themePreferenceLabel(preference: ThemePreference): string {
 
 declare const __VAEL_BRAND_MARK_URL__: string | null | undefined;
 
+const DEFAULT_BRAND_MARK_URL = "/icons/icon-192-v4.png";
+
 /**
- * Dynamic inline Astral Veil brand mark synchronized with `--accent-theme` and `--accent-companion`.
+ * Astral Surge brand mark used in the sidebar header, auth gate, and compact top bar.
  * When a rebranded build provides custom icons via `brand.json` (`iconsDir`), renders that brand mark instead.
  */
 export function VaelBrandMark({ size = 20, className }: { size?: number; className?: string }) {
-  const uid = useId();
-  const customMarkUrl =
+  const src =
     typeof __VAEL_BRAND_MARK_URL__ === "string" && __VAEL_BRAND_MARK_URL__.length > 0
       ? __VAEL_BRAND_MARK_URL__
-      : null;
-
-  if (customMarkUrl) {
-    return (
-      <img
-        src={customMarkUrl}
-        width={size}
-        height={size}
-        alt=""
-        aria-hidden="true"
-        className={className}
-        style={
-          className
-            ? undefined
-            : { display: "block", borderRadius: Math.max(4, Math.round(size * 0.25)) }
-        }
-      />
-    );
-  }
-
-  const bgId = `${uid}-bg`;
-  const glowId = `${uid}-glow`;
-  const wlId = `${uid}-wl`;
-  const wrId = `${uid}-wr`;
-  const riftId = `${uid}-rift`;
+      : DEFAULT_BRAND_MARK_URL;
 
   return (
-    <svg
+    <img
+      src={src}
       width={size}
       height={size}
-      viewBox="0 0 32 32"
-      fill="none"
-      className={className}
+      alt=""
       aria-hidden="true"
-    >
-      <defs>
-        <linearGradient id={bgId} x1="4" y1="0" x2="28" y2="32" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#191B30" />
-          <stop offset="100%" stopColor="#0B0C17" />
-        </linearGradient>
-        <radialGradient id={glowId} cx="50%" cy="50%" r="48%">
-          <stop offset="0%" stopColor="var(--accent-companion)" stopOpacity="0.78" />
-          <stop offset="52%" stopColor="var(--accent-theme)" stopOpacity="0.36" />
-          <stop offset="100%" stopColor="var(--accent-theme)" stopOpacity="0" />
-        </radialGradient>
-        <linearGradient id={wlId} x1="5" y1="7" x2="15" y2="25" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#ECECFA" />
-          <stop offset="100%" stopColor="#9CA0C6" />
-        </linearGradient>
-        <linearGradient id={wrId} x1="27" y1="25" x2="17" y2="7" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#D2D3F0" />
-          <stop offset="100%" stopColor="#7B7FA8" />
-        </linearGradient>
-        <linearGradient id={riftId} x1="20" y1="7" x2="12" y2="25" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="var(--accent-theme)" />
-          <stop offset="50%" stopColor="#FFFFFF" />
-          <stop offset="100%" stopColor="var(--accent-companion)" />
-        </linearGradient>
-      </defs>
-      <rect width="32" height="32" rx="8" fill={`url(#${bgId})`} />
-      <circle cx="16" cy="16" r="13.5" fill={`url(#${glowId})`} />
-      <path
-        d="M5.6 10.6 C5.1 11.4 5.1 12.4 5.5 13.6 L8.4 23.0 C8.9 24.6 10.9 24.9 11.6 23.4 C12.9 19.2 14.9 13.6 16.5 7.9 C16.9 6.5 15.5 5.4 14.2 6.0 L6.7 9.7 C6.2 9.9 5.9 10.2 5.6 10.6 Z"
-        fill={`url(#${wlId})`}
-      />
-      <path
-        d="M26.4 21.4 C26.9 20.6 26.9 19.6 26.5 18.4 L23.6 9.0 C23.1 7.4 21.1 7.1 20.4 8.6 C19.1 12.8 17.1 18.4 15.5 24.1 C15.1 25.5 16.5 26.6 17.8 26.0 L25.3 22.3 C25.8 22.1 26.1 21.8 26.4 21.4 Z"
-        fill={`url(#${wrId})`}
-      />
-      <path
-        d="M19.8 8.2 L12.2 23.8"
-        stroke={`url(#${riftId})`}
-        strokeWidth="2.5"
-        strokeLinecap="round"
-      />
-      <circle cx="16" cy="16" r="2.2" fill="#FFFFFF" />
-    </svg>
+      decoding="async"
+      className={className}
+      style={
+        className
+          ? undefined
+          : {
+              display: "block",
+              borderRadius: Math.max(4, Math.round(size * 0.25)),
+              objectFit: "cover",
+            }
+      }
+    />
   );
 }
 
@@ -203,27 +149,31 @@ export function ThemeSpecimenPicker({
   palettePreference: PalettePreference;
   onChange: (next: ThemePreference) => void;
 }) {
+  const { t } = useT();
   const options: Array<{ value: ThemePreference; title: string; subtitle: string }> = [
     {
       value: "system",
-      title: "System",
-      subtitle: systemTheme === "dark" ? "Currently dark" : "Currently light",
+      title: t("settings.appearance.theme.system"),
+      subtitle:
+        systemTheme === "dark"
+          ? t("settings.appearance.theme.currentlyDark")
+          : t("settings.appearance.theme.currentlyLight"),
     },
     {
       value: "dark",
-      title: "Dark",
-      subtitle: "Deep Ink",
+      title: t("settings.appearance.theme.dark"),
+      subtitle: t("settings.appearance.theme.darkSubtitle"),
     },
     {
       value: "light",
-      title: "Light",
-      subtitle: "Crisp Paper",
+      title: t("settings.appearance.theme.light"),
+      subtitle: t("settings.appearance.theme.lightSubtitle"),
     },
   ];
 
   return (
     <RadioGroup
-      aria-label="Appearance"
+      aria-label={t("settings.appearance.title")}
       className={styles.specimenGrid}
       value={preference}
       onValueChange={(value) => {
@@ -254,28 +204,6 @@ export function ThemeSpecimenPicker({
   );
 }
 
-const CHROMA_OPTIONS: ReadonlyArray<{ value: PaletteChroma; label: string }> = [
-  { value: "muted", label: "Muted" },
-  { value: "balanced", label: "Balanced" },
-  { value: "vivid", label: "Vivid" },
-];
-
-const HARMONY_OPTIONS: ReadonlyArray<{ value: PaletteHarmony; label: string }> = [
-  { value: "analogous", label: "Analogous" },
-  { value: "cool-split", label: "Split" },
-  { value: "warm-gold", label: "Warm" },
-  { value: "monochrome", label: "Mono" },
-];
-
-const TINT_OPTIONS: ReadonlyArray<{ value: PaletteTint; label: string }> = [
-  { value: "neutral", label: "Neutral" },
-  { value: "subtle", label: "Subtle" },
-  { value: "rich", label: "Rich" },
-];
-
-/**
- * L2 Color Palette Picker: 5 Curated Presets + Progressive-Disclosure OKLCH Calibration Bench.
- */
 export function PalettePicker({
   preference,
   resolvedTheme,
@@ -285,6 +213,23 @@ export function PalettePicker({
   resolvedTheme: ResolvedTheme;
   onChange: (next: PalettePreference) => void;
 }) {
+  const { t } = useT();
+  const chromaOptions: ReadonlyArray<{ value: PaletteChroma; label: string }> = [
+    { value: "muted", label: t("settings.appearance.palette.chroma.muted") },
+    { value: "balanced", label: t("settings.appearance.palette.chroma.balanced") },
+    { value: "vivid", label: t("settings.appearance.palette.chroma.vivid") },
+  ];
+  const harmonyOptions: ReadonlyArray<{ value: PaletteHarmony; label: string }> = [
+    { value: "analogous", label: t("settings.appearance.palette.harmony.analogous") },
+    { value: "cool-split", label: t("settings.appearance.palette.harmony.coolSplit") },
+    { value: "warm-gold", label: t("settings.appearance.palette.harmony.warmGold") },
+    { value: "monochrome", label: t("settings.appearance.palette.harmony.monochrome") },
+  ];
+  const tintOptions: ReadonlyArray<{ value: PaletteTint; label: string }> = [
+    { value: "neutral", label: t("settings.appearance.palette.tint.neutral") },
+    { value: "subtle", label: t("settings.appearance.palette.tint.subtle") },
+    { value: "rich", label: t("settings.appearance.palette.tint.rich") },
+  ];
   const [hexDraft, setHexDraft] = useState<string | null>(null);
   const [inputClamped, setInputClamped] = useState(false);
   const [copiedJson, setCopiedJson] = useState(false);
@@ -334,7 +279,7 @@ export function PalettePicker({
   }
 
   function handleApplyImport() {
-    const result = parseCustomPaletteRecipe(importValue);
+    const result = parseCustomPaletteRecipe(importValue, t);
     if (!result.ok) {
       setImportError(result.error);
       return;
@@ -350,7 +295,7 @@ export function PalettePicker({
   return (
     <div className={styles.paletteWrap}>
       <RadioGroup
-        aria-label="Color palette"
+        aria-label={t("settings.appearance.palette.sectionTitle")}
         className={styles.paletteGrid}
         value={preference.id}
         onValueChange={(value) => {
@@ -390,7 +335,7 @@ export function PalettePicker({
               }}
             />
             <span className={styles.paletteTileCopy}>
-              <span className={styles.paletteName}>Custom</span>
+              <span className={styles.paletteName}>{t("settings.appearance.palette.custom")}</span>
               <span className={styles.paletteSub}>
                 OKLCH · {Math.round(preference.custom.hue)}°
               </span>
@@ -404,7 +349,7 @@ export function PalettePicker({
           <div className={styles.benchGroup}>
             <div className={styles.benchLabelRow}>
               <span className={styles.benchLabel}>
-                Primary hue
+                {t("settings.appearance.palette.primaryHue")}
                 <span className={styles.hueDegree}>{Math.round(preference.custom.hue)}°</span>
               </span>
               <label className={styles.hexInputWrap}>
@@ -415,7 +360,7 @@ export function PalettePicker({
                   value={hexDraft ?? customActive.theme}
                   maxLength={7}
                   spellCheck={false}
-                  aria-label="Primary accent hex"
+                  aria-label={t("settings.appearance.palette.primaryHexAria")}
                   onChange={(e) => {
                     const next = e.target.value;
                     setHexDraft(next);
@@ -440,7 +385,7 @@ export function PalettePicker({
                 min={0}
                 max={359}
                 value={Math.round(preference.custom.hue)}
-                aria-label="Primary accent hue"
+                aria-label={t("settings.appearance.palette.primaryHueAria")}
                 onChange={(e) => {
                   setHexDraft(null);
                   updateCustom({ hue: Number(e.target.value) }, false);
@@ -449,7 +394,10 @@ export function PalettePicker({
             </div>
 
             <div className={styles.anchorRow}>
-              <fieldset className={styles.anchorDots} aria-label="Quick hue anchors">
+              <fieldset
+                className={styles.anchorDots}
+                aria-label={t("settings.appearance.palette.quickAnchorsAria")}
+              >
                 {QUICK_HUE_ANCHORS.map((anchor) => (
                   <button
                     key={anchor.name}
@@ -468,7 +416,7 @@ export function PalettePicker({
               </fieldset>
 
               <div className={styles.benchSegmented} style={{ width: 196 }}>
-                {CHROMA_OPTIONS.map((opt) => (
+                {chromaOptions.map((opt) => (
                   <button
                     key={opt.value}
                     type="button"
@@ -485,9 +433,11 @@ export function PalettePicker({
 
           <div className={styles.benchTwoCol}>
             <div className={styles.benchGroup}>
-              <span className={styles.benchLabel}>Companion harmony</span>
+              <span className={styles.benchLabel}>
+                {t("settings.appearance.palette.companionHarmony")}
+              </span>
               <div className={styles.benchSegmented}>
-                {HARMONY_OPTIONS.map((opt) => (
+                {harmonyOptions.map((opt) => (
                   <button
                     key={opt.value}
                     type="button"
@@ -502,9 +452,11 @@ export function PalettePicker({
             </div>
 
             <div className={styles.benchGroup}>
-              <span className={styles.benchLabel}>Surface tint</span>
+              <span className={styles.benchLabel}>
+                {t("settings.appearance.palette.surfaceTint")}
+              </span>
               <div className={styles.benchSegmented}>
-                {TINT_OPTIONS.map((opt) => (
+                {tintOptions.map((opt) => (
                   <button
                     key={opt.value}
                     type="button"
@@ -534,10 +486,10 @@ export function PalettePicker({
                     if (e.key === "Enter") handleApplyImport();
                   }}
                   placeholder='{"v":1,"accent":"#8287F7","harmony":"analogous","chroma":"balanced","tint":"subtle"}'
-                  aria-label="Theme JSON recipe"
+                  aria-label={t("settings.appearance.palette.recipeAria")}
                 />
                 <button type="button" className={styles.benchActionBtn} onClick={handleApplyImport}>
-                  Apply
+                  {t("common.actions.apply")}
                 </button>
               </div>
               {importError && <span className={styles.importError}>{importError}</span>}
@@ -547,13 +499,17 @@ export function PalettePicker({
           <div className={styles.benchFooter}>
             <div className={styles.contrastBadges}>
               <span className={styles.contrastPill}>
-                Dark <span className={styles.contrastOk}>{darkRatio.toFixed(1)}:1 AA</span>
+                {t("settings.appearance.theme.dark")}{" "}
+                <span className={styles.contrastOk}>{darkRatio.toFixed(1)}:1 AA</span>
               </span>
               <span className={styles.contrastPill}>
-                Light <span className={styles.contrastOk}>{lightRatio.toFixed(1)}:1 AA</span>
+                {t("settings.appearance.theme.light")}{" "}
+                <span className={styles.contrastOk}>{lightRatio.toFixed(1)}:1 AA</span>
               </span>
               {inputClamped && (
-                <span className={styles.clampedHint}>Auto-calibrated for contrast</span>
+                <span className={styles.clampedHint}>
+                  {t("settings.appearance.palette.autoCalibrated")}
+                </span>
               )}
             </div>
 
@@ -564,7 +520,9 @@ export function PalettePicker({
                 onClick={() => void handleCopyJson()}
               >
                 {copiedJson ? <Check size={12} /> : <Copy size={12} />}
-                {copiedJson ? "Copied" : "Copy JSON"}
+                {copiedJson
+                  ? t("common.actions.copied")
+                  : t("settings.appearance.palette.copyJson")}
               </button>
               <button
                 type="button"
@@ -575,7 +533,7 @@ export function PalettePicker({
                 }}
               >
                 <Download size={12} />
-                Import
+                {t("common.actions.import")}
               </button>
               <button
                 type="button"
@@ -587,7 +545,7 @@ export function PalettePicker({
                 }}
               >
                 <RotateCcw size={12} />
-                Reset
+                {t("common.actions.reset")}
               </button>
             </div>
           </div>
@@ -625,11 +583,23 @@ export function ThemeMenuTrigger({
   showLabel?: boolean;
   iconSize?: number;
 }) {
-  const label = themePreferenceLabel(preference);
+  const { t } = useT();
+  const localizedThemeLabel = (pref: ThemePreference): string =>
+    pref === "system"
+      ? t("settings.appearance.theme.system")
+      : pref === "dark"
+        ? t("settings.appearance.theme.dark")
+        : t("settings.appearance.theme.light");
+
+  const label = localizedThemeLabel(preference);
+  const resolvedSystemLabel =
+    systemTheme === "dark"
+      ? t("settings.appearance.theme.dark")
+      : t("settings.appearance.theme.light");
   const title =
     preference === "system"
-      ? `Appearance: System (${systemTheme === "dark" ? "Dark" : "Light"})`
-      : `Appearance: ${label}`;
+      ? t("settings.appearance.theme.menuTitleSystem", { resolved: resolvedSystemLabel })
+      : t("settings.appearance.theme.menuTitle", { label });
   const effectiveTheme = resolvedTheme ?? (preference === "system" ? systemTheme : preference);
 
   return (
@@ -659,13 +629,11 @@ export function ThemeMenuTrigger({
                 <Menu.RadioItem key={opt} value={opt} className={styles.menuItem}>
                   <span className={styles.menuItemLeft}>
                     {renderThemeIcon(opt, 13)}
-                    <span>{themePreferenceLabel(opt)}</span>
+                    <span>{localizedThemeLabel(opt)}</span>
                   </span>
                   <span className={styles.menuItemRight}>
                     {opt === "system" && (
-                      <span className={styles.menuItemMeta}>
-                        {systemTheme === "dark" ? "Dark" : "Light"}
-                      </span>
+                      <span className={styles.menuItemMeta}>{resolvedSystemLabel}</span>
                     )}
                     <Menu.RadioItemIndicator className={styles.activeDot} />
                   </span>
@@ -676,7 +644,10 @@ export function ThemeMenuTrigger({
             {palettePreference && onPaletteChange && (
               <>
                 <div className={styles.menuDivider} />
-                <fieldset className={styles.quickSwatchRow} aria-label="Quick color palette">
+                <fieldset
+                  className={styles.quickSwatchRow}
+                  aria-label={t("settings.appearance.palette.quickAria")}
+                >
                   {PALETTE_PRESET_ORDER.map((id) => {
                     const preset = CURATED_PALETTE_PRESETS[id];
                     const colors = preset[effectiveTheme];
@@ -711,8 +682,10 @@ export function ThemeMenuTrigger({
                         type="button"
                         className={styles.quickSwatchBtn}
                         data-active={active}
-                        title={`Custom (${Math.round(palettePreference.custom.hue)}°)`}
-                        aria-label="Custom palette"
+                        title={t("settings.appearance.palette.customTitle", {
+                          hue: Math.round(palettePreference.custom.hue),
+                        })}
+                        aria-label={t("settings.appearance.palette.custom")}
                         onClick={() => onPaletteChange({ ...palettePreference, id: "custom" })}
                       >
                         <span

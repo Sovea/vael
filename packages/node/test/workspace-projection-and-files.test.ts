@@ -252,6 +252,30 @@ describe("Task Files Sandbox (listTaskFiles & readTaskFile)", () => {
       "file:README.md",
       "file:spec.md",
     ]);
+    const entryByPath = new Map(rootList.entries.map((e) => [e.path, e]));
+    const taskDirReal = await realpath(path.join(dataDir, "tasks", taskId));
+    expect(entryByPath.get("artifacts")?.absolutePath).toBe(path.join(taskDirReal, "artifacts"));
+    expect(entryByPath.get("spec.md")?.absolutePath).toBe(path.join(taskDirReal, "spec.md"));
+    expect(entryByPath.get("README.md")?.absolutePath).toBe(
+      path.join(taskDirReal, "workspace", "README.md"),
+    );
+
+    // Nested repo files include resolved absolute paths (even when mounted via symlink)
+    const directRepoDir = path.join(tmpRoot, "direct-repo");
+    await mkdir(directRepoDir, { recursive: true });
+    await writeFile(path.join(directRepoDir, "hello.ts"), "export const x = 1;\n", "utf8");
+    await symlink(
+      directRepoDir,
+      path.join(dataDir, "tasks", taskId, "workspace", "repos", "linked"),
+    );
+    const linkedList = await listTaskFiles(dataDir, {
+      taskId,
+      relativeDir: "repos/linked",
+      showHidden: false,
+    });
+    expect(linkedList.entries[0]?.absolutePath).toBe(
+      path.join(await realpath(directRepoDir), "hello.ts"),
+    );
 
     // With showHidden: true, .hidden-note appears, but .git / .env.task / escaping symlink never appear
     const hiddenList = await listTaskFiles(dataDir, { taskId, relativeDir: "", showHidden: true });

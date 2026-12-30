@@ -28,6 +28,7 @@ import {
   type NodeOpenTerminalRequest,
   type NodeProxyConfig,
   type NodePruneCheckpointsRequest,
+  type NodePruneMergedBranchesRequest,
   type NodeReadTaskFileRawRequest,
   type NodeReadTaskFileRequest,
   type NodeReattachRunRequest,
@@ -37,15 +38,19 @@ import {
   type NodeRetargetMountRequest,
   NodeSelfUpdateRequestSchema,
   type NodeSelfUpdateResult,
+  type NodeStorageUsageRequest,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
   type PermissionMode,
   PROTOCOL_VERSION,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
+  type RespondRunElicitationInput,
   VaelError,
 } from "@vael/shared";
+import type { Logger } from "pino";
 import WebSocket from "ws";
 import { LocalInProcessNode, type LocalNodeOptions } from "./local-node.js";
 import {
@@ -65,6 +70,7 @@ const FINISHED_RUN_TTL_MS = 60 * 60 * 1000;
 
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 export const DEFAULT_HUB_REQUEST_TIMEOUT_MS = 30_000;
+export const DEFAULT_SELF_UPDATE_WATCHDOG_MS = 180_000;
 
 interface ManagedRunEntry {
   runId: string;
@@ -76,16 +82,23 @@ interface ManagedRunEntry {
   hasTerminalEvent: boolean;
   events: NodeBufferedRunEvent[];
   pendingPermissions: Map<string, PendingPermissionRequest>;
+  pendingElicitations: Map<string, PendingElicitationRequest>;
   finishedAt: number | null;
+}
+
+export interface NodeDrainCompleteInfo {
+  restartOnExit: boolean;
 }
 
 export interface NodeRpcSessionOptions extends LocalNodeOptions {
   heartbeatIntervalMs?: number;
   hubLivenessTimeoutMs?: number;
   hubRequestTimeoutMs?: number;
+  selfUpdateWatchdogMs?: number;
   keepProcessAlive?: boolean;
   mcpBinPath?: string;
-  onDrainComplete?: () => void;
+  onDrainComplete?: (info: NodeDrainCompleteInfo) => void;
+  spawnUpdaterFn?: typeof spawnDetachedPackageUpdater;
 }
 
 /**
@@ -99,16 +112,20 @@ export class NodeRpcSession {
   private readonly heartbeatIntervalMs: number;
   private readonly hubLivenessTimeoutMs: number;
   private readonly hubRequestTimeoutMs: number;
+  private readonly selfUpdateWatchdogMs: number;
   private readonly keepProcessAlive: boolean;
   private readonly mcpBinPath: string;
   private readonly dataDir: string;
-  private readonly onDrainComplete?: () => void;
+  private readonly logger?: Logger;
+  private readonly onDrainComplete?: (info: NodeDrainCompleteInfo) => void;
   private readonly customSelfUpdateHandler?: (input: {
     targetVersion: string;
     registryUrl?: string;
     waitForIdle: boolean;
     proxy?: NodeProxyConfig;
   }) => Promise<NodeSelfUpdateResult>;
+  private readonly spawnUpdaterFn: typeof spawnDetachedPackageUpdater;
+  private selfUpdateWatchdog: ReturnType<typeof setTimeout> | null = null;
   private hubCapabilities = new Set<string>();
   private pendingSelfUpdate: {
     targetVersion: string;
@@ -123,6 +140,7 @@ export class NodeRpcSession {
   private lastHubActivityAt = Date.now();
   private draining = false;
   private exitWhenIdle = false;
+  private restartOnExit = false;
   private drainExitScheduled = false;
   private rpcSeq = 1;
   private readonly managedRuns = new Map<string, ManagedRunEntry>();
@@ -143,15 +161,30 @@ export class NodeRpcSession {
       ...this.localNode.descriptor,
       transport: "ws",
     };
+    this.logger = options.logger?.child({ component: "rpc-session" });
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.hubLivenessTimeoutMs = options.hubLivenessTimeoutMs ?? this.heartbeatIntervalMs * 3;
     this.hubRequestTimeoutMs = options.hubRequestTimeoutMs ?? DEFAULT_HUB_REQUEST_TIMEOUT_MS;
+    this.selfUpdateWatchdogMs = options.selfUpdateWatchdogMs ?? DEFAULT_SELF_UPDATE_WATCHDOG_MS;
     this.keepProcessAlive = options.keepProcessAlive ?? false;
     this.mcpBinPath = options.mcpBinPath ?? defaultNodeMcpBinPath();
     this.dataDir = options.dataDir;
     this.onDrainComplete = options.onDrainComplete;
     this.customSelfUpdateHandler = options.onSelfUpdate;
+    this.spawnUpdaterFn = options.spawnUpdaterFn ?? spawnDetachedPackageUpdater;
     this.mcpBridge = new NodeMcpTunnelBridge((req) => this.proxyMcpRequestToHub(req));
+    this.localNode.setFallbackHandoffResolver(async (runId, dispatchId) => {
+      try {
+        const res = (await this.sendHubRequest(
+          "hub.getRunFallbackHandoff",
+          { runId, dispatchId },
+          15_000,
+        )) as { markdown?: string | null } | null;
+        return typeof res?.markdown === "string" ? res.markdown : null;
+      } catch {
+        return null;
+      }
+    });
     primeToolchainEnvIfStripped();
     this.unsubscribeTerminalEvents = this.localNode.subscribeTerminalEvents({
       onOutput: (event) => {
@@ -191,17 +224,23 @@ export class NodeRpcSession {
         latestEventSeq: entry.nextSeq - 1,
         ackedEventSeq: entry.ackedSeq,
         pendingPermissions: [...entry.pendingPermissions.values()],
+        pendingElicitations: [...entry.pendingElicitations.values()],
       });
     }
     return out;
   }
 
-  requestDrain(exitWhenIdle = false): NodeDrainResult {
+  requestDrain(exitWhenIdle = false, restartOnExit = false): NodeDrainResult {
     this.draining = true;
     if (exitWhenIdle) {
       this.exitWhenIdle = true;
     }
+    if (restartOnExit) {
+      this.restartOnExit = true;
+    }
     const activeRuns = this.getActiveRunCount();
+    // Immediately release idle warm ACP processes so draining nodes drop memory and exit cleanly.
+    void this.localNode.acpAdapter.disposeWarmPools().catch(() => {});
     this.sendNotification("node.statusUpdate", {
       nodeId: this.descriptor.id,
       status: "draining",
@@ -213,6 +252,46 @@ export class NodeRpcSession {
       activeRuns,
       exiting,
     };
+  }
+
+  cancelDrain(): NodeDrainResult {
+    this.clearSelfUpdateWatchdog();
+    this.pendingSelfUpdate = null;
+    this.draining = false;
+    this.exitWhenIdle = false;
+    this.restartOnExit = false;
+    this.drainExitScheduled = false;
+    const activeRuns = this.getActiveRunCount();
+    this.sendNotification("node.statusUpdate", {
+      nodeId: this.descriptor.id,
+      status: "online",
+      activeRuns,
+    });
+    return {
+      draining: false,
+      activeRuns,
+      exiting: false,
+    };
+  }
+
+  private clearSelfUpdateWatchdog(): void {
+    if (this.selfUpdateWatchdog) {
+      clearTimeout(this.selfUpdateWatchdog);
+      this.selfUpdateWatchdog = null;
+    }
+  }
+
+  private armSelfUpdateWatchdog(targetVersion: string): void {
+    this.clearSelfUpdateWatchdog();
+    this.selfUpdateWatchdog = setTimeout(() => {
+      this.selfUpdateWatchdog = null;
+      if (!this.draining || this.pendingSelfUpdate) return;
+      console.error(
+        `[${BRAND.nodeBin}] Self-update to ${targetVersion} did not restart this node within ${Math.round(this.selfUpdateWatchdogMs / 1000)}s; clearing draining state. Inspect updater.log in ${this.dataDir}.`,
+      );
+      this.cancelDrain();
+    }, this.selfUpdateWatchdogMs);
+    this.selfUpdateWatchdog.unref();
   }
 
   /**
@@ -323,6 +402,7 @@ export class NodeRpcSession {
   }
 
   async dispose(): Promise<void> {
+    this.clearSelfUpdateWatchdog();
     await this.closeSocket();
     this.unsubscribeTerminalEvents();
     this.localNode.terminalManager.closeAll();
@@ -443,15 +523,21 @@ export class NodeRpcSession {
 
     // Mark draining immediately so the Hub stops dispatching new runs during package installation.
     this.requestDrain(false);
-    spawnDetachedPackageUpdater({
-      kind: "node",
-      packageName: meta.packageName,
-      targetVersion: input.targetVersion,
-      registryUrl,
-      updateStrategy: strategy,
-      dataDir: this.dataDir,
-      proxy: input.proxy,
-    });
+    try {
+      this.spawnUpdaterFn({
+        kind: "node",
+        packageName: meta.packageName,
+        targetVersion: input.targetVersion,
+        registryUrl,
+        updateStrategy: strategy,
+        dataDir: this.dataDir,
+        proxy: input.proxy,
+      });
+    } catch (err) {
+      this.cancelDrain();
+      throw err;
+    }
+    this.armSelfUpdateWatchdog(input.targetVersion);
     return {
       ok: true,
       status: "scheduled",
@@ -475,20 +561,30 @@ export class NodeRpcSession {
     if (pendingUpdate) {
       // Keep the drained node process alive while the detached updater installs the new package
       // and invokes `<cli> node restart` (so a transient install failure never strands the node).
-      spawnDetachedPackageUpdater({
-        kind: "node",
-        packageName: pendingUpdate.packageName,
-        targetVersion: pendingUpdate.targetVersion,
-        registryUrl: pendingUpdate.registryUrl,
-        updateStrategy: pendingUpdate.updateStrategy,
-        dataDir: this.dataDir,
-        proxy: pendingUpdate.proxy,
-      });
+      try {
+        this.spawnUpdaterFn({
+          kind: "node",
+          packageName: pendingUpdate.packageName,
+          targetVersion: pendingUpdate.targetVersion,
+          registryUrl: pendingUpdate.registryUrl,
+          updateStrategy: pendingUpdate.updateStrategy,
+          dataDir: this.dataDir,
+          proxy: pendingUpdate.proxy,
+        });
+        this.armSelfUpdateWatchdog(pendingUpdate.targetVersion);
+      } catch (err) {
+        console.error(
+          `[${BRAND.nodeBin}] Failed to launch deferred updater for ${pendingUpdate.targetVersion}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        this.cancelDrain();
+        return false;
+      }
       return true;
     }
+    const restartOnExit = this.restartOnExit;
     const timer = setTimeout(() => {
       void this.dispose().finally(() => {
-        this.onDrainComplete?.();
+        this.onDrainComplete?.({ restartOnExit });
       });
     }, 50);
     timer.unref();
@@ -624,6 +720,7 @@ export class NodeRpcSession {
       hasTerminalEvent: false,
       events: [],
       pendingPermissions: new Map(),
+      pendingElicitations: new Map(),
       finishedAt: null,
     };
     this.managedRuns.set(input.runId, entry);
@@ -643,6 +740,14 @@ export class NodeRpcSession {
               request,
             });
           },
+          (request) => {
+            entry.pendingElicitations.set(request.requestId, request);
+            this.sendNotification("node.elicitationRequest", {
+              runId: input.runId,
+              dispatchId: input.dispatchId,
+              request,
+            });
+          },
         ),
       )
       .catch((err) => {
@@ -657,6 +762,7 @@ export class NodeRpcSession {
         entry.status = "finished";
         entry.finishedAt = Date.now();
         entry.pendingPermissions.clear();
+        entry.pendingElicitations.clear();
         if (!entry.hasTerminalEvent) {
           this.pushBufferedRunEvent(entry, {
             kind: "finished",
@@ -679,6 +785,7 @@ export class NodeRpcSession {
         latestEventSeq: 0,
         events: [],
         pendingPermissions: [],
+        pendingElicitations: [],
       };
     }
 
@@ -689,6 +796,7 @@ export class NodeRpcSession {
       latestEventSeq: entry.nextSeq - 1,
       events,
       pendingPermissions: [...entry.pendingPermissions.values()],
+      pendingElicitations: [...entry.pendingElicitations.values()],
     };
   }
 
@@ -734,8 +842,15 @@ export class NodeRpcSession {
     if (!reqResult.success) return;
     const req = reqResult.data;
 
+    const rpcStartedAt = Date.now();
     try {
       const result = await this.dispatchHubCommand(req.method, req.params);
+      const durationMs = Date.now() - rpcStartedAt;
+      if (durationMs >= 1_000) {
+        this.logger?.warn({ method: req.method, durationMs }, "Slow incoming node RPC");
+      } else {
+        this.logger?.debug({ method: req.method, durationMs }, "Handled incoming node RPC");
+      }
       const resp: JsonRpcSuccessResponse = {
         jsonrpc: "2.0",
         id: req.id,
@@ -743,12 +858,18 @@ export class NodeRpcSession {
       };
       this.ws?.send(JSON.stringify(resp));
     } catch (err) {
+      const durationMs = Date.now() - rpcStartedAt;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.logger?.warn(
+        { method: req.method, durationMs, err: errMsg },
+        "Incoming node RPC failed",
+      );
       const resp: JsonRpcErrorResponse = {
         jsonrpc: "2.0",
         id: req.id,
         error: isVaelError(err)
           ? { code: err.rpcCode, message: err.message, data: err.toJSON() }
-          : { code: -32603, message: err instanceof Error ? err.message : String(err) },
+          : { code: -32603, message: errMsg },
       };
       this.ws?.send(JSON.stringify(resp));
     }
@@ -911,7 +1032,7 @@ export class NodeRpcSession {
         return this.ackManagedRunEvents(params as NodeAckRunEventsRequest);
       case "node.drain": {
         const p = (params ?? {}) as NodeDrainRequest;
-        return this.requestDrain(Boolean(p.exitWhenIdle));
+        return this.requestDrain(Boolean(p.exitWhenIdle), Boolean(p.restartOnExit));
       }
       case "node.selfUpdate": {
         const parsed = NodeSelfUpdateRequestSchema.parse(params ?? {});
@@ -936,6 +1057,13 @@ export class NodeRpcSession {
               request,
             });
           },
+          (request) => {
+            this.sendNotification("node.elicitationRequest", {
+              runId: input.runId,
+              dispatchId: input.dispatchId,
+              request,
+            });
+          },
         );
         return { ok: true };
       }
@@ -948,6 +1076,17 @@ export class NodeRpcSession {
         const managed = this.managedRuns.get(p.runId);
         managed?.pendingPermissions.delete(p.requestId);
         await this.localNode.respondRunPermission(p.runId, p.requestId, p.response);
+        return { ok: true };
+      }
+      case "node.respondRunElicitation": {
+        const p = params as {
+          runId: string;
+          requestId: string;
+          response: RespondRunElicitationInput;
+        };
+        const managed = this.managedRuns.get(p.runId);
+        managed?.pendingElicitations.delete(p.requestId);
+        await this.localNode.respondRunElicitation(p.runId, p.requestId, p.response);
         return { ok: true };
       }
       case "node.updateRunPermissionMode": {
@@ -1003,6 +1142,10 @@ export class NodeRpcSession {
         return await this.localNode.cleanupTask(params as NodeCleanupTaskRequest);
       case "node.reconcile":
         return await this.localNode.reconcile(params as NodeReconcileRequest);
+      case "node.getStorageUsage":
+        return await this.localNode.getStorageUsage(params as NodeStorageUsageRequest);
+      case "node.pruneMergedBranches":
+        return await this.localNode.pruneMergedBranches(params as NodePruneMergedBranchesRequest);
       default:
         throw new Error(`Unknown node RPC method '${method}'`);
     }

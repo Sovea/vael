@@ -71,10 +71,10 @@ export class VaelNodeWsClient {
   constructor(options: VaelNodeWsClientOptions) {
     this.session = new NodeRpcSession({
       ...options,
-      onDrainComplete: () => {
+      onDrainComplete: (info) => {
         this.stopped = true;
         this.clearReconnectTimer();
-        options.onDrainComplete?.();
+        options.onDrainComplete?.(info);
       },
     });
     this.localNode = this.session.localNode;
@@ -100,8 +100,12 @@ export class VaelNodeWsClient {
     return this.session.getManagedRunSummaries();
   }
 
-  requestDrain(exitWhenIdle = false): NodeDrainResult {
-    return this.session.requestDrain(exitWhenIdle);
+  requestDrain(exitWhenIdle = false, restartOnExit = false): NodeDrainResult {
+    return this.session.requestDrain(exitWhenIdle, restartOnExit);
+  }
+
+  cancelDrain(): NodeDrainResult {
+    return this.session.cancelDrain();
   }
 
   async connect(): Promise<void> {

@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import type { DecisionRecord } from "@vael/shared";
 import * as m from "motion/react-m";
 import { useCallback, useEffect, useId, useState } from "react";
@@ -21,6 +22,7 @@ export function DecisionCard({
   isPrimaryPending: boolean;
   notice?: string;
 }) {
+  const { t } = useT();
   const refreshTasks = useVaelStore((s) => s.refreshTasks);
   const plateLayoutId = useId();
   const [selected, setSelected] = useState<string>(
@@ -113,7 +115,9 @@ export function DecisionCard({
             {isSuperseded ? (
               <>
                 <span style={{ color: "var(--text-muted)" }}>·</span>
-                <span style={{ color: "var(--text-muted)", fontSize: 11.5 }}>Superseded</span>
+                <span style={{ color: "var(--text-muted)", fontSize: 11.5 }}>
+                  {t("tasks.decision.superseded")}
+                </span>
               </>
             ) : (
               selectedLabel && (
@@ -128,7 +132,7 @@ export function DecisionCard({
           </div>
           {isSuperseded && decision.supersededReason ? (
             <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
-              Reason: {decision.supersededReason}
+              {t("tasks.decision.reason", { reason: decision.supersededReason })}
             </span>
           ) : (
             decision.answerText && (
@@ -191,7 +195,9 @@ export function DecisionCard({
                       )}
                       <span className={ui.optionLabel}>{opt.label}</span>
                     </span>
-                    {opt.recommended && <span className={ui.optionRecText}>Recommended</span>}
+                    {opt.recommended && (
+                      <span className={ui.optionRecText}>{t("tasks.decision.recommended")}</span>
+                    )}
                   </div>
                   {opt.description && (
                     <span
@@ -215,7 +221,7 @@ export function DecisionCard({
       {decision.allowFreeform && (
         <input
           className={ui.input}
-          placeholder="Add guidance or custom instructions (optional)..."
+          placeholder={t("tasks.decision.freeformPlaceholder")}
           value={answerText}
           onChange={(e) => setAnswerText(e.target.value)}
         />
@@ -223,7 +229,7 @@ export function DecisionCard({
 
       <div className={ui.rowBetween}>
         <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-          {isPrimaryPending ? "Press 1–9 to pick · ⌘↵ to confirm" : ""}
+          {isPrimaryPending ? t("tasks.decision.keyboardHint") : ""}
         </span>
         <button
           type="button"
@@ -231,7 +237,7 @@ export function DecisionCard({
           disabled={submitting || (!selected && !answerText.trim())}
           onClick={() => void submit("pointer")}
         >
-          {submitting ? "Resuming..." : "Confirm & resume"}
+          {submitting ? t("tasks.decision.resuming") : t("tasks.decision.confirmAndResume")}
         </button>
       </div>
     </m.div>

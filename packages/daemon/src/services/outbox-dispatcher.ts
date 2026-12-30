@@ -38,10 +38,15 @@ interface OutboxLaneSpec {
  * Command semantics live with their owning services, which register a handler per command type;
  * command types without a handler are dead on arrival.
  */
+const OUTBOX_PAYLOAD_RETENTION_MS = 5 * 60 * 1000;
+const OUTBOX_ROW_RETENTION_MS = 24 * 60 * 60 * 1000;
+const OUTBOX_PRUNE_INTERVAL_MS = 10 * 60 * 1000;
+
 export class OutboxDispatcher extends ControlPlaneService {
   /** Per-lane outbox delivery mutex (`node:<nodeId>:cancel` or `node:<nodeId>:task:<taskId>`). */
   private readonly outboxLock = new KeyedAsyncLock();
   private readonly handlers = new Map<string, OutboxCommandHandler>();
+  private lastPrunedAt = 0;
 
   registerHandler(commandType: OutboxCommandType, handler: OutboxCommandHandler): void {
     if (this.handlers.has(commandType)) {
@@ -97,7 +102,45 @@ export class OutboxDispatcher extends ControlPlaneService {
       .all()
       .map((r) => r.nodeId);
     const acked = await Promise.all(dueNodeIds.map((nodeId) => this.flushNodeOutbox(nodeId)));
+    const now = Date.now();
+    if (now - this.lastPrunedAt >= OUTBOX_PRUNE_INTERVAL_MS) {
+      this.pruneSettledOutboxCommands(now);
+    }
     return acked.reduce((sum, n) => sum + n, 0);
+  }
+
+  /**
+   * Reclaims space from settled (`acked` / `dead`) outbox commands so large `start_run`
+   * handoff payloads do not accumulate indefinitely in SQLite. Recent commands keep their
+   * payloads briefly for diagnostics and tests, older settled payloads are scrubbed to `{}`,
+   * and rows older than 24h are deleted.
+   */
+  pruneSettledOutboxCommands(now = Date.now()): { scrubbed: number; deleted: number } {
+    if (!this.ctx.sqlite.open) return { scrubbed: 0, deleted: 0 };
+    this.lastPrunedAt = now;
+    const deleteCutoff = now - OUTBOX_ROW_RETENTION_MS;
+    const scrubCutoff = now - OUTBOX_PAYLOAD_RETENTION_MS;
+    const deleted = this.ctx.db
+      .delete(outboxCommands)
+      .where(
+        and(
+          inArray(outboxCommands.status, ["acked", "dead"]),
+          lte(outboxCommands.updatedAt, deleteCutoff),
+        ),
+      )
+      .run().changes;
+    const scrubbed = this.ctx.db
+      .update(outboxCommands)
+      .set({ payloadJson: "{}" })
+      .where(
+        and(
+          inArray(outboxCommands.status, ["acked", "dead"]),
+          lte(outboxCommands.updatedAt, scrubCutoff),
+          ne(outboxCommands.payloadJson, "{}"),
+        ),
+      )
+      .run().changes;
+    return { scrubbed, deleted };
   }
 
   /**
@@ -118,6 +161,7 @@ export class OutboxDispatcher extends ControlPlaneService {
         "Re-queued in-flight outbox commands after restart",
       );
     }
+    this.pruneSettledOutboxCommands(now);
     return res.changes;
   }
 

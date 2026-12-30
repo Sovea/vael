@@ -6,13 +6,13 @@ import {
   readdir,
   readlink,
   realpath,
-  rm,
   unlink,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
 import {
   BRAND,
+  type BranchCleanupPolicy,
   type LegacyDirectMount,
   type MountGitStatus,
   type NodeCleanupTaskRequest,
@@ -21,16 +21,24 @@ import {
   type NodeListRepoRefsRequest,
   type NodeMountRepoRequest,
   type NodeMountRepoResult,
+  type NodePrunableBranch,
+  type NodePruneMergedBranchesRequest,
+  type NodePruneMergedBranchesResult,
   type NodeReconcileRequest,
   type NodeReconcileResult,
   type NodeRetargetMountRequest,
   type NodeRetargetMountResult,
+  type NodeStorageUsageRequest,
+  type NodeStorageUsageResult,
+  type NodeStorageWorktreeEntry,
   type NodeUnmountRepoRequest,
+  type PreservedBranchInfo,
   type RepoRefsResult,
   shortTaskId,
   VaelError,
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
+import type { Logger } from "pino";
 
 import {
   execGit,
@@ -45,7 +53,11 @@ import {
 import { linkDirectory } from "./platform/fs-security.js";
 import { isProcessGroupAlive, terminateProcessGroup } from "./process-groups.js";
 import { isGitDirectory } from "./repo-fs.js";
+import { TrashReaper } from "./trash-reaper.js";
 import { projectWorkspaceContext, removeTrackedDirectMount } from "./workspace-projection.js";
+
+const VERIFIED_CLEAN_WINDOW_MS = 30_000;
+const SQUASH_CHERRY_TIMEOUT_MS = 5_000;
 
 async function pathExists(p: string): Promise<boolean> {
   try {
@@ -62,6 +74,193 @@ async function lstatOrNull(p: string): Promise<import("node:fs").Stats | null> {
   } catch {
     return null;
   }
+}
+
+async function getDirectorySizeBytes(rootPath: string): Promise<number> {
+  const rootStat = await lstatOrNull(rootPath);
+  if (!rootStat) return 0;
+  if (rootStat.isSymbolicLink()) return 0;
+  if (!rootStat.isDirectory()) return rootStat.size;
+
+  let total = 0;
+  const stack: string[] = [rootPath];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    if (!dir) continue;
+    let entries: import("node:fs").Dirent[];
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile()) {
+        const st = await lstatOrNull(full);
+        if (st && !st.isSymbolicLink()) {
+          total += st.size;
+        }
+      }
+    }
+  }
+  return total;
+}
+
+function isVaelManagedBranch(branchName: string): boolean {
+  return branchName.startsWith(`${BRAND.branchPrefix}/`) || branchName.startsWith("vael/");
+}
+
+/**
+ * Determines with zero false positives whether a Vael-managed local branch is already merged
+ * into the repository's default branch / `origin/<default>` / `baseRef`:
+ * - Resolves and deduplicates all candidate targets by commit SHA.
+ * - Stage 1 (Merge / Rebase / Fast-Forward / Unmodified Read-Only Branch): runs fast O(log N)
+ *   `git merge-base --is-ancestor <branch> <target>` across ALL unique targets (including `baseRef`)
+ *   before ever attempting expensive squash checks.
+ * - Stage 2 (Squash Merge): checks tree SHA equality first, then runs bounded `commit-tree` +
+ *   `git cherry` on the primary target only (falling back safely to "preserved" on timeout).
+ */
+async function isBranchSafelyMerged(
+  sourceGitDir: string,
+  branchName: string,
+  options?: { defaultBranch?: string | null; baseRef?: string | null },
+): Promise<{ merged: boolean; mergedInto: string | null; aheadCount: number }> {
+  const fullBranchRef = `refs/heads/${branchName}`;
+  const branchShaRes = await tryExecGit(
+    ["rev-parse", "--verify", "--quiet", `${fullBranchRef}^{commit}`],
+    sourceGitDir,
+  );
+  const branchSha = branchShaRes?.stdout.trim();
+  if (!branchSha) {
+    return { merged: false, mergedInto: null, aheadCount: 0 };
+  }
+
+  const candidateNames: string[] = [];
+  const addCandidate = (ref: string | null | undefined) => {
+    const trimmed = ref?.trim();
+    if (!trimmed || trimmed === branchName || trimmed === fullBranchRef) return;
+    if (!candidateNames.includes(trimmed)) {
+      candidateNames.push(trimmed);
+    }
+  };
+
+  if (options?.defaultBranch) {
+    addCandidate(`origin/${options.defaultBranch}`);
+    addCandidate(options.defaultBranch);
+  }
+  const originHead = await tryExecGit(
+    ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+    sourceGitDir,
+  );
+  if (originHead?.stdout.trim()) {
+    const ref = originHead.stdout.trim();
+    addCandidate(ref);
+    if (ref.startsWith("origin/")) {
+      addCandidate(ref.slice("origin/".length));
+    }
+  }
+  addCandidate("origin/main");
+  addCandidate("main");
+  addCandidate("origin/master");
+  addCandidate("master");
+  addCandidate(options?.baseRef);
+
+  const resolvedTargets = await Promise.all(
+    candidateNames.map(async (name) => {
+      const verified = await tryExecGit(
+        ["rev-parse", "--verify", "--quiet", `${name}^{commit}`],
+        sourceGitDir,
+      );
+      const sha = verified?.stdout.trim();
+      return sha ? { name, sha } : null;
+    }),
+  );
+
+  // Deduplicate targets by commit SHA so e.g. `origin/main` and `main` at the same commit are checked once.
+  const uniqueTargets: Array<{ name: string; sha: string }> = [];
+  const seenShas = new Set<string>();
+  for (const item of resolvedTargets) {
+    if (!item || seenShas.has(item.sha)) continue;
+    seenShas.add(item.sha);
+    uniqueTargets.push(item);
+  }
+  if (uniqueTargets.length === 0) {
+    return { merged: false, mergedInto: null, aheadCount: 0 };
+  }
+
+  // Stage 1: exact SHA match or fast ancestor check across ALL unique targets (including baseRef).
+  for (const target of uniqueTargets) {
+    if (target.sha === branchSha) {
+      return { merged: true, mergedInto: target.name, aheadCount: 0 };
+    }
+    const ancestor = await tryExecGit(
+      ["merge-base", "--is-ancestor", branchSha, target.sha],
+      sourceGitDir,
+    );
+    if (ancestor !== null) {
+      return { merged: true, mergedInto: target.name, aheadCount: 0 };
+    }
+  }
+
+  // Stage 2: zero-false-positive squash-merge equivalence on the primary target (plus baseRef if distinct).
+  const branchTreeRes = await tryExecGit(["rev-parse", `${branchSha}^{tree}`], sourceGitDir);
+  const branchTree = branchTreeRes?.stdout.trim();
+  const squashTargets = uniqueTargets.slice(0, 2);
+  if (branchTree) {
+    for (const target of squashTargets) {
+      const targetTreeRes = await tryExecGit(["rev-parse", `${target.sha}^{tree}`], sourceGitDir);
+      if (targetTreeRes?.stdout.trim() === branchTree) {
+        return { merged: true, mergedInto: target.name, aheadCount: 0 };
+      }
+
+      const mbRes = await tryExecGit(["merge-base", target.sha, branchSha], sourceGitDir);
+      const mb = mbRes?.stdout.trim();
+      if (!mb) continue;
+      const tempRes = await tryExecGit(
+        ["commit-tree", branchTree, "-p", mb, "-m", "_"],
+        sourceGitDir,
+      );
+      const tempCommit = tempRes?.stdout.trim();
+      if (!tempCommit) continue;
+      const cherryRes = await tryExecGit(
+        ["cherry", target.sha, tempCommit],
+        sourceGitDir,
+        SQUASH_CHERRY_TIMEOUT_MS,
+      );
+      if (cherryRes?.stdout.trim().startsWith("- ")) {
+        return { merged: true, mergedInto: target.name, aheadCount: 0 };
+      }
+    }
+  }
+
+  const primaryTarget = uniqueTargets[0];
+  let aheadCount = 1;
+  if (primaryTarget) {
+    const aheadRes = await tryExecGit(
+      ["rev-list", "--count", `${primaryTarget.sha}..${branchSha}`],
+      sourceGitDir,
+    );
+    const parsed = aheadRes?.stdout ? Number.parseInt(aheadRes.stdout.trim(), 10) : Number.NaN;
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      aheadCount = parsed;
+    }
+  }
+  return { merged: false, mergedInto: null, aheadCount };
+}
+
+async function listVaelLocalBranches(sourceGitDir: string): Promise<string[]> {
+  const res = await tryExecGit(
+    ["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+    sourceGitDir,
+  );
+  if (!res) return [];
+  return res.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((name) => name.length > 0 && isVaelManagedBranch(name));
 }
 
 async function canonicalPath(p: string): Promise<string> {
@@ -83,14 +282,35 @@ function readWorktreeStatus(worktreePath: string) {
 export class WorktreeManager {
   private readonly repoLock = new KeyedAsyncLock();
   private readonly workspaceLock = new KeyedAsyncLock();
+  private readonly logger?: Logger;
   readonly dataDir: string;
   readonly tasksDir: string;
   readonly repoPoolDir: string;
+  readonly trashReaper: TrashReaper;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, options?: { logger?: Logger }) {
     this.dataDir = path.resolve(dataDir);
     this.tasksDir = path.join(this.dataDir, "tasks");
     this.repoPoolDir = path.join(this.dataDir, "repo-pool");
+    this.logger = options?.logger;
+    this.trashReaper = new TrashReaper(this.dataDir, {
+      onReaped: ({ trashPath, durationMs, error }) => {
+        if (error) {
+          this.logger?.warn(
+            { trashPath, durationMs, err: error },
+            "TrashReaper failed to remove entry",
+          );
+        } else if (durationMs >= 5_000) {
+          this.logger?.info(
+            { trashPath, durationMs },
+            "TrashReaper completed large background removal",
+          );
+        } else {
+          this.logger?.debug({ trashPath, durationMs }, "TrashReaper removed entry");
+        }
+      },
+    });
+    void this.trashReaper.sweepStaleTrash();
   }
 
   getTaskDir(taskId: string): string {
@@ -101,7 +321,7 @@ export class WorktreeManager {
     return path.join(this.getTaskDir(taskId), "workspace");
   }
 
-  async ensureTaskWorkspace(input: {
+  private async ensureTaskWorkspaceFiles(input: {
     taskId: string;
     specMd: string;
     portSlot: { slotId: number; portBase: number; portEnd: number };
@@ -138,31 +358,43 @@ export class WorktreeManager {
         writeFile(envFilePath, envLines.join("\n"), "utf8"),
       ]);
 
-      await projectWorkspaceContext({
-        taskId: input.taskId,
-        workspaceDir,
-        specMd: input.specMd,
-        portSlot: input.portSlot,
-      });
-
       return { taskDir, workspaceDir, envFilePath };
     });
   }
 
-  async mountRepo(input: NodeMountRepoRequest): Promise<NodeMountRepoResult> {
-    return this.repoLock.withLock(input.repoId, async () => {
-      const { workspaceDir, envFilePath } = await this.ensureTaskWorkspace({
+  async ensureTaskWorkspace(input: {
+    taskId: string;
+    specMd: string;
+    portSlot: { slotId: number; portBase: number; portEnd: number };
+  }): Promise<{ taskDir: string; workspaceDir: string; envFilePath: string }> {
+    const created = await this.ensureTaskWorkspaceFiles(input);
+    await this.workspaceLock.withLock(input.taskId, () =>
+      projectWorkspaceContext({
         taskId: input.taskId,
+        workspaceDir: created.workspaceDir,
         specMd: input.specMd,
         portSlot: input.portSlot,
-      });
+      }),
+    );
+    return created;
+  }
 
-      const worktreePath = path.join(workspaceDir, "repos", input.mountSlug);
+  async mountRepo(input: NodeMountRepoRequest): Promise<NodeMountRepoResult> {
+    const mountStartedAt = Date.now();
+    let fetchMs = 0;
+    let checkoutMs = 0;
+    const { workspaceDir, envFilePath } = await this.ensureTaskWorkspaceFiles({
+      taskId: input.taskId,
+      specMd: input.specMd,
+      portSlot: input.portSlot,
+    });
+    const worktreePath = path.join(workspaceDir, "repos", input.mountSlug);
+    const mountMode = input.mountMode ?? "worktree";
+
+    const gitMountOutcome = await this.repoLock.withLock(input.repoId, async () => {
       if (await lstatOrNull(worktreePath)) {
         throw new VaelError("CONFLICT", `Worktree mount path already exists: ${worktreePath}`);
       }
-
-      const mountMode = input.mountMode ?? "worktree";
 
       const localExists = Boolean(
         input.sourceMode === "local" && input.localPath && (await pathExists(input.localPath)),
@@ -182,12 +414,6 @@ export class WorktreeManager {
           );
         }
 
-        let fetchWarning: string | null = null;
-        if (input.fetchRemote) {
-          const fetchRes = await tryFetchRemoteBestEffort(input.localPath, { isBare: false });
-          fetchWarning = fetchRes.warning;
-        }
-
         const [branchRes, fullHeadRes, shortHeadRes] = await Promise.all([
           tryExecGit(["symbolic-ref", "--short", "HEAD"], input.localPath),
           tryExecGit(["rev-parse", "HEAD"], input.localPath),
@@ -199,36 +425,14 @@ export class WorktreeManager {
 
         await linkDirectory(input.localPath, worktreePath);
 
-        const projected = await this.workspaceLock.withLock(input.taskId, () =>
-          projectWorkspaceContext({
-            taskId: input.taskId,
-            workspaceDir,
-            specMd: input.specMd,
-            portSlot: input.portSlot,
-            mountMetaBySlug: {
-              [input.mountSlug]: {
-                mountMode: "direct",
-                localPath: input.localPath ?? "",
-                branchName,
-                baseRef,
-              },
-            },
-          }),
-        );
-        const currentRepoDiscovery = projected.repos.find((r) => r.repoSlug === input.mountSlug);
-
         return {
-          worktreePath,
-          mountMode: "direct",
+          resolvedMode: "direct" as const,
           branchName,
           baseRef,
           headSha,
-          fetchWarning,
-          barePath: null,
-          workspaceDir,
-          envFilePath,
-          discoveredInstructions: currentRepoDiscovery?.instructionsFiles ?? [],
-          discoveredSkills: currentRepoDiscovery?.skills ?? [],
+          fetchWarning: null as string | null,
+          barePath: null as string | null,
+          copyEnvFiles: false,
         };
       }
 
@@ -242,6 +446,7 @@ export class WorktreeManager {
       let sourceGitDir: string;
       let barePath: string | null = input.barePath;
       let fetchWarning: string | null = null;
+      const targetFetchRef = input.baseRef?.trim() || input.defaultBranch;
 
       if (localExists && input.localPath) {
         sourceGitDir = input.localPath;
@@ -258,16 +463,35 @@ export class WorktreeManager {
           input.barePath ?? path.join(this.repoPoolDir, `${input.repoSlug}.git`);
         barePath = resolvedBarePath;
         if (!(await pathExists(resolvedBarePath))) {
+          const cloneStart = Date.now();
           await execGit(["clone", "--bare", input.remoteUrl, resolvedBarePath], this.repoPoolDir);
+          fetchMs += Date.now() - cloneStart;
         } else if (input.fetchRemote) {
-          const fetchRes = await tryFetchRemoteBestEffort(resolvedBarePath, { isBare: true });
+          const fetchStart = Date.now();
+          const fetchRes = await tryFetchRemoteBestEffort(resolvedBarePath, {
+            isBare: true,
+            targetRef: targetFetchRef,
+          });
+          fetchMs += Date.now() - fetchStart;
           fetchWarning = fetchRes.warning;
         }
         sourceGitDir = resolvedBarePath;
       }
 
-      if (input.fetchRemote && input.sourceMode === "local") {
-        const fetchRes = await tryFetchRemoteBestEffort(sourceGitDir, { isBare: false });
+      // Skip blocking remote fetch when branching directly from local HEAD with no explicit baseRef.
+      const needsRemoteFetchForLocal =
+        input.fetchRemote &&
+        input.sourceMode === "local" &&
+        !input.existingBranchName &&
+        (input.baseStrategy === "remote_default" || Boolean(input.baseRef?.trim()));
+
+      if (needsRemoteFetchForLocal) {
+        const fetchStart = Date.now();
+        const fetchRes = await tryFetchRemoteBestEffort(sourceGitDir, {
+          isBare: false,
+          targetRef: targetFetchRef,
+        });
+        fetchMs += Date.now() - fetchStart;
         fetchWarning = fetchRes.warning;
       }
 
@@ -287,6 +511,7 @@ export class WorktreeManager {
       );
 
       let branchName: string;
+      const checkoutStart = Date.now();
       if (input.existingBranchName) {
         const exists = await hasGitRef(sourceGitDir, `refs/heads/${input.existingBranchName}`);
         if (!exists) {
@@ -296,7 +521,10 @@ export class WorktreeManager {
           );
         }
         branchName = input.existingBranchName;
-        await execGit(["worktree", "add", worktreePath, branchName], sourceGitDir);
+        await execGit(
+          ["-c", "checkout.workers=0", "worktree", "add", worktreePath, branchName],
+          sourceGitDir,
+        );
       } else {
         const baseBranchName = `${BRAND.branchPrefix}/${shortTaskId(input.taskId)}/${input.mountSlug}`;
         branchName = baseBranchName;
@@ -307,59 +535,105 @@ export class WorktreeManager {
         }
 
         await execGit(
-          ["worktree", "add", "-b", branchName, worktreePath, resolvedBaseRef],
+          [
+            "-c",
+            "checkout.workers=0",
+            "worktree",
+            "add",
+            "-b",
+            branchName,
+            worktreePath,
+            resolvedBaseRef,
+          ],
           sourceGitDir,
         );
       }
+      checkoutMs = Date.now() - checkoutStart;
 
       const headShaRes = await tryExecGit(["rev-parse", "--short", "HEAD"], worktreePath);
       const headSha = headShaRes?.stdout || null;
 
-      // Copy configured untracked local env files from primary local repo into the new worktree
-      if (input.sourceMode === "local" && input.localPath && input.envCopyPatterns.length > 0) {
-        for (const relFile of input.envCopyPatterns) {
-          const normalizedRel = path.normalize(relFile);
-          if (normalizedRel.startsWith("..") || path.isAbsolute(normalizedRel)) continue;
-          const src = path.join(input.localPath, normalizedRel);
-          const dst = path.join(worktreePath, normalizedRel);
-          if ((await pathExists(src)) && !(await pathExists(dst))) {
-            await mkdir(path.dirname(dst), { recursive: true });
-            await copyFile(src, dst);
-          }
-        }
-      }
-
-      const projected = await this.workspaceLock.withLock(input.taskId, () =>
-        projectWorkspaceContext({
-          taskId: input.taskId,
-          workspaceDir,
-          specMd: input.specMd,
-          portSlot: input.portSlot,
-          mountMetaBySlug: {
-            [input.mountSlug]: {
-              mountMode: "worktree",
-              branchName,
-              baseRef: resolvedBaseRef,
-            },
-          },
-        }),
-      );
-      const currentRepoDiscovery = projected.repos.find((r) => r.repoSlug === input.mountSlug);
-
       return {
-        worktreePath,
-        mountMode: "worktree",
+        resolvedMode: "worktree" as const,
         branchName,
         baseRef: resolvedBaseRef,
         headSha,
         fetchWarning,
         barePath,
-        workspaceDir,
-        envFilePath,
-        discoveredInstructions: currentRepoDiscovery?.instructionsFiles ?? [],
-        discoveredSkills: currentRepoDiscovery?.skills ?? [],
+        copyEnvFiles: input.sourceMode === "local" && Boolean(input.localPath),
       };
     });
+
+    // Copy configured untracked local env files outside repoLock so concurrent mounts don't wait.
+    const envCopyStart = Date.now();
+    if (gitMountOutcome.copyEnvFiles && input.localPath && input.envCopyPatterns.length > 0) {
+      await Promise.all(
+        input.envCopyPatterns.map(async (relFile) => {
+          const normalizedRel = path.normalize(relFile);
+          if (normalizedRel.startsWith("..") || path.isAbsolute(normalizedRel)) return;
+          const src = path.join(input.localPath ?? "", normalizedRel);
+          const dst = path.join(worktreePath, normalizedRel);
+          if ((await pathExists(src)) && !(await pathExists(dst))) {
+            await mkdir(path.dirname(dst), { recursive: true });
+            await copyFile(src, dst);
+          }
+        }),
+      );
+    }
+    const envCopyMs = Date.now() - envCopyStart;
+
+    const projectStart = Date.now();
+    const projected = await this.workspaceLock.withLock(input.taskId, () =>
+      projectWorkspaceContext({
+        taskId: input.taskId,
+        workspaceDir,
+        specMd: input.specMd,
+        portSlot: input.portSlot,
+        mountMetaBySlug: {
+          [input.mountSlug]: {
+            mountMode: gitMountOutcome.resolvedMode,
+            ...(gitMountOutcome.resolvedMode === "direct"
+              ? { localPath: input.localPath ?? "" }
+              : {}),
+            branchName: gitMountOutcome.branchName,
+            baseRef: gitMountOutcome.baseRef,
+            headSha: gitMountOutcome.headSha,
+          },
+        },
+      }),
+    );
+    const projectMs = Date.now() - projectStart;
+    const currentRepoDiscovery = projected.repos.find((r) => r.repoSlug === input.mountSlug);
+
+    this.logger?.info(
+      {
+        taskId: input.taskId,
+        repoSlug: input.repoSlug,
+        mountSlug: input.mountSlug,
+        mountMode: gitMountOutcome.resolvedMode,
+        totalMs: Date.now() - mountStartedAt,
+        fetchMs,
+        checkoutMs,
+        envCopyMs,
+        projectMs,
+        ...(gitMountOutcome.fetchWarning ? { fetchWarning: gitMountOutcome.fetchWarning } : {}),
+      },
+      "Mounted repository",
+    );
+
+    return {
+      worktreePath,
+      mountMode: gitMountOutcome.resolvedMode,
+      branchName: gitMountOutcome.branchName,
+      baseRef: gitMountOutcome.baseRef,
+      headSha: gitMountOutcome.headSha,
+      fetchWarning: gitMountOutcome.fetchWarning,
+      barePath: gitMountOutcome.barePath,
+      workspaceDir,
+      envFilePath,
+      discoveredInstructions: currentRepoDiscovery?.instructionsFiles ?? [],
+      discoveredSkills: currentRepoDiscovery?.skills ?? [],
+    };
   }
 
   async listRepoRefs(input: NodeListRepoRefsRequest, nodeId: string): Promise<RepoRefsResult> {
@@ -585,34 +859,70 @@ export class WorktreeManager {
   }
 
   async unmountRepo(input: NodeUnmountRepoRequest): Promise<void> {
+    const startedAt = Date.now();
     return this.repoLock.withLock(input.repoId, async () => {
       const mountSlug = path.basename(input.worktreePath);
       const workspaceDir = this.getWorkspaceDir(input.taskId);
       if (input.mountMode === "direct") {
         await this.safeUnlinkDirectMount(input.worktreePath);
         await removeTrackedDirectMount(workspaceDir, mountSlug);
+        this.logger?.info(
+          {
+            taskId: input.taskId,
+            repoId: input.repoId,
+            mountSlug,
+            mountMode: "direct",
+            totalMs: Date.now() - startedAt,
+          },
+          "Unmounted repository",
+        );
         return;
       }
       const existing = await lstatOrNull(input.worktreePath);
       if (existing?.isSymbolicLink()) {
         await this.safeUnlinkDirectMount(input.worktreePath);
         await removeTrackedDirectMount(workspaceDir, mountSlug);
+        this.logger?.info(
+          {
+            taskId: input.taskId,
+            repoId: input.repoId,
+            mountSlug,
+            mountMode: "direct",
+            totalMs: Date.now() - startedAt,
+          },
+          "Unmounted repository",
+        );
         return;
       }
+      // Atomically move worktree into `<dataDir>/.trash/` (~1ms) so `git worktree prune`
+      // immediately releases `.git/worktrees/*` and branch locks without waiting on slow `rm -rf`.
+      const trashRes = await this.trashReaper.moveToTrash(
+        input.worktreePath,
+        `unmount-${mountSlug}`,
+      );
       if (await pathExists(input.sourceGitDir)) {
-        await tryExecGit(["worktree", "remove", "--force", input.worktreePath], input.sourceGitDir);
         await tryExecGit(["worktree", "prune"], input.sourceGitDir);
         if (input.deleteBranch && input.branchName) {
           await tryExecGit(["branch", "-D", input.branchName], input.sourceGitDir);
         }
       }
-      if (await lstatOrNull(input.worktreePath)) {
-        await rm(input.worktreePath, { recursive: true, force: true });
-      }
+      this.logger?.info(
+        {
+          taskId: input.taskId,
+          repoId: input.repoId,
+          mountSlug,
+          mountMode: "worktree",
+          deleteBranch: Boolean(input.deleteBranch),
+          trashStrategy: trashRes.strategy,
+          totalMs: Date.now() - startedAt,
+        },
+        "Unmounted repository",
+      );
     });
   }
 
   async cleanupTask(input: NodeCleanupTaskRequest): Promise<NodeCleanupTaskResult> {
+    const cleanupStartedAt = Date.now();
     const killedPgids: number[] = [];
     for (const pgid of input.pgids) {
       const killed = await terminateProcessGroup(pgid);
@@ -621,79 +931,140 @@ export class WorktreeManager {
 
     const removedWorktrees: string[] = [];
     const deletedBranches: string[] = [];
-    const shouldDeleteBranches = input.mode === "killed" && input.deleteBranches;
+    const preservedBranches: PreservedBranchInfo[] = [];
+    const branchPolicy: BranchCleanupPolicy =
+      input.branchCleanupPolicy ??
+      (input.mode === "killed" && input.deleteBranches
+        ? "delete_all"
+        : input.mode === "completed"
+          ? "prune_merged"
+          : "keep");
 
-    for (const mount of input.mounts) {
-      await this.repoLock.withLock(mount.repoId, async () => {
-        // Direct mounts point to the user's live local checkout: only unlink the workspace symlink
-        // and never block on uncommitted edits, remove the directory, or delete any local branch.
-        if (mount.mountMode === "direct") {
-          await this.safeUnlinkDirectMount(mount.worktreePath);
-          return;
-        }
-        const entry = await lstat(mount.worktreePath).catch((err: NodeJS.ErrnoException) => {
-          if (err.code === "ENOENT") return null;
-          throw err;
-        });
-        if (entry?.isSymbolicLink()) {
-          await this.safeUnlinkDirectMount(mount.worktreePath);
-          return;
-        }
-        // A command may arrive long after the daemon's initial check. Refuse to
-        // discard late edits, including changes hidden by local Git preferences.
-        if (input.mode === "completed" && !input.force) {
-          if (!entry) return; // Already removed by a prior delivery.
-          if (!entry.isDirectory() || (await readWorktreeStatus(mount.worktreePath)).stdout) {
-            throw new VaelError(
-              "CONFLICT",
-              `Cannot safely remove worktree '${mount.worktreePath}'`,
-            );
+    const skipRedundantDirtyCheck =
+      typeof input.verifiedCleanAt === "number" &&
+      Date.now() - input.verifiedCleanAt <= VERIFIED_CLEAN_WINDOW_MS &&
+      Date.now() - input.verifiedCleanAt >= -5_000;
+
+    await Promise.all(
+      input.mounts.map((mount) =>
+        this.repoLock.withLock(mount.repoId, async () => {
+          // Direct mounts point to the user's live local checkout: only unlink the workspace symlink
+          // and never block on uncommitted edits, remove the directory, or delete any local branch.
+          if (mount.mountMode === "direct") {
+            await this.safeUnlinkDirectMount(mount.worktreePath);
+            return;
           }
-        }
-        if (await pathExists(mount.sourceGitDir)) {
-          await tryExecGit(
-            ["worktree", "remove", "--force", mount.worktreePath],
-            mount.sourceGitDir,
-          );
-          await tryExecGit(["worktree", "prune"], mount.sourceGitDir);
-          removedWorktrees.push(mount.worktreePath);
-
-          if (shouldDeleteBranches && mount.branchName) {
-            const del = await tryExecGit(["branch", "-D", mount.branchName], mount.sourceGitDir);
-            if (del !== null) {
-              deletedBranches.push(mount.branchName);
+          const entry = await lstat(mount.worktreePath).catch((err: NodeJS.ErrnoException) => {
+            if (err.code === "ENOENT") return null;
+            throw err;
+          });
+          if (entry?.isSymbolicLink()) {
+            await this.safeUnlinkDirectMount(mount.worktreePath);
+            return;
+          }
+          // A command may arrive long after the daemon's initial check (e.g. offline node catch-up).
+          // Re-verify dirty status unless the daemon verified it cleanly in the current online flush.
+          if (input.mode === "completed" && !input.force) {
+            if (!entry) return; // Already removed by a prior delivery.
+            if (!entry.isDirectory()) {
+              throw new VaelError(
+                "CONFLICT",
+                `Cannot safely remove worktree '${mount.worktreePath}'`,
+              );
+            }
+            if (!skipRedundantDirtyCheck && (await readWorktreeStatus(mount.worktreePath)).stdout) {
+              throw new VaelError(
+                "CONFLICT",
+                `Cannot safely remove worktree '${mount.worktreePath}'`,
+              );
             }
           }
-        }
-        if (await lstatOrNull(mount.worktreePath)) {
-          await rm(mount.worktreePath, { recursive: true, force: true });
-        }
-      });
-    }
+
+          // O(1) rename into `<dataDir>/.trash/` + immediate `git worktree prune` avoids
+          // blocking Archive/Delete on synchronous recursive deletion of massive worktrees.
+          const mountSlug = path.basename(mount.worktreePath);
+          await this.trashReaper.moveToTrash(mount.worktreePath, `wt-${mountSlug}`);
+
+          if (await pathExists(mount.sourceGitDir)) {
+            await tryExecGit(["worktree", "prune"], mount.sourceGitDir);
+            removedWorktrees.push(mount.worktreePath);
+
+            if (mount.branchName && isVaelManagedBranch(mount.branchName)) {
+              if (branchPolicy === "delete_all") {
+                const del = await tryExecGit(
+                  ["branch", "-D", mount.branchName],
+                  mount.sourceGitDir,
+                );
+                if (del !== null) {
+                  deletedBranches.push(mount.branchName);
+                }
+              } else if (branchPolicy === "prune_merged") {
+                const check = await isBranchSafelyMerged(mount.sourceGitDir, mount.branchName, {
+                  defaultBranch: mount.defaultBranch,
+                  baseRef: mount.baseRef,
+                });
+                if (check.merged) {
+                  const del = await tryExecGit(
+                    ["branch", "-D", mount.branchName],
+                    mount.sourceGitDir,
+                  );
+                  if (del !== null) {
+                    deletedBranches.push(mount.branchName);
+                  }
+                } else if (check.aheadCount > 0) {
+                  preservedBranches.push({
+                    branchName: mount.branchName,
+                    aheadCount: check.aheadCount,
+                  });
+                }
+              }
+            }
+          }
+        }),
+      ),
+    );
 
     const taskDir = this.getTaskDir(input.taskId);
     const workspaceDir = path.join(taskDir, "workspace");
     const tmpDir = path.join(taskDir, "tmp");
     const hadWorkspace = await pathExists(workspaceDir);
 
-    // Unlink any remaining direct-mount symlinks before removing workspace/
+    // Unlink any remaining direct-mount symlinks before disposing workspace/
     await this.unlinkDirectSymlinksInWorkspace(workspaceDir);
 
-    // Burn-after-use: delete heavy workspace/ and tmp/, preserve spec.md & artifacts/
-    // When deleting a task permanently (`removeTaskDir`), remove the entire task directory.
+    // Burn-after-use: dispose heavy workspace/ and tmp/, preserve spec.md & artifacts/.
+    // When deleting a task permanently (`removeTaskDir`), dispose the entire task directory.
     if (input.removeTaskDir) {
-      await rm(taskDir, { recursive: true, force: true });
+      await this.trashReaper.moveToTrash(taskDir, `task-${shortTaskId(input.taskId)}`);
     } else {
       await Promise.all([
-        rm(workspaceDir, { recursive: true, force: true }),
-        rm(tmpDir, { recursive: true, force: true }),
+        this.trashReaper.moveToTrash(workspaceDir, `ws-${shortTaskId(input.taskId)}`),
+        this.trashReaper.moveToTrash(tmpDir, `tmp-${shortTaskId(input.taskId)}`),
       ]);
     }
+
+    this.logger?.info(
+      {
+        taskId: input.taskId,
+        mode: input.mode,
+        force: Boolean(input.force),
+        removeTaskDir: Boolean(input.removeTaskDir),
+        mountCount: input.mounts.length,
+        statusCheckSkipped: skipRedundantDirtyCheck,
+        removedWorktrees: removedWorktrees.length,
+        deletedBranches: deletedBranches.length,
+        preservedBranches: preservedBranches.length,
+        pendingTrashCount: this.trashReaper.getPendingCount(),
+        totalMs: Date.now() - cleanupStartedAt,
+      },
+      "Cleaned up task workspace",
+    );
 
     return {
       killedPgids,
       removedWorktrees,
       deletedBranches,
+      preservedBranches,
       removedWorkspace: hadWorkspace,
     };
   }
@@ -889,7 +1260,8 @@ export class WorktreeManager {
           const rel = resolvedEntry.slice(matchedPrefix.length);
           const taskId = rel.split(path.sep)[0];
           if (taskId && !activeSet.has(taskId)) {
-            await tryExecGit(["worktree", "remove", "--force", resolvedEntry], repo.sourceGitDir);
+            await this.trashReaper.moveToTrash(resolvedEntry, `orphan-wt-${shortTaskId(taskId)}`);
+            await tryExecGit(["worktree", "prune"], repo.sourceGitDir);
             if (
               entry.branch?.startsWith(`${BRAND.branchPrefix}/`) ||
               entry.branch?.startsWith("vael/")
@@ -913,12 +1285,16 @@ export class WorktreeManager {
         const tmpDir = path.join(this.tasksDir, entry.name, "tmp");
         if ((await pathExists(workspaceDir)) || (await pathExists(tmpDir))) {
           await this.unlinkDirectSymlinksInWorkspace(workspaceDir);
-          await rm(workspaceDir, { recursive: true, force: true });
-          await rm(tmpDir, { recursive: true, force: true });
+          await Promise.all([
+            this.trashReaper.moveToTrash(workspaceDir, `orphan-ws-${shortTaskId(entry.name)}`),
+            this.trashReaper.moveToTrash(tmpDir, `orphan-tmp-${shortTaskId(entry.name)}`),
+          ]);
           removedOrphanTaskDirs.push(entry.name);
         }
       }
     }
+
+    void this.trashReaper.sweepStaleTrash();
 
     return {
       deadProcessGroupIds,
@@ -926,5 +1302,123 @@ export class WorktreeManager {
       prunedWorktrees,
       removedOrphanTaskDirs,
     };
+  }
+
+  /**
+   * Computes disk usage for this execution node's task workspaces, managed agent binaries,
+   * bare repo pool, and lists Vael-managed branches already merged and safe to prune.
+   */
+  async getStorageUsage(
+    input: NodeStorageUsageRequest,
+    agentsDir: string,
+  ): Promise<NodeStorageUsageResult> {
+    const activeSet = new Set(input.activeTaskIds);
+    const worktrees: NodeStorageWorktreeEntry[] = [];
+    let tasksBytes = 0;
+
+    if (await pathExists(this.tasksDir)) {
+      const entries = await readdir(this.tasksDir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const bytes = await getDirectorySizeBytes(path.join(this.tasksDir, entry.name));
+        tasksBytes += bytes;
+        if (activeSet.has(entry.name) || bytes >= 1024 * 1024) {
+          worktrees.push({
+            taskId: entry.name,
+            bytes,
+            active: activeSet.has(entry.name),
+          });
+        }
+      }
+    }
+    worktrees.sort((a, b) => b.bytes - a.bytes);
+
+    const [agentBinariesBytes, barePoolBytes] = await Promise.all([
+      getDirectorySizeBytes(path.join(agentsDir, "bin")).then(
+        async (b) => b + (await getDirectorySizeBytes(path.join(agentsDir, "npm"))),
+      ),
+      getDirectorySizeBytes(this.repoPoolDir),
+    ]);
+
+    const prunableMergedBranches: NodePrunableBranch[] = [];
+    for (const repo of input.knownRepos) {
+      if (!(await isGitDirectory(repo.sourceGitDir))) continue;
+      const checkedOutBranches = new Set(
+        (await listWorktrees(repo.sourceGitDir))
+          .map((w) => w.branch)
+          .filter((b): b is string => Boolean(b)),
+      );
+      const vaelBranches = await listVaelLocalBranches(repo.sourceGitDir);
+      for (const branchName of vaelBranches) {
+        if (checkedOutBranches.has(branchName)) continue;
+        const check = await isBranchSafelyMerged(repo.sourceGitDir, branchName, {
+          defaultBranch: repo.defaultBranch,
+        });
+        if (check.merged && check.mergedInto) {
+          prunableMergedBranches.push({
+            repoId: repo.repoId,
+            repoSlug: repo.slug,
+            branchName,
+            mergedInto: check.mergedInto,
+          });
+        }
+      }
+    }
+
+    return {
+      tasksBytes,
+      agentBinariesBytes,
+      barePoolBytes,
+      worktrees,
+      prunableMergedBranches,
+    };
+  }
+
+  /**
+   * Safely deletes Vael-managed (`vael/*`) branches that are already merged (merge, rebase, or
+   * squash-merge) and not checked out by any active worktree. Never touches unmerged or user branches.
+   */
+  async pruneMergedBranches(
+    input: NodePruneMergedBranchesRequest,
+  ): Promise<NodePruneMergedBranchesResult> {
+    const activeBranches = new Set(input.activeBranches);
+    const deletedBranches: NodePruneMergedBranchesResult["deletedBranches"] = [];
+    let preservedCount = 0;
+
+    for (const repo of input.knownRepos) {
+      await this.repoLock.withLock(repo.repoId, async () => {
+        if (!(await isGitDirectory(repo.sourceGitDir))) return;
+        const checkedOutBranches = new Set(
+          (await listWorktrees(repo.sourceGitDir))
+            .map((w) => w.branch)
+            .filter((b): b is string => Boolean(b)),
+        );
+        const vaelBranches = await listVaelLocalBranches(repo.sourceGitDir);
+        for (const branchName of vaelBranches) {
+          if (activeBranches.has(branchName) || checkedOutBranches.has(branchName)) {
+            preservedCount += 1;
+            continue;
+          }
+          const check = await isBranchSafelyMerged(repo.sourceGitDir, branchName, {
+            defaultBranch: repo.defaultBranch,
+          });
+          if (check.merged && check.mergedInto) {
+            const del = await tryExecGit(["branch", "-D", branchName], repo.sourceGitDir);
+            if (del !== null) {
+              deletedBranches.push({
+                repoId: repo.repoId,
+                repoSlug: repo.slug,
+                branchName,
+                mergedInto: check.mergedInto,
+              });
+            }
+          } else {
+            preservedCount += 1;
+          }
+        }
+      });
+    }
+
+    return { deletedBranches, preservedCount };
   }
 }

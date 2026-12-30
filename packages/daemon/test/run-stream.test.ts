@@ -144,6 +144,11 @@ describe("Live run stream + run journal", () => {
       expect(messages[i]?.streamSeq).toBeGreaterThan(messages[i - 1]?.streamSeq ?? 0);
     }
 
+    // While live, tool_use is recorded in events while deltas stay out of the events table.
+    const liveTypes = cp.listEvents({ runId: run.id, limit: 100 }).map((e) => e.type);
+    expect(liveTypes).not.toContain("run.delta");
+    expect(liveTypes).toContain("run.tool_use");
+
     midRun.open();
     const finished = await cp.waitForRun(run.id);
     unsubscribe();
@@ -151,10 +156,11 @@ describe("Live run stream + run journal", () => {
     expect(finished.transcript?.assistantText).toContain("Hello world");
     expect(finished.transcript?.assistantText).toContain("Done");
 
+    // Once settled into run_transcripts, redundant delta/tool events are pruned from events.
     const types = cp.listEvents({ runId: run.id, limit: 100 }).map((e) => e.type);
     expect(types).not.toContain("run.delta");
-    expect(types).toContain("run.tool_use");
-    expect(types).toContain("run.tool_result");
+    expect(types).not.toContain("run.tool_use");
+    expect(types).not.toContain("run.tool_result");
     // Settling persists the transcript and drops the journal.
     expect(journalOps(cp, run.id)).toEqual([]);
 
@@ -279,9 +285,11 @@ describe("Live run stream + run journal", () => {
     hold.open();
   });
 
-  it("caps persisted tool event payloads while the transcript keeps the full output", async () => {
+  it("caps live persisted tool event payloads, prunes them on settle, and keeps full output in transcript", async () => {
     const task = await cp.createTask({ title: "Big tool output", defaultAgentId: "mock" });
     const bigOutput = "line of tool output\n".repeat(1_000);
+    const reachedAfterTools = createGate();
+    const finishGate = createGate();
     mockAdapter.setHandler(async (ctx) => {
       await ctx.onEvent({ kind: "tool_use", toolCallId: "t1", name: "bash", input: { cmd: "ls" } });
       await ctx.onEvent({
@@ -290,6 +298,8 @@ describe("Live run stream + run journal", () => {
         status: "completed",
         output: bigOutput,
       });
+      reachedAfterTools.open();
+      await finishGate.promise;
       await ctx.onEvent({ kind: "finished", stopReason: "end_turn" });
     });
     const run = await cp.startRun(task.id, {
@@ -298,17 +308,26 @@ describe("Live run stream + run journal", () => {
       cwdScope: ".",
       providerOptions: {},
     });
-    const finished = await cp.waitForRun(run.id);
+    await reachedAfterTools.promise;
 
-    const events = cp.listEvents({ runId: run.id, limit: 100 });
-    const toolUse = events.find((e) => e.type === "run.tool_use");
+    const liveEvents = cp.listEvents({ runId: run.id, limit: 100 });
+    const toolUse = liveEvents.find((e) => e.type === "run.tool_use");
     expect(toolUse?.payload.truncated).toBeUndefined();
     expect(toolUse?.payload.input).toEqual({ cmd: "ls" });
-    const toolResult = events.find((e) => e.type === "run.tool_result");
+    const toolResult = liveEvents.find((e) => e.type === "run.tool_result");
     expect(toolResult?.payload.truncated).toBe(true);
     expect(JSON.stringify(toolResult?.payload).length).toBeLessThanOrEqual(4_096);
     expect(String(toolResult?.payload.output).startsWith("line of tool output")).toBe(true);
+
+    finishGate.open();
+    const finished = await cp.waitForRun(run.id);
+
+    // Settled runs prune redundant tool events from `events` while hydrating full output from cold storage.
+    const settledEventTypes = cp.listEvents({ runId: run.id, limit: 100 }).map((e) => e.type);
+    expect(settledEventTypes).not.toContain("run.tool_use");
+    expect(settledEventTypes).not.toContain("run.tool_result");
     expect(finished.transcript?.tools[0]?.output).toBe(bigOutput);
+    expect(cp.getRunToolCall(run.id, "t1").output).toBe(bigOutput);
   });
 
   it("prunes legacy delta events once a run's transcript is persisted", async () => {

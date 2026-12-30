@@ -116,6 +116,7 @@ describe("hub-probe and DesktopConfigStore", () => {
         keepLocalServiceOnQuit: true,
         reopenLastHubOnStartup: false,
         theme: "light",
+        locale: "zh-CN",
         preferredEditor: "cursor",
       },
     });
@@ -127,6 +128,7 @@ describe("hub-probe and DesktopConfigStore", () => {
     expect(reloaded.prefs.keepLocalServiceOnQuit).toBe(true);
     expect(reloaded.prefs.reopenLastHubOnStartup).toBe(false);
     expect(reloaded.prefs.theme).toBe("light");
+    expect(reloaded.prefs.locale).toBe("zh-CN");
     expect(reloaded.prefs.preferredEditor).toBe("cursor");
 
     await writeFile(path.join(dir, "vael-desktop.json"), "{corrupt", "utf8");

@@ -7,11 +7,19 @@ import { BRAND } from "@vael/shared";
 import { hardenSecretPath } from "./platform/fs-security.js";
 
 export type LocalControlKind = "daemon" | "node";
-export type LocalControlAction = "status" | "drain" | "shutdown";
+export type LocalControlAction = "status" | "drain" | "undrain" | "shutdown";
+
+export interface LocalControlDrainOptions {
+  exitWhenIdle?: boolean;
+  restartOnExit?: boolean;
+}
 
 export interface LocalControlStatusPayload {
   kind: LocalControlKind;
   pid: number;
+  dataDir?: string;
+  host?: string;
+  port?: number;
   activeRuns?: number;
   draining?: boolean;
   mode?: string;
@@ -33,7 +41,10 @@ export interface LocalControlResponse {
 
 export interface LocalControlHandlers {
   status: () => LocalControlStatusPayload | Promise<LocalControlStatusPayload>;
-  drain?: () => LocalControlDrainPayload | Promise<LocalControlDrainPayload>;
+  drain?: (
+    options?: LocalControlDrainOptions,
+  ) => LocalControlDrainPayload | Promise<LocalControlDrainPayload>;
+  undrain?: () => LocalControlDrainPayload | Promise<LocalControlDrainPayload>;
   shutdown: () => void | Promise<void>;
 }
 
@@ -115,15 +126,19 @@ export async function startLocalControlServer(options: {
     };
 
     const handleLine = async (line: string) => {
-      let parsed: { action?: unknown };
+      let parsed: { action?: unknown; params?: unknown };
       try {
-        parsed = JSON.parse(line) as { action?: unknown };
+        parsed = JSON.parse(line) as { action?: unknown; params?: unknown };
       } catch {
         reply({ ok: false, error: "Invalid JSON request" });
         return;
       }
 
       const action = parsed.action;
+      const params =
+        parsed.params && typeof parsed.params === "object"
+          ? (parsed.params as Record<string, unknown>)
+          : undefined;
       try {
         if (action === "status") {
           const data = await options.handlers.status();
@@ -135,7 +150,23 @@ export async function startLocalControlServer(options: {
             reply({ ok: false, error: `Drain is not supported for '${options.kind}'` });
             return;
           }
-          const data = await options.handlers.drain();
+          const drainOpts: LocalControlDrainOptions = {};
+          if (typeof params?.exitWhenIdle === "boolean") {
+            drainOpts.exitWhenIdle = params.exitWhenIdle;
+          }
+          if (typeof params?.restartOnExit === "boolean") {
+            drainOpts.restartOnExit = params.restartOnExit;
+          }
+          const data = await options.handlers.drain(drainOpts);
+          reply({ ok: true, data: { ...data } });
+          return;
+        }
+        if (action === "undrain") {
+          if (!options.handlers.undrain) {
+            reply({ ok: false, error: `Undrain is not supported for '${options.kind}'` });
+            return;
+          }
+          const data = await options.handlers.undrain();
           reply({ ok: true, data: { ...data } });
           return;
         }
@@ -210,7 +241,7 @@ export async function startLocalControlServer(options: {
 }
 
 /**
- * Sends a single control command (`status`, `drain`, or `shutdown`) to a running local
+ * Sends a single control command (`status`, `drain`, `undrain`, or `shutdown`) to a running local
  * daemon or node process over its Unix Domain Socket or Windows Named Pipe.
  */
 export async function sendLocalControlCommand(
@@ -221,6 +252,7 @@ export async function sendLocalControlCommand(
     timeoutMs?: number;
     platform?: NodeJS.Platform;
     tmpDir?: string;
+    params?: Record<string, unknown>;
   },
 ): Promise<{ reachable: true; response: LocalControlResponse } | { reachable: false }> {
   const endpoint = controlIpcEndpoint(kind, dataDir, {
@@ -249,7 +281,8 @@ export async function sendLocalControlCommand(
     timer.unref();
 
     socket.once("connect", () => {
-      socket.write(`${JSON.stringify({ action })}\n`, "utf8");
+      const payload = options?.params ? { action, params: options.params } : { action };
+      socket.write(`${JSON.stringify(payload)}\n`, "utf8");
     });
 
     socket.on("data", (chunk) => {

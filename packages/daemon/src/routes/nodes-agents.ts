@@ -155,6 +155,11 @@ export function registerNodesAndAgentsRoutes(app: Hono, ctx: ServerRouteContext)
     return c.json({ result });
   });
 
+  app.post("/api/nodes/:id/prune-merged-branches", async (c) => {
+    const result = await ctx.controlPlane.pruneNodeMergedBranches(c.req.param("id"));
+    return c.json({ result });
+  });
+
   app.post("/api/nodes/:id/update", async (c) => {
     const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     const status = ctx.updateService.getStatus();

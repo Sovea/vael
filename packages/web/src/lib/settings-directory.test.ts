@@ -1,3 +1,4 @@
+import { createSyncTranslator } from "@vael/i18n/sync";
 import { describe, expect, it } from "vitest";
 import {
   normalizeSettingsTab,
@@ -48,5 +49,33 @@ describe("settings-directory", () => {
 
     expect(searchSettings("   ")).toEqual([]);
     expect(searchSettings("zzzz-nonexistent")).toEqual([]);
+  });
+
+  it("supports bilingual search when localized to zh-CN", () => {
+    const { t } = createSyncTranslator("zh-CN");
+
+    expect(searchSettings("钉钉", t)[0]?.entry.tab).toBe("bots");
+    expect(searchSettings("DingTalk", t)[0]?.entry.title).toBe("机器人与聊天渠道");
+
+    const zhLanguage = searchSettings("语言", t);
+    expect(zhLanguage[0]?.entry.id).toBe("appearance-language");
+    expect(zhLanguage[0]?.entry.title).toBe("界面语言");
+
+    // Canonical English keywords still match in zh-CN mode
+    const enLanguage = searchSettings("language", t);
+    expect(enLanguage[0]?.entry.id).toBe("appearance-language");
+    expect(enLanguage[0]?.entry.title).toBe("界面语言");
+
+    const zhProxy = searchSettings("代理", t);
+    expect(zhProxy.some((m) => m.entry.id === "fleet-nodes")).toBe(true);
+
+    const enTls = searchSettings("tls", t);
+    expect(enTls[0]?.entry.id).toBe("system-tls");
+
+    const zhDownload = searchSettings("下载", t);
+    expect(zhDownload.some((m) => m.entry.id === "workspace-file-download-size")).toBe(true);
+
+    const enDownload = searchSettings("download", t);
+    expect(enDownload.some((m) => m.entry.id === "workspace-file-download-size")).toBe(true);
   });
 });

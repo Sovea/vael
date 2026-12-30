@@ -4,6 +4,8 @@ import { getHostBridge } from "../host/index.js";
 export type ConnectionWakeupReason =
   | "visibility"
   | "pageshow"
+  | "page-resume"
+  | "focus"
   | "online"
   | "host-resume"
   | "manual";
@@ -21,14 +23,19 @@ export interface ForegroundDecisionInput {
   readonly connection: "connecting" | "connected" | "reconnecting" | "offline";
   readonly awayMs: number;
   readonly msSinceLastActivity: number;
+  /** How long the current socket has been stuck in `connecting` state (if known). */
+  readonly connectingElapsedMs?: number;
   /** Ignore sub-second focus/visibility flickers. Default: 1_000 ms. */
   readonly minProbeAwayMs?: number;
   /** Skip probing when an inbound WS frame arrived very recently. Default: 5_000 ms. */
   readonly recentActivityGraceMs?: number;
+  /** Re-create a `connecting` socket on visibility return once it has stalled this long. Default: 1_500 ms. */
+  readonly staleConnectingMs?: number;
 }
 
 export const DEFAULT_MIN_PROBE_AWAY_MS = 1_000;
 export const DEFAULT_RECENT_ACTIVITY_GRACE_MS = 5_000;
+export const DEFAULT_STALE_CONNECTING_MS = 1_500;
 
 /**
  * Decides how a WebSocket client should react to a foreground, network, or OS-resume wakeup.
@@ -41,6 +48,7 @@ export const DEFAULT_RECENT_ACTIVITY_GRACE_MS = 5_000;
 export function decideForegroundAction(input: ForegroundDecisionInput): ForegroundAction {
   const minProbeAwayMs = input.minProbeAwayMs ?? DEFAULT_MIN_PROBE_AWAY_MS;
   const recentActivityGraceMs = input.recentActivityGraceMs ?? DEFAULT_RECENT_ACTIVITY_GRACE_MS;
+  const staleConnectingMs = input.staleConnectingMs ?? DEFAULT_STALE_CONNECTING_MS;
 
   if (input.reason === "manual") {
     return { kind: "reconnect", resync: true };
@@ -54,8 +62,21 @@ export function decideForegroundAction(input: ForegroundDecisionInput): Foregrou
     if (
       input.reason === "online" ||
       input.reason === "host-resume" ||
-      input.reason === "pageshow"
+      input.reason === "pageshow" ||
+      input.reason === "page-resume"
     ) {
+      return { kind: "reconnect", resync: false };
+    }
+    // On mobile (iOS Safari / PWA), a WebSocket created right before suspension frequently wedges
+    // in `CONNECTING` until OS TCP timeout. Abort and replace it when returning from background
+    // or once the handshake has stalled.
+    if (
+      input.reason === "visibility" &&
+      (input.awayMs >= minProbeAwayMs || (input.connectingElapsedMs ?? 0) >= staleConnectingMs)
+    ) {
+      return { kind: "reconnect", resync: false };
+    }
+    if (input.reason === "focus" && (input.connectingElapsedMs ?? 0) >= staleConnectingMs) {
       return { kind: "reconnect", resync: false };
     }
     return { kind: "noop" };
@@ -63,7 +84,8 @@ export function decideForegroundAction(input: ForegroundDecisionInput): Foregrou
 
   // socketState === "open"
   if (input.connection !== "connected") {
-    return input.reason === "visibility" ? { kind: "noop" } : { kind: "probe" };
+    // Never leave an open zombie socket stranded in `offline`/`reconnecting` on foreground return.
+    return { kind: "probe" };
   }
 
   if (input.reason === "visibility") {
@@ -73,8 +95,15 @@ export function decideForegroundAction(input: ForegroundDecisionInput): Foregrou
     return { kind: "probe" };
   }
 
-  // `pageshow`, `online`, or `host-resume`: silently verify whether the socket survived.
-  // If dead, probe timeout triggers reconnect + resync automatically.
+  if (input.reason === "focus") {
+    if (input.msSinceLastActivity < recentActivityGraceMs) {
+      return { kind: "noop" };
+    }
+    return { kind: "probe" };
+  }
+
+  // `pageshow`, `page-resume`, `online`, or `host-resume`: silently verify whether the socket survived.
+  // If dead, probe timeout triggers reconnect + delta catch-up automatically.
   return { kind: "probe" };
 }
 
@@ -120,7 +149,8 @@ export interface SubscribeConnectionWakeupOptions {
  */
 export function subscribeConnectionWakeup(options: SubscribeConnectionWakeupOptions): () => void {
   const now = options.now ?? Date.now;
-  let hiddenAt: number | null = null;
+  let hiddenAt: number | null =
+    typeof document !== "undefined" && document.visibilityState === "hidden" ? now() : null;
 
   const handleVisibilityChange = () => {
     if (typeof document === "undefined") return;
@@ -129,7 +159,7 @@ export function subscribeConnectionWakeup(options: SubscribeConnectionWakeupOpti
       return;
     }
     if (document.visibilityState === "visible") {
-      const awayMs = hiddenAt !== null ? Math.max(0, now() - hiddenAt) : 0;
+      const awayMs = hiddenAt !== null ? Math.max(0, now() - hiddenAt) : Number.POSITIVE_INFINITY;
       hiddenAt = null;
       options.onWakeup({ reason: "visibility", awayMs });
     }
@@ -139,6 +169,16 @@ export function subscribeConnectionWakeup(options: SubscribeConnectionWakeupOpti
     if (!ev.persisted) return;
     hiddenAt = null;
     options.onWakeup({ reason: "pageshow", awayMs: Number.POSITIVE_INFINITY });
+  };
+
+  const handlePageResume = () => {
+    hiddenAt = null;
+    options.onWakeup({ reason: "page-resume", awayMs: Number.POSITIVE_INFINITY });
+  };
+
+  const handleFocus = () => {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    options.onWakeup({ reason: "focus", awayMs: Number.POSITIVE_INFINITY });
   };
 
   const handleOnline = () => {
@@ -157,9 +197,11 @@ export function subscribeConnectionWakeup(options: SubscribeConnectionWakeupOpti
 
   if (hasDocListener) {
     document.addEventListener("visibilitychange", handleVisibilityChange);
+    document.addEventListener("resume", handlePageResume);
   }
   if (hasWinListener) {
     window.addEventListener("pageshow", handlePageShow);
+    window.addEventListener("focus", handleFocus);
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
   }
@@ -175,9 +217,11 @@ export function subscribeConnectionWakeup(options: SubscribeConnectionWakeupOpti
   return () => {
     if (hasDocListener) {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
+      document.removeEventListener("resume", handlePageResume);
     }
     if (hasWinListener) {
       window.removeEventListener("pageshow", handlePageShow);
+      window.removeEventListener("focus", handleFocus);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
     }

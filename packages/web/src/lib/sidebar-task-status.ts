@@ -1,4 +1,10 @@
 import {
+  formatLocalizedAttentionPhase,
+  formatLocalizedAttentionWhyNow,
+  type Translator,
+  type VaelMessageCatalog,
+} from "@vael/i18n";
+import {
   deriveTaskAttention,
   formatAttentionPhase,
   type RunRecord,
@@ -78,9 +84,17 @@ export function deriveSidebarTaskDisplay(
     unreadCompleted?: boolean;
     showWorkingLabel?: boolean;
     showFailedLabel?: boolean;
+    t?: Translator<VaelMessageCatalog>["t"];
+    tDynamic?: Translator<VaelMessageCatalog>["tDynamic"];
   } = {},
 ): SidebarTaskDisplay {
-  const { unreadCompleted = false, showWorkingLabel = true, showFailedLabel = true } = options;
+  const {
+    unreadCompleted = false,
+    showWorkingLabel = true,
+    showFailedLabel = true,
+    t,
+    tDynamic,
+  } = options;
   const activeRuns = getActiveRuns(task);
   const activeRunIds = activeRuns.map((r) => r.id);
   const activeSubagentCount = activeRuns.filter((r) => r.parentRunId !== null).length;
@@ -96,12 +110,16 @@ export function deriveSidebarTaskDisplay(
     const liveElapsedSinceMs =
       activeRuns.length > 0
         ? earliestActiveRunStartMs(activeRuns)
-        : (task.pendingPermissions?.[0]?.createdAt ?? null);
+        : (task.pendingPermissions?.[0]?.createdAt ??
+          task.pendingElicitations?.[0]?.createdAt ??
+          null);
     return {
       tone: meta.tone,
-      phaseLabel: formatAttentionPhase(attention),
+      phaseLabel: t ? formatLocalizedAttentionPhase(attention, t) : formatAttentionPhase(attention),
       phaseTone: meta.tone,
-      whyNow: attention.primaryReason?.whyNow ?? null,
+      whyNow: tDynamic
+        ? formatLocalizedAttentionWhyNow(attention.primaryReason, tDynamic)
+        : (attention.primaryReason?.whyNow ?? null),
       attentionTier: attention.tier,
       activeSubagentCount,
       queuedCount,
@@ -116,16 +134,16 @@ export function deriveSidebarTaskDisplay(
 
     let phaseLabel: string | null = null;
     if (leadActive?.status === "waiting_children") {
-      phaseLabel = "Waiting on agents";
+      phaseLabel = t ? t("tasks.sidebar.phase.waitingAgents") : "Waiting on agents";
     } else if (leadActive?.status === "waiting_node") {
-      phaseLabel = "Waiting on node";
+      phaseLabel = t ? t("tasks.sidebar.phase.waitingNode") : "Waiting on node";
     } else if (
       activeRuns.length > 0 &&
       activeRuns.every((r) => r.status === "queued" || r.status === "starting")
     ) {
-      phaseLabel = "Starting";
+      phaseLabel = t ? t("tasks.sidebar.phase.starting") : "Starting";
     } else if (showWorkingLabel) {
-      phaseLabel = "Running";
+      phaseLabel = t ? t("tasks.sidebar.phase.running") : "Running";
     }
 
     return {
@@ -144,7 +162,7 @@ export function deriveSidebarTaskDisplay(
   if (tone === "unread") {
     return {
       tone,
-      phaseLabel: "Done",
+      phaseLabel: t ? t("tasks.sidebar.phase.done") : "Done",
       phaseTone: "unread",
       whyNow: null,
       attentionTier: null,
@@ -158,7 +176,7 @@ export function deriveSidebarTaskDisplay(
   if (tone === "failed") {
     return {
       tone,
-      phaseLabel: showFailedLabel ? "Failed" : null,
+      phaseLabel: showFailedLabel ? (t ? t("tasks.sidebar.phase.failed") : "Failed") : null,
       phaseTone: showFailedLabel ? "failed" : null,
       whyNow: null,
       attentionTier: null,

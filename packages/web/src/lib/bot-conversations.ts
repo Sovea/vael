@@ -65,12 +65,13 @@ export function botConversations(tasks: TaskDetail[]) {
     const pendingPermissions = Array.from(
       new Map((task.pendingPermissions ?? []).map((p) => [p.requestId, p])).values(),
     );
-    const { permissionCount, decisionCount } = deriveTaskAttention({
+    const { permissionCount, decisionCount, elicitationCount } = deriveTaskAttention({
       status: task.status,
       decisions: task.decisions,
       pendingPermissions,
+      pendingElicitations: task.pendingElicitations,
     });
-    const pending = permissionCount + decisionCount;
+    const pending = permissionCount + decisionCount + elicitationCount;
     chat.topics.push({ task, permissions: pendingPermissions, pending });
     chat.pending += pending;
     count += pending;

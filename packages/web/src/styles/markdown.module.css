@@ -28,11 +28,11 @@
 
 .markdown :global(:not(pre) > [data-markdown="code"]) {
   font-family: var(--font-mono);
-  font-size: 0.9em;
-  padding: 0.12em 0.38em;
+  font-size: 0.875em;
+  padding: 0.1em 0.38em;
   border-radius: 5px;
-  background: var(--bg-surface-hover);
-  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text-primary) 6%, transparent);
 }
 
 .markdown :global([data-markdown="code-block"]) {
@@ -152,11 +152,83 @@
   text-size-adjust: 100%;
 }
 
+/* Editorial blockquote: clear @pierre/words default 0.8 opacity to avoid double dimming */
 .markdown :global([data-markdown="blockquote"]) {
-  border-left: 2px solid var(--border-strong);
-  padding-left: 12px;
-  color: var(--text-secondary);
+  margin-block: 1em;
   margin-inline: 0;
+  padding: 9px 14px;
+  border-inline-start: 2.5px solid color-mix(in srgb, var(--text-muted) 52%, transparent);
+  border-radius: 0 8px 8px 0;
+  background: color-mix(in srgb, var(--text-primary) 2.8%, transparent);
+  color: var(--text-secondary);
+  opacity: 1;
+}
+
+.markdown :global([data-markdown="blockquote"] > :first-child) {
+  margin-top: 0;
+}
+
+.markdown :global([data-markdown="blockquote"] > :last-child) {
+  margin-bottom: 0;
+}
+
+.markdown :global([data-markdown="blockquote"] strong) {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.markdown :global([data-markdown="blockquote"] [data-markdown="blockquote"]) {
+  margin-block: 8px 2px;
+  padding: 4px 12px;
+  background: transparent;
+  border-inline-start-color: var(--border-subtle);
+}
+
+/* Smooth 120ms streaming fade-in (starts at 0.22 opacity so inline code pills never render as empty grey boxes) & zero-width inline vertical bar caret */
+@keyframes vaelStreamFadeIn {
+  from {
+    opacity: 0.22;
+  }
+}
+
+@keyframes vaelStreamCaretPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.2;
+  }
+}
+
+.markdown :global([data-markdown][data-animated="true"]) {
+  animation: vaelStreamFadeIn 120ms var(--ease-out) backwards;
+}
+
+.markdown :global([data-streaming] :not(pre) > [data-markdown="code"]) {
+  animation: vaelStreamFadeIn 120ms var(--ease-out) backwards;
+}
+
+.markdown :global([data-markdown="caret"]) {
+  position: relative;
+  display: inline-block;
+  width: 0;
+  height: 0;
+  vertical-align: baseline;
+  animation: none;
+  pointer-events: none;
+}
+
+.markdown :global([data-markdown="caret"]::after) {
+  content: "";
+  position: absolute;
+  left: 2px;
+  bottom: -0.14em;
+  width: 2px;
+  height: 1em;
+  border-radius: 1px;
+  background: var(--frontier-live);
+  animation: vaelStreamCaretPulse 1.05s ease-in-out infinite;
 }
 
 .markdown :global([data-markdown="a"]) {
@@ -172,6 +244,7 @@
   cursor: default;
 }
 
+.markdown :global([data-markdown="a"][href^="#vael-file="]:not([data-markdown-incomplete])),
 .markdown :global([data-markdown="a"][data-vael-file-link="true"]),
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]) {
   display: inline;
@@ -179,30 +252,32 @@
   color: var(--ref-file-fg);
   text-decoration: none;
   font-family: var(--font-mono);
-  font-size: 0.9em;
-  padding: 0.06em 0.32em 0.04em 0.24em;
-  margin: 0 0.06em;
+  font-size: 0.875em;
+  padding: 0.1em 0.42em 0.1em 0.32em;
+  margin: 0 0.08em;
   border: 0;
-  border-bottom: 1px solid var(--ref-file-underline);
-  border-radius: 3px 3px 1px 1px;
+  border-radius: 5px;
   background: var(--ref-file-bg);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 7.5%, transparent);
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
   transition:
-    background-color 120ms var(--ease-out),
-    color 120ms var(--ease-out),
-    border-color 120ms var(--ease-out);
+    background-color 140ms var(--ease-out),
+    color 140ms var(--ease-out),
+    box-shadow 140ms var(--ease-out);
 }
 
+.markdown :global([data-markdown="a"][href^="#vael-file="]:not([data-markdown-incomplete])::before),
 .markdown :global([data-markdown="a"][data-vael-file-link="true"]::before),
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]::before) {
   content: "";
   display: inline-block;
-  width: 0.92em;
-  height: 0.92em;
-  margin-right: 0.28em;
-  vertical-align: -0.12em;
+  width: 0.88em;
+  height: 0.88em;
+  margin-right: 0.3em;
+  vertical-align: -0.1em;
   background-color: var(--ref-file-glyph);
+  transition: background-color 140ms var(--ease-out);
   -webkit-mask:
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 2h6l3 3v9h-9z'/%3E%3Cpath d='M9.5 2v3h3'/%3E%3C/svg%3E")
     center / contain no-repeat;
@@ -211,24 +286,33 @@
     center / contain no-repeat;
 }
 
+.markdown :global([data-markdown="a"][href^="#vael-file="]:not([data-markdown-incomplete]):hover),
 .markdown :global([data-markdown="a"][data-vael-file-link="true"]:hover),
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]:hover) {
   color: var(--ref-file-fg-hover);
   background: var(--ref-file-hover);
-  border-bottom-color: var(--accent-theme);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-theme) 28%, transparent);
 }
 
+.markdown
+  :global([data-markdown="a"][href^="#vael-file="]:not([data-markdown-incomplete]):hover::before),
 .markdown :global([data-markdown="a"][data-vael-file-link="true"]:hover::before),
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]:hover::before) {
   background-color: var(--accent-theme);
 }
 
+.markdown
+  :global([data-markdown="a"][href^="#vael-file="]:not([data-markdown-incomplete]):focus-visible),
 .markdown :global([data-markdown="a"][data-vael-file-link="true"]:focus-visible),
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]:focus-visible) {
   outline: 1.5px solid var(--accent-interactive);
   outline-offset: 2px;
 }
 
+.markdown
+  :global(
+    [data-markdown="a"][href^="#vael-file="]:not([data-markdown-incomplete]) [data-markdown="code"]
+  ),
 .markdown :global([data-markdown="a"][data-vael-file-link="true"] [data-markdown="code"]) {
   padding: 0;
   border: 0;
@@ -238,37 +322,47 @@
   font-size: 1em;
 }
 
-/* In-app task deep links & task ID inline references */
-.markdown :global([data-markdown="a"][data-vael-task-link="true"]) {
-  color: var(--ref-task-fg);
-  text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, var(--ref-task-fg) 45%, transparent);
-  text-underline-offset: 3px;
-  border-radius: 4px;
-  padding: 0 3px;
-  background: var(--ref-task-hover);
-  transition: background 130ms var(--ease-out);
-}
-
-.markdown :global([data-markdown="a"][data-vael-task-link="true"]:hover) {
-  background: color-mix(in srgb, var(--ref-task-fg) 18%, transparent);
-}
-
+/* In-app task deep links & task ID inline references (Editorial micro-pill) */
+.markdown :global([data-markdown="a"][href^="#vael-task="]:not([data-markdown-incomplete])),
+.markdown :global([data-markdown="a"][data-vael-task-link="true"]),
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-task-ref]) {
-  color: var(--ref-task-fg);
-  background: var(--ref-task-hover);
-  border: 1px solid color-mix(in srgb, var(--ref-task-fg) 30%, transparent);
+  display: inline;
   cursor: pointer;
-  transition: background 130ms var(--ease-out);
+  color: color-mix(in srgb, var(--accent-theme) 72%, var(--text-primary));
+  text-decoration: none;
+  border: 0;
+  border-radius: 5px;
+  padding: 0.1em 0.42em;
+  margin: 0 0.06em;
+  background: color-mix(in srgb, var(--accent-theme) 7.5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-theme) 16%, transparent);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  transition:
+    background-color 140ms var(--ease-out),
+    box-shadow 140ms var(--ease-out);
 }
 
+.markdown :global([data-markdown="a"][href^="#vael-task="]:not([data-markdown-incomplete])),
+.markdown :global([data-markdown="a"][data-vael-task-link="true"]) {
+  font-weight: 500;
+}
+
+.markdown :global([data-markdown="a"][href^="#vael-task="]:not([data-markdown-incomplete]):hover),
+.markdown :global([data-markdown="a"][data-vael-task-link="true"]:hover),
 .markdown :global(:not(pre) > [data-markdown="code"][data-vael-task-ref]:hover) {
-  background: color-mix(in srgb, var(--ref-task-fg) 18%, transparent);
+  background: var(--accent-theme-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-theme) 34%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .markdown :global([data-markdown][data-animated="true"]),
+  .markdown :global([data-streaming] :not(pre) > [data-markdown="code"]),
+  .markdown :global([data-markdown="caret"]::after),
+  .markdown :global([data-markdown="a"][href^="#vael-file="]),
   .markdown :global([data-markdown="a"][data-vael-file-link="true"]),
   .markdown :global(:not(pre) > [data-markdown="code"][data-vael-file-ref]),
+  .markdown :global([data-markdown="a"][href^="#vael-task="]),
   .markdown :global([data-markdown="a"][data-vael-task-link="true"]),
   .markdown :global(:not(pre) > [data-markdown="code"][data-vael-task-ref]),
   .markdown :global(img[data-vael-image-path]),

@@ -62,17 +62,25 @@ export class ReviewService extends ControlPlaneService {
   }
 
   /** Manual review of the commits a mounted repository gained since its last review. */
-  async startManualReview(taskId: string, mountSlug: string): Promise<ReviewRecord> {
+  async startManualReview(
+    taskId: string,
+    mountSlug: string,
+    mountId?: string,
+  ): Promise<ReviewRecord> {
     try {
-      return await this.startReviewInternal(taskId, mountSlug);
+      return await this.startReviewInternal(taskId, mountSlug, mountId);
     } catch (err) {
       if (err instanceof ReviewSkipped) throw new VaelError("CONFLICT", err.message);
       throw err;
     }
   }
 
-  private async startReviewInternal(taskId: string, mountSlug: string): Promise<ReviewRecord> {
-    return this.startLock.withLock(`${taskId}:${mountSlug}`, async () => {
+  private async startReviewInternal(
+    taskId: string,
+    mountSlug: string,
+    mountId?: string,
+  ): Promise<ReviewRecord> {
+    return this.startLock.withLock(`${taskId}:${mountId ?? mountSlug}`, async () => {
       const task = this.ctx.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
       if (!task) throw new VaelError("NOT_FOUND", `Task '${taskId}' not found`);
       if (isClosedTaskStatus(task.status)) throw new ReviewSkipped("The task is closed.");
@@ -82,7 +90,7 @@ export class ReviewService extends ControlPlaneService {
         .where(
           and(
             eq(taskRepos.taskId, taskId),
-            eq(taskRepos.mountSlug, mountSlug),
+            mountId ? eq(taskRepos.id, mountId) : eq(taskRepos.mountSlug, mountSlug),
             eq(taskRepos.status, "mounted"),
           ),
         )

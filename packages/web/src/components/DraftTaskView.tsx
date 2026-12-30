@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import { BRAND, type RunRecord, type TaskAttentionTone, type TaskDetail } from "@vael/shared";
 import { vaelApi } from "../api/client.js";
 import { NEW_TASK_DRAFT_KEY } from "../lib/composer-drafts.js";
@@ -10,7 +11,10 @@ import { ChatComposer, type ChatComposerSubmitPayload } from "./ChatComposer.js"
 import { ComposerDock, StageTopBar } from "./PageShell.js";
 import { VaelBrandMark } from "./ThemeControls.js";
 
-function deriveOptimisticTitle(payload: ChatComposerSubmitPayload): string {
+function deriveOptimisticTitle(
+  payload: ChatComposerSubmitPayload,
+  t: ReturnType<typeof useT>["t"],
+): string {
   const firstLine = payload.prompt
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -25,12 +29,12 @@ function deriveOptimisticTitle(payload: ChatComposerSubmitPayload): string {
     }
   }
   if (payload.attachments.length === 1 && payload.attachments[0]) {
-    return `Attached: ${payload.attachments[0].name}`;
+    return t("composer.draft.attachedFileTitle", { name: payload.attachments[0].name });
   }
   if (payload.attachments.length > 1) {
-    return `Attached ${payload.attachments.length} files`;
+    return t("composer.draft.attachedFilesTitle", { count: payload.attachments.length });
   }
-  return "Untitled Task";
+  return t("composer.draft.untitledTask");
 }
 
 export function DraftTaskView({
@@ -44,6 +48,7 @@ export function DraftTaskView({
   sidebarAlertTone?: TaskAttentionTone | null;
   onToggleSidebar?: () => void;
 }) {
+  const { t } = useT();
   const { isCompact } = useViewport();
   const startOptimisticTask = useVaelStore((s) => s.startOptimisticTask);
   const confirmOptimisticTask = useVaelStore((s) => s.confirmOptimisticTask);
@@ -97,7 +102,7 @@ export function DraftTaskView({
     };
     const optimisticTask: TaskDetail = {
       id: optimisticTaskId,
-      title: deriveOptimisticTitle(payload),
+      title: deriveOptimisticTitle(payload, t),
       titleSource: "heuristic",
       titleVersion: 0,
       specMd: payload.prompt,
@@ -114,6 +119,7 @@ export function DraftTaskView({
       runs: [optimisticRun],
       decisions: [],
       pendingPermissions: [],
+      pendingElicitations: [],
       artifacts: [],
       rewinds: [],
       reviews: [],
@@ -130,6 +136,7 @@ export function DraftTaskView({
       const { task } = await vaelApi.createTask({
         prompt: payload.prompt,
         attachmentIds: payload.attachmentIds.length > 0 ? payload.attachmentIds : undefined,
+        references: payload.references,
         profileId: payload.profileId,
         preferredNodeId: payload.nodeId,
         defaultAgentId: payload.agentId,
@@ -187,11 +194,8 @@ export function DraftTaskView({
 
         <div className={styles.draftCanvasCompact}>
           <div className={styles.draftHeroCompact}>
-            <h1 className={styles.draftTitle}>What should we ship next?</h1>
-            <p className={styles.draftSubtitle}>
-              Start with plain intent. {BRAND.name} provisions an isolated workspace and mounts
-              repositories only when the task needs them.
-            </p>
+            <h1 className={styles.draftTitle}>{t("composer.draft.heroTitle")}</h1>
+            <p className={styles.draftSubtitle}>{t("composer.draft.heroSubtitle")}</p>
           </div>
         </div>
 
@@ -212,11 +216,8 @@ export function DraftTaskView({
       <div className={styles.draftCanvas}>
         <div className={styles.draftInner}>
           <div className={styles.draftHero}>
-            <h1 className={styles.draftTitle}>What should we ship next?</h1>
-            <p className={styles.draftSubtitle}>
-              Start with plain intent. {BRAND.name} provisions an isolated workspace and mounts
-              repositories only when the task needs them.
-            </p>
+            <h1 className={styles.draftTitle}>{t("composer.draft.heroTitle")}</h1>
+            <p className={styles.draftSubtitle}>{t("composer.draft.heroSubtitle")}</p>
           </div>
 
           {composerElement}

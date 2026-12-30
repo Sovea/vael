@@ -1,16 +1,26 @@
+import { useT } from "@vael/i18n/react";
 import {
   type DefaultBaseStrategy,
   MAX_ATTACHMENT_SIZE_MB,
+  MAX_FILE_DOWNLOAD_SIZE_MB,
   MIN_ATTACHMENT_SIZE_MB,
+  MIN_FILE_DOWNLOAD_SIZE_MB,
   type MountMode,
   type OrchestratorReadyAgent,
   selectUtilityModelCandidate,
   type UtilityModelConfig,
   type UtilityModelMode,
 } from "@vael/shared";
-import { FolderOpen, GitBranch, Paperclip, RefreshCw, Scale, Sparkles } from "lucide-react";
+import {
+  Download,
+  FolderOpen,
+  GitBranch,
+  Paperclip,
+  RefreshCw,
+  Scale,
+  Sparkles,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { vaelApi } from "../../api/client.js";
 import { useVaelStore } from "../../store/vael-store.js";
 import generalStyles from "../../styles/general.module.css";
 import styles from "../../styles/settings-shell.module.css";
@@ -24,44 +34,6 @@ import {
   SettingsSheet,
   useSettingHighlight,
 } from "./SettingsLayout.js";
-
-const MOUNT_MODE_OPTIONS: Array<{
-  value: MountMode;
-  label: string;
-  description: string;
-}> = [
-  {
-    value: "direct",
-    label: "Local directory",
-    description:
-      "Work directly in your local checkout by default. Switches automatically to an isolated worktree if another active task is using it or a custom base branch is chosen.",
-  },
-  {
-    value: "worktree",
-    label: "Isolated worktree",
-    description:
-      "Always create a dedicated Git worktree and task branch for every task, keeping your local checkout untouched.",
-  },
-];
-
-const BASE_STRATEGY_OPTIONS: Array<{
-  value: DefaultBaseStrategy;
-  label: string;
-  description: string;
-}> = [
-  {
-    value: "local_head",
-    label: "Current checked-out branch",
-    description:
-      "Follow whichever Git branch is currently checked out locally (committed state). Falls back to the default branch for remote-only repos.",
-  },
-  {
-    value: "remote_default",
-    label: "Remote default branch",
-    description:
-      "Always start new task worktrees from origin's default branch (for example origin/main) for a consistent main-line baseline.",
-  },
-];
 
 const ATTACHMENT_SIZE_PRESETS = [
   { value: "25", label: "25 MB" },
@@ -78,30 +50,11 @@ const ATTACHMENT_COUNT_PRESETS = [
   { value: "200", label: "200" },
 ];
 
-const UTILITY_MODE_OPTIONS: Array<{
-  value: UtilityModelMode;
-  label: string;
-  hint: string;
-}> = [
-  {
-    value: "auto",
-    label: "Auto",
-    hint: "Automatically picks the fastest ready model across online machines with minimal reasoning.",
-  },
-  {
-    value: "custom",
-    label: "Custom",
-    hint: "Pins a specific ready provider and model for lightweight background summaries.",
-  },
-  {
-    value: "off",
-    label: "Off",
-    hint: "Disables background utility inference and keeps prompt-derived heuristic titles.",
-  },
-];
-
 export function WorkspaceSettings() {
+  const { t, rich } = useT();
   const settings = useVaelStore((s) => s.settings);
+  const settingsHydrated = useVaelStore((s) => s.settingsHydrated);
+  const updateSettings = useVaelStore((s) => s.updateSettings);
   const nodes = useVaelStore((s) => s.nodes);
   const agents = useVaelStore((s) => s.agents);
   const agentsByNode = useVaelStore((s) => s.agentsByNode);
@@ -115,10 +68,65 @@ export function WorkspaceSettings() {
   const [customMaxMbDraft, setCustomMaxMbDraft] = useState(() =>
     String(settings.maxAttachmentSizeMb),
   );
+  const [customDownloadMaxMbDraft, setCustomDownloadMaxMbDraft] = useState(() =>
+    String(settings.maxFileDownloadSizeMb),
+  );
+
+  const mountModeOptions: Array<{ value: MountMode; label: string; description: string }> = [
+    {
+      value: "direct",
+      label: t("settings.workspace.mountMode.direct.label"),
+      description: t("settings.workspace.mountMode.direct.description"),
+    },
+    {
+      value: "worktree",
+      label: t("settings.workspace.mountMode.worktree.label"),
+      description: t("settings.workspace.mountMode.worktree.description"),
+    },
+  ];
+
+  const baseStrategyOptions: Array<{
+    value: DefaultBaseStrategy;
+    label: string;
+    description: string;
+  }> = [
+    {
+      value: "local_head",
+      label: t("settings.workspace.baseBranch.localHead.label"),
+      description: t("settings.workspace.baseBranch.localHead.description"),
+    },
+    {
+      value: "remote_default",
+      label: t("settings.workspace.baseBranch.remoteDefault.label"),
+      description: t("settings.workspace.baseBranch.remoteDefault.description"),
+    },
+  ];
+
+  const utilityModeOptions: Array<{ value: UtilityModelMode; label: string; hint: string }> = [
+    {
+      value: "auto",
+      label: t("settings.workspace.utility.auto"),
+      hint: t("settings.workspace.utility.autoHint"),
+    },
+    {
+      value: "custom",
+      label: t("settings.workspace.utility.custom"),
+      hint: t("settings.workspace.utility.customHint"),
+    },
+    {
+      value: "off",
+      label: t("settings.workspace.utility.off"),
+      hint: t("settings.workspace.utility.offHint"),
+    },
+  ];
 
   useEffect(() => {
     setCustomMaxMbDraft(String(settings.maxAttachmentSizeMb));
   }, [settings.maxAttachmentSizeMb]);
+
+  useEffect(() => {
+    setCustomDownloadMaxMbDraft(String(settings.maxFileDownloadSizeMb));
+  }, [settings.maxFileDownloadSizeMb]);
 
   const readyUtilityAgents = useMemo<OrchestratorReadyAgent[]>(() => {
     const out: OrchestratorReadyAgent[] = [];
@@ -154,38 +162,37 @@ export function WorkspaceSettings() {
   );
 
   async function updateMountMode(defaultMountMode: MountMode) {
-    if (settings.defaultMountMode === defaultMountMode) return;
+    if (!settingsHydrated || settings.defaultMountMode === defaultMountMode) return;
     setSavingGitDefaults(true);
     try {
-      const res = await vaelApi.updateSettings({ defaultMountMode });
-      useVaelStore.setState({ settings: res.settings });
+      await updateSettings({ defaultMountMode });
     } finally {
       setSavingGitDefaults(false);
     }
   }
 
   async function updateBaseStrategy(defaultBaseStrategy: DefaultBaseStrategy) {
-    if (settings.defaultBaseStrategy === defaultBaseStrategy) return;
+    if (!settingsHydrated || settings.defaultBaseStrategy === defaultBaseStrategy) return;
     setSavingGitDefaults(true);
     try {
-      const res = await vaelApi.updateSettings({ defaultBaseStrategy });
-      useVaelStore.setState({ settings: res.settings });
+      await updateSettings({ defaultBaseStrategy });
     } finally {
       setSavingGitDefaults(false);
     }
   }
 
   async function setFetchRemoteOnMount(next: boolean) {
+    if (!settingsHydrated) return;
     setSavingGitDefaults(true);
     try {
-      const res = await vaelApi.updateSettings({ fetchRemoteOnMount: next });
-      useVaelStore.setState({ settings: res.settings });
+      await updateSettings({ fetchRemoteOnMount: next });
     } finally {
       setSavingGitDefaults(false);
     }
   }
 
   async function updateMaxAttachmentSizeMb(nextMb: number) {
+    if (!settingsHydrated) return;
     const clamped = Math.max(
       MIN_ATTACHMENT_SIZE_MB,
       Math.min(MAX_ATTACHMENT_SIZE_MB, Math.round(nextMb)),
@@ -194,36 +201,50 @@ export function WorkspaceSettings() {
     if (clamped === settings.maxAttachmentSizeMb) return;
     setSavingAttachments(true);
     try {
-      const res = await vaelApi.updateSettings({ maxAttachmentSizeMb: clamped });
-      useVaelStore.setState({ settings: res.settings });
+      await updateSettings({ maxAttachmentSizeMb: clamped });
     } finally {
       setSavingAttachments(false);
     }
   }
 
   async function updateMaxAttachmentsPerTurn(nextCount: number) {
-    if (nextCount === settings.maxAttachmentsPerTurn) return;
+    if (!settingsHydrated || nextCount === settings.maxAttachmentsPerTurn) return;
     setSavingAttachments(true);
     try {
-      const res = await vaelApi.updateSettings({ maxAttachmentsPerTurn: nextCount });
-      useVaelStore.setState({ settings: res.settings });
+      await updateSettings({ maxAttachmentsPerTurn: nextCount });
     } finally {
       setSavingAttachments(false);
     }
   }
 
-  async function updateUtilityModel(next: UtilityModelConfig) {
+  async function updateMaxFileDownloadSizeMb(nextMb: number) {
+    if (!settingsHydrated) return;
+    const clamped = Math.max(
+      MIN_FILE_DOWNLOAD_SIZE_MB,
+      Math.min(MAX_FILE_DOWNLOAD_SIZE_MB, Math.round(nextMb)),
+    );
+    setCustomDownloadMaxMbDraft(String(clamped));
+    if (clamped === settings.maxFileDownloadSizeMb) return;
+    setSavingAttachments(true);
+    try {
+      await updateSettings({ maxFileDownloadSizeMb: clamped });
+    } finally {
+      setSavingAttachments(false);
+    }
+  }
+
+  async function updateUtilityModel(next: Partial<UtilityModelConfig>) {
+    if (!settingsHydrated) return;
     setSavingUtilityModel(true);
     try {
-      const res = await vaelApi.updateSettings({ utilityModel: next });
-      useVaelStore.setState({ settings: res.settings });
+      await updateSettings({ utilityModel: next });
     } finally {
       setSavingUtilityModel(false);
     }
   }
 
   async function selectUtilityMode(mode: UtilityModelMode) {
-    if (settings.utilityModel.mode === mode) return;
+    if (!settingsHydrated || settings.utilityModel.mode === mode) return;
     if (mode === "custom") {
       const fallback = resolvedAutoUtility ?? {
         nodeId: readyUtilityAgents[0]?.nodeId ?? null,
@@ -238,32 +259,38 @@ export function WorkspaceSettings() {
       });
       return;
     }
-    await updateUtilityModel({ ...settings.utilityModel, mode });
+    await updateUtilityModel({ mode });
   }
 
   async function setAutoResume(next: boolean) {
+    if (!settingsHydrated) return;
     setSavingResilience(true);
     try {
-      const res = await vaelApi.updateSettings({ autoResumeInterruptedRuns: next });
-      useVaelStore.setState({ settings: res.settings });
+      await updateSettings({ autoResumeInterruptedRuns: next });
     } finally {
       setSavingResilience(false);
     }
   }
 
   async function setCounselEnabled(next: boolean) {
+    if (!settingsHydrated) return;
     setSavingExperimental(true);
     try {
-      const res = await vaelApi.updateSettings({ counselEnabled: next });
-      useVaelStore.setState({ settings: res.settings });
+      await updateSettings({ counselEnabled: next });
     } finally {
       setSavingExperimental(false);
     }
   }
 
+  const gitDefaultsDisabled = savingGitDefaults || !settingsHydrated;
+  const attachmentsDisabled = savingAttachments || !settingsHydrated;
+  const utilityModelDisabled = savingUtilityModel || !settingsHydrated;
+  const resilienceDisabled = savingResilience || !settingsHydrated;
+  const experimentalDisabled = savingExperimental || !settingsHydrated;
+
   const activeUtilityMeta =
-    UTILITY_MODE_OPTIONS.find((opt) => opt.value === settings.utilityModel.mode) ??
-    UTILITY_MODE_OPTIONS[0];
+    utilityModeOptions.find((opt) => opt.value === settings.utilityModel.mode) ??
+    utilityModeOptions[0];
 
   const activeCustomAgent = readyUtilityAgents.find(
     (a) =>
@@ -281,24 +308,24 @@ export function WorkspaceSettings() {
 
   return (
     <SettingsPage
-      title="Workspace"
-      subtitle="Shared defaults for Git worktrees, file attachments, background task naming, and run recovery."
-      scopeLabel="Hub-wide"
+      title={t("settings.workspace.title")}
+      subtitle={t("settings.workspace.subtitle")}
+      scopeLabel={t("settings.workspace.scopeHubWide")}
     >
-      <SettingsSection title="Git & Worktrees">
+      <SettingsSection title={t("settings.workspace.gitSectionTitle")}>
         <SettingsSheet>
           <SettingsRowStack
             settingId="workspace-mount-mode"
             highlightedId={highlightedId}
             icon={<FolderOpen size={14} />}
-            title="Default repository mount mode"
+            title={t("settings.workspace.mountMode.title")}
           >
             <OptionCardGroup
               className={styles.optionGridWide}
               value={settings.defaultMountMode}
-              options={MOUNT_MODE_OPTIONS}
-              disabled={savingGitDefaults}
-              ariaLabel="Default repository mount mode"
+              options={mountModeOptions}
+              disabled={gitDefaultsDisabled}
+              ariaLabel={t("settings.workspace.mountMode.title")}
               onChange={(mode) => void updateMountMode(mode)}
             />
           </SettingsRowStack>
@@ -307,14 +334,14 @@ export function WorkspaceSettings() {
             settingId="workspace-base-branch"
             highlightedId={highlightedId}
             icon={<GitBranch size={14} />}
-            title="Default base branch for new worktrees"
+            title={t("settings.workspace.baseBranch.title")}
           >
             <OptionCardGroup
               className={styles.optionGridWide}
               value={settings.defaultBaseStrategy}
-              options={BASE_STRATEGY_OPTIONS}
-              disabled={savingGitDefaults}
-              ariaLabel="Default base branch for new worktrees"
+              options={baseStrategyOptions}
+              disabled={gitDefaultsDisabled}
+              ariaLabel={t("settings.workspace.baseBranch.title")}
               onChange={(strategy) => void updateBaseStrategy(strategy)}
             />
           </SettingsRowStack>
@@ -322,13 +349,13 @@ export function WorkspaceSettings() {
           <SettingsRow
             settingId="workspace-fetch-remote"
             highlightedId={highlightedId}
-            title="Fetch remote refs before mounting"
-            description="Runs a fast best-effort git fetch before branching a worktree so tasks start from up-to-date remote refs. Falls back cleanly when offline."
+            title={t("settings.workspace.fetchRemote.title")}
+            description={t("settings.workspace.fetchRemote.description")}
             control={
               <Switch
                 checked={settings.fetchRemoteOnMount}
-                disabled={savingGitDefaults}
-                ariaLabel="Fetch remote refs before mounting"
+                disabled={gitDefaultsDisabled}
+                ariaLabel={t("settings.workspace.fetchRemote.title")}
                 onCheckedChange={(next) => void setFetchRemoteOnMount(next)}
               />
             }
@@ -336,31 +363,33 @@ export function WorkspaceSettings() {
         </SettingsSheet>
       </SettingsSection>
 
-      <SettingsSection title="Attachments">
+      <SettingsSection title={t("settings.workspace.attachments.sectionTitle")}>
         <SettingsSheet>
           <SettingsRowStack
             settingId="workspace-attachment-size"
             highlightedId={highlightedId}
             icon={<Paperclip size={14} />}
-            title="Maximum attachment size"
-            description="Per-file size ceiling enforced both before browser upload and during streaming ingest on the daemon."
+            title={t("settings.workspace.attachments.sizeTitle")}
+            description={t("settings.workspace.attachments.sizeDescription")}
           >
             <div className={styles.customControlsRow}>
               <SegmentedControl<string>
                 value={String(settings.maxAttachmentSizeMb)}
                 options={ATTACHMENT_SIZE_PRESETS}
-                disabled={savingAttachments}
+                disabled={attachmentsDisabled}
                 onChange={(val) => void updateMaxAttachmentSizeMb(Number(val))}
               />
               <div className={styles.customInputGroup}>
-                <span className={styles.rowDesc}>Custom (1–2048 MB)</span>
+                <span className={styles.rowDesc}>
+                  {t("settings.workspace.attachments.customLabel")}
+                </span>
                 <Input
                   type="number"
                   size="sm"
                   mono
                   min={MIN_ATTACHMENT_SIZE_MB}
                   max={MAX_ATTACHMENT_SIZE_MB}
-                  disabled={savingAttachments}
+                  disabled={attachmentsDisabled}
                   style={{ width: 82, textAlign: "right" }}
                   value={customMaxMbDraft}
                   onChange={(e) => setCustomMaxMbDraft(e.target.value)}
@@ -388,41 +417,87 @@ export function WorkspaceSettings() {
           <SettingsRow
             settingId="workspace-attachment-count"
             highlightedId={highlightedId}
-            title="Attachments per turn"
-            description={
-              <>
-                Maximum files attached in one message. Turns over 12 files write{" "}
-                <code>.vael/attachments/_manifest.json</code> for compact agent context.
-              </>
-            }
+            title={t("settings.workspace.attachments.countTitle")}
+            description={rich("settings.workspace.attachments.countDescription", undefined, {
+              code: (children) => <code>{children}</code>,
+            })}
             control={
               <SegmentedControl<string>
                 value={String(settings.maxAttachmentsPerTurn)}
                 options={ATTACHMENT_COUNT_PRESETS}
-                disabled={savingAttachments}
+                disabled={attachmentsDisabled}
                 onChange={(val) => void updateMaxAttachmentsPerTurn(Number(val))}
               />
             }
           />
+
+          <SettingsRowStack
+            settingId="workspace-file-download-size"
+            highlightedId={highlightedId}
+            icon={<Download size={14} />}
+            title={t("settings.workspace.fileDownload.sizeTitle")}
+            description={t("settings.workspace.fileDownload.sizeDescription")}
+          >
+            <div className={styles.customControlsRow}>
+              <SegmentedControl<string>
+                value={String(settings.maxFileDownloadSizeMb)}
+                options={ATTACHMENT_SIZE_PRESETS}
+                disabled={attachmentsDisabled}
+                onChange={(val) => void updateMaxFileDownloadSizeMb(Number(val))}
+              />
+              <div className={styles.customInputGroup}>
+                <span className={styles.rowDesc}>
+                  {t("settings.workspace.fileDownload.customLabel")}
+                </span>
+                <Input
+                  type="number"
+                  size="sm"
+                  mono
+                  min={MIN_FILE_DOWNLOAD_SIZE_MB}
+                  max={MAX_FILE_DOWNLOAD_SIZE_MB}
+                  disabled={attachmentsDisabled}
+                  style={{ width: 82, textAlign: "right" }}
+                  value={customDownloadMaxMbDraft}
+                  onChange={(e) => setCustomDownloadMaxMbDraft(e.target.value)}
+                  onBlur={() => {
+                    const parsed = Number(customDownloadMaxMbDraft);
+                    if (Number.isFinite(parsed) && parsed >= MIN_FILE_DOWNLOAD_SIZE_MB) {
+                      void updateMaxFileDownloadSizeMb(parsed);
+                    } else {
+                      setCustomDownloadMaxMbDraft(String(settings.maxFileDownloadSizeMb));
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      const parsed = Number(customDownloadMaxMbDraft);
+                      if (Number.isFinite(parsed) && parsed >= MIN_FILE_DOWNLOAD_SIZE_MB) {
+                        void updateMaxFileDownloadSizeMb(parsed);
+                      }
+                    }
+                  }}
+                />
+              </div>
+            </div>
+          </SettingsRowStack>
         </SettingsSheet>
       </SettingsSection>
 
-      <SettingsSection title="Runs & Intelligence">
+      <SettingsSection title={t("settings.workspace.runsSectionTitle")}>
         <SettingsSheet>
           <SettingsRowStack
             settingId="workspace-utility-model"
             highlightedId={highlightedId}
             icon={<Sparkles size={14} />}
-            title="Utility model & dynamic titles"
-            description="Stateless background inference for task naming and topic refinements, running with tools disabled."
+            title={t("settings.workspace.utility.title")}
+            description={t("settings.workspace.utility.description")}
             headerAction={
               <SegmentedControl<UtilityModelMode>
                 value={settings.utilityModel.mode}
-                options={UTILITY_MODE_OPTIONS.map((opt) => ({
+                options={utilityModeOptions.map((opt) => ({
                   value: opt.value,
                   label: opt.label,
                 }))}
-                disabled={savingUtilityModel}
+                disabled={utilityModelDisabled}
                 onChange={(mode) => void selectUtilityMode(mode)}
               />
             }
@@ -430,8 +505,14 @@ export function WorkspaceSettings() {
             {settings.utilityModel.mode === "auto" && (
               <span className={generalStyles.noticeLine} data-kind="info">
                 {resolvedAutoUtility
-                  ? `Routing automatically to ${resolvedAutoUtility.agentId} (${resolvedAutoUtility.model}) on ${nodes.find((n) => n.id === resolvedAutoUtility.nodeId)?.name ?? resolvedAutoUtility.nodeId}.`
-                  : "No ready provider detected yet. Titles fall back to prompt heuristics until a provider is ready."}
+                  ? t("settings.workspace.utility.autoRouting", {
+                      agentId: resolvedAutoUtility.agentId,
+                      model: resolvedAutoUtility.model,
+                      nodeName:
+                        nodes.find((n) => n.id === resolvedAutoUtility.nodeId)?.name ??
+                        resolvedAutoUtility.nodeId,
+                    })
+                  : t("settings.workspace.utility.autoNoProvider")}
               </span>
             )}
 
@@ -442,9 +523,9 @@ export function WorkspaceSettings() {
             {settings.utilityModel.mode === "custom" && (
               <div className={styles.inlineSelectGrid}>
                 <Select
-                  ariaLabel="Utility provider"
-                  placeholder="No ready providers"
-                  disabled={savingUtilityModel || readyUtilityAgents.length === 0}
+                  ariaLabel={t("settings.workspace.utility.title")}
+                  placeholder={t("settings.workspace.utility.noReadyProviders")}
+                  disabled={utilityModelDisabled || readyUtilityAgents.length === 0}
                   value={
                     settings.utilityModel.agentId
                       ? `${settings.utilityModel.nodeId ?? ""}\0${settings.utilityModel.agentId}`
@@ -471,12 +552,12 @@ export function WorkspaceSettings() {
                 />
 
                 <Select
-                  ariaLabel="Utility model"
-                  placeholder="Select model"
+                  ariaLabel={t("settings.workspace.utility.selectModel")}
+                  placeholder={t("settings.workspace.utility.selectModel")}
                   searchable
-                  searchPlaceholder="Filter models…"
+                  searchPlaceholder={t("settings.workspace.utility.filterModels")}
                   mono
-                  disabled={savingUtilityModel || !activeCustomAgent}
+                  disabled={utilityModelDisabled || !activeCustomAgent}
                   value={
                     settings.utilityModel.model ?? activeCustomAgent?.defaultModel ?? "default"
                   }
@@ -488,7 +569,6 @@ export function WorkspaceSettings() {
                   }))}
                   onChange={(nextModel) =>
                     void updateUtilityModel({
-                      ...settings.utilityModel,
                       mode: "custom",
                       model: nextModel,
                     })
@@ -502,13 +582,13 @@ export function WorkspaceSettings() {
             settingId="workspace-auto-resume"
             highlightedId={highlightedId}
             icon={<RefreshCw size={14} />}
-            title="Auto-resume interrupted runs on restart"
-            description="Resume runs automatically using their saved provider session after an execution node restarts. Off by default to avoid re-running commands with side effects."
+            title={t("settings.workspace.autoResume.title")}
+            description={t("settings.workspace.autoResume.description")}
             control={
               <Switch
                 checked={settings.autoResumeInterruptedRuns}
-                disabled={savingResilience}
-                ariaLabel="Auto-resume interrupted runs on restart"
+                disabled={resilienceDisabled}
+                ariaLabel={t("settings.workspace.autoResume.title")}
                 onCheckedChange={(next) => void setAutoResume(next)}
               />
             }
@@ -518,18 +598,18 @@ export function WorkspaceSettings() {
             settingId="workspace-counsel"
             highlightedId={highlightedId}
             icon={<Scale size={14} color="var(--brand-gold)" />}
-            title="Counsel"
+            title={t("settings.workspace.counsel.title")}
             badge={
               <span className={ui.badge} data-tone="decision">
-                Experimental
+                {t("settings.workspace.counsel.badge")}
               </span>
             }
-            description="Ask models from other families to answer a question independently before handing their replies to the Lead. Requires multiple configured model families."
+            description={t("settings.workspace.counsel.description")}
             control={
               <Switch
                 checked={settings.counselEnabled}
-                disabled={savingExperimental}
-                ariaLabel="Enable experimental Counsel"
+                disabled={experimentalDisabled}
+                ariaLabel={t("settings.workspace.counsel.enableAria")}
                 onCheckedChange={(next) => void setCounselEnabled(next)}
               />
             }

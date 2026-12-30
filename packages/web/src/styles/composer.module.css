@@ -717,6 +717,57 @@
   word-break: break-all;
 }
 
+.headerHostExtra {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  margin-left: -2px;
+}
+
+.hostParticipantList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.hostParticipantHeading {
+  font-size: 10.5px;
+  font-weight: 560;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.hostParticipantRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.hostParticipantName {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-weight: 520;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hostParticipantMeta {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .hostStatusNote {
   font-size: 12px;
   line-height: 1.45;
@@ -982,6 +1033,22 @@
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand-gold) 48%, transparent);
 }
 
+.vref[data-kind="machine"] {
+  color: color-mix(in srgb, var(--status-review) 46%, var(--text-primary));
+  background: color-mix(in srgb, var(--status-review) 9%, var(--bg-surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-review) 28%, transparent);
+}
+
+.vref[data-kind="machine"] .vrefIcon {
+  color: var(--status-review);
+}
+
+.vref[data-kind="machine"]:hover,
+.vref[data-kind="machine"][data-selected="true"] {
+  background: color-mix(in srgb, var(--status-review) 15%, var(--bg-surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-review) 46%, transparent);
+}
+
 .vref[data-kind="command"] {
   color: var(--ref-cmd-fg);
   background: var(--ref-cmd-bg);
@@ -1011,21 +1078,21 @@
   color: var(--ref-file-fg);
   text-decoration: none;
   font-family: var(--font-mono);
-  font-size: 0.89em;
+  font-size: 0.875em;
   font-weight: 450;
   line-height: 1.25;
-  padding: 0.08em 0.34em 0.06em 0.28em;
+  padding: 0.1em 0.42em 0.1em 0.32em;
   margin: 0 0.14em;
   vertical-align: baseline;
   white-space: nowrap;
   border: 0;
-  border-bottom: 1px solid var(--ref-file-underline);
-  border-radius: 3px 3px 1px 1px;
+  border-radius: 5px;
   background: var(--ref-file-bg);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 7.5%, transparent);
   transition:
-    background-color 120ms var(--ease-out),
-    color 120ms var(--ease-out),
-    border-color 120ms var(--ease-out);
+    background-color 140ms var(--ease-out),
+    color 140ms var(--ease-out),
+    box-shadow 140ms var(--ease-out);
 }
 
 .vrefAttachmentLabel {
@@ -1038,7 +1105,7 @@
 .vrefAttachment[data-selected="true"] {
   color: var(--ref-file-fg-hover);
   background: var(--ref-file-hover);
-  border-bottom-color: var(--accent-theme);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-theme) 28%, transparent);
 }
 
 .vrefAttachmentGlyph {
@@ -1145,9 +1212,102 @@
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-interactive) 14%, transparent);
 }
 
+.agentCapsule[data-attention="true"] {
+  border-color: color-mix(in srgb, var(--status-approval) 58%, var(--border-subtle));
+  background: color-mix(in srgb, var(--status-approval) 10%, var(--bg-surface-hover));
+}
+
 .agentCapsule:hover:not(:disabled) {
   background: var(--bg-surface-raised);
   border-color: var(--border-strong);
+}
+
+/* Whisper-quiet tertiary device ghost trigger (multi-device only; strictly subordinate to agentCapsule) */
+.nodeCapsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 480;
+  letter-spacing: -0.005em;
+  max-width: min(124px, 28vw);
+  min-width: 0;
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out),
+    color 120ms var(--ease-out);
+}
+
+.nodeCapsule:hover,
+.nodeCapsule[data-popup-open] {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.nodeCapsule[data-targeted="true"] {
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--accent-interactive) 9%, transparent);
+}
+
+.nodeCapsule[data-targeted="true"]:hover,
+.nodeCapsule[data-targeted="true"][data-popup-open] {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--accent-interactive) 14%, transparent);
+}
+
+.nodeCapsule[data-offline="true"] {
+  color: var(--status-failed);
+}
+
+.nodeCapsule:focus-visible {
+  outline: none;
+  background: var(--bg-surface-hover);
+  box-shadow: 0 0 0 1px var(--border-subtle);
+}
+
+.nodeCapsule .machineDot {
+  width: 5.5px;
+  height: 5.5px;
+  opacity: 0.72;
+  transition: opacity 120ms var(--ease-out);
+}
+
+.nodeCapsule:hover .machineDot,
+.nodeCapsule[data-popup-open] .machineDot,
+.nodeCapsule[data-targeted="true"] .machineDot,
+.nodeCapsule[data-offline="true"] .machineDot {
+  opacity: 1;
+}
+
+.nodeCapsuleName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nodeCapsuleChevron {
+  color: var(--text-muted);
+  opacity: 0.65;
+  flex-shrink: 0;
+  transition:
+    transform 160ms var(--ease-out),
+    opacity 120ms var(--ease-out);
+}
+
+.nodeCapsule:hover .nodeCapsuleChevron,
+.nodeCapsule[data-popup-open] .nodeCapsuleChevron {
+  opacity: 1;
+}
+
+.nodeCapsule[data-popup-open] .nodeCapsuleChevron {
+  transform: rotate(180deg);
+  color: var(--text-primary);
 }
 
 :global([data-theme="light"]) .agentCapsule {
@@ -2655,6 +2815,10 @@
     background 120ms ease;
 }
 
+:where(:global(html[data-hover-input="false"])) .titleActionBtn {
+  opacity: 0.72;
+}
+
 .titleActionBtn:disabled {
   cursor: default;
   opacity: 0.7;
@@ -2662,11 +2826,11 @@
 
 .titleActionBtn:focus-visible,
 .titleActionBtn[data-visible="true"],
-.titleGroup:hover .titleActionBtn {
+:where(:global(html[data-hover-input="true"])) .titleGroup:hover .titleActionBtn {
   opacity: 1;
 }
 
-.titleActionBtn:hover:not(:disabled) {
+:where(:global(html[data-hover-input="true"])) .titleActionBtn:hover:not(:disabled) {
   color: var(--text-primary);
   background: var(--bg-surface-hover);
 }
@@ -3254,18 +3418,16 @@
   transition: opacity 130ms var(--ease-out);
 }
 
-.userTurnBlock:hover .userTurnActions,
-.userTurnBlock:focus-within .userTurnActions,
-.userTurnActions[data-visible="true"] {
-  opacity: 1;
+:where(:global(html[data-hover-input="false"])) .userTurnActions {
+  opacity: 0.72;
   pointer-events: auto;
 }
 
-@media (hover: none) {
-  .userTurnActions {
-    opacity: 0.72;
-    pointer-events: auto;
-  }
+.userTurnActions[data-visible="true"],
+.userTurnBlock:has(:focus-visible) .userTurnActions,
+:where(:global(html[data-hover-input="true"])) .userTurnBlock:hover .userTurnActions {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .userTurnIconBtn {
@@ -3310,6 +3472,41 @@
   background: var(--bg-surface-hover);
 }
 
+/* Calm, zero-layout-shift inline traceless retract button on the active user turn */
+.userTurnRetractBtn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    color 130ms var(--ease-out),
+    background-color 130ms var(--ease-out);
+}
+
+.userTurnRetractBtn:focus-visible {
+  outline: 1.5px solid var(--accent-interactive);
+  outline-offset: 1px;
+}
+
+.userTurnRetractBtn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.userTurnRetractBtn:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
 .agentTurnFooter {
   display: flex;
   align-items: center;
@@ -3330,18 +3527,16 @@
   transition: opacity 130ms var(--ease-out);
 }
 
-.agentTurn:hover .agentTurnActions,
-.agentTurn:focus-within .agentTurnActions,
-.agentTurnActions[data-visible="true"] {
-  opacity: 1;
+:where(:global(html[data-hover-input="false"])) .agentTurnActions {
+  opacity: 0.72;
   pointer-events: auto;
 }
 
-@media (hover: none) {
-  .agentTurnActions {
-    opacity: 0.72;
-    pointer-events: auto;
-  }
+.agentTurnActions[data-visible="true"],
+.agentTurn:has(:focus-visible) .agentTurnActions,
+:where(:global(html[data-hover-input="true"])) .agentTurn:hover .agentTurnActions {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 /* Borderless hairline rewind divider (shown only for multi-turn or code-restoring rewinds) */
@@ -3450,6 +3645,19 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.liveFollowUpHint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  user-select: none;
+}
+
+@media (max-width: 720px) {
+  .liveFollowUpHint {
+    display: none;
+  }
 }
 
 /* Rewind confirmation dialog internals */
@@ -4283,7 +4491,7 @@
   }
 
   .timelineScroll {
-    padding: 0 12px 20px;
+    padding: 0 12px 28px;
   }
 
   .composerEditable {
@@ -4453,7 +4661,6 @@
   }
 
   .titleActionBtn {
-    opacity: 0.72;
     width: 30px;
     height: 30px;
   }

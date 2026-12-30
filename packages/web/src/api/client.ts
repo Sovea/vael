@@ -1,3 +1,4 @@
+import type { IcuValues } from "@vael/i18n";
 import type {
   AgentCatalogEntry,
   AgentConfigInput,
@@ -14,17 +15,22 @@ import type {
   BotConversationTurn,
   BotList,
   BotScan,
+  BranchCleanupPolicy,
   BrowseDirectoryResult,
   ConnectNodeInput,
   CounselOptions,
   CounselRecord,
   DecisionRecord,
   EnqueueMessageInput,
+  ForkTaskInput,
+  ForkTaskResult,
   GlobalSettings,
+  GlobalSettingsPatch,
   GlobalSkillRecord,
   HubAddressesResponse,
   HubAuthStatus,
   HubBundleImportResponse,
+  HubDrainStatus,
   HubHandoffPushInput,
   HubHandoffPushResult,
   HubHandoffReceiveCodeResponse,
@@ -39,14 +45,17 @@ import type {
   NodeListTaskFilesResult,
   NodeProxyTestInput,
   NodeProxyTestResult,
+  NodePruneMergedBranchesResult,
   NodeReadTaskFileResult,
   NodeRecord,
   NodeRetargetMountResult,
   NodeSelfUpdateResult,
   OrchestratorPreview,
   OrchestratorStats,
+  PendingElicitationRequest,
   PendingPermissionRequest,
   ProbeNodeEndpointsResponse,
+  PromptReferenceInput,
   PushStatus,
   PushSubscribeInput,
   PushSubscriptionSummary,
@@ -60,6 +69,7 @@ import type {
   RepoWithLocations,
   RespondAuthElicitationInput,
   RespondPermissionInput,
+  RespondRunElicitationInput,
   RetargetMountMode,
   ReviewRecord,
   RewindRunInput,
@@ -70,8 +80,10 @@ import type {
   SeekCounselInput,
   StartAgentAuthInput,
   SteerTaskInput,
+  SystemStorageReport,
   SystemUpdateStatus,
   TaskDetail,
+  TaskForkSummaryResult,
   TaskRepoDiff,
   TaskRepoRecord,
   TaskRewindRecord,
@@ -81,6 +93,7 @@ import type {
   UpdateQueuedMessageInput,
   UpdateRepoInput,
   UpsertAgentProfileInput,
+  VaelErrorI18nMeta,
   VaelEvent,
 } from "@vael/shared";
 
@@ -108,15 +121,82 @@ export function setSavedAuthToken(token: string): void {
   }
 }
 
+type ApiErrorTranslator = (key: string, params?: IcuValues, fallback?: string) => string;
+
+let activeApiErrorTranslator: ApiErrorTranslator | null = null;
+
+/**
+ * Registers the active UI locale's `tDynamic` translator so `ApiError` instances
+ * constructed by `apiFetch` automatically expose localized `err.message` across all
+ * call sites while preserving the original server text on `err.rawMessage`.
+ */
+export function setApiErrorTranslator(translator: ApiErrorTranslator | null): void {
+  activeApiErrorTranslator = translator;
+}
+
+const GENERIC_LOCALIZED_ERROR_CODES = new Set([
+  "UNAUTHORIZED",
+  "FORBIDDEN",
+  "NODE_OFFLINE",
+  "SLOT_EXHAUSTED",
+  "STALE_DISPATCH",
+  "PROTOCOL_INCOMPATIBLE",
+  "CAPABILITY_UNSUPPORTED",
+]);
+
+function resolveLocalizedApiErrorMessage(
+  rawMessage: string,
+  code: string | undefined,
+  i18n: VaelErrorI18nMeta | undefined,
+  tDynamic: ApiErrorTranslator | null,
+): string {
+  if (!tDynamic) return rawMessage;
+  if (i18n?.key) {
+    return tDynamic(i18n.key, i18n.params, rawMessage);
+  }
+  if (code === "PROXY_AUTH_REQUIRED") {
+    return tDynamic("errors.auth.proxyExpired", undefined, rawMessage);
+  }
+  if (
+    code &&
+    (GENERIC_LOCALIZED_ERROR_CODES.has(code) || !rawMessage || /^HTTP \d+$/.test(rawMessage))
+  ) {
+    const byCode = tDynamic(`errors.code.${code}`, undefined, "");
+    if (byCode) return byCode;
+  }
+  return rawMessage;
+}
+
 export class ApiError extends Error {
+  readonly rawMessage: string;
+
   constructor(
     message: string,
     readonly details?: Record<string, unknown>,
     readonly status?: number,
     readonly code?: string,
+    readonly i18n?: VaelErrorI18nMeta,
   ) {
-    super(message);
+    super(resolveLocalizedApiErrorMessage(message, code, i18n, activeApiErrorTranslator));
+    this.rawMessage = message;
   }
+}
+
+/**
+ * Formats an API / runtime error in the active UI locale:
+ * 1. Structured `err.i18n` payload from `VaelError` (highest fidelity)
+ * 2. Known `PROXY_AUTH_REQUIRED` / `VaelErrorCode` fallback message
+ * 3. Original error message
+ */
+export function formatApiError(
+  err: unknown,
+  tDynamic: (key: string, params?: IcuValues, fallback?: string) => string,
+): string {
+  if (err instanceof ApiError) {
+    return resolveLocalizedApiErrorMessage(err.rawMessage, err.code, err.i18n, tDynamic);
+  }
+  if (err instanceof Error) return err.message;
+  return String(err);
 }
 
 export function isUnauthorizedError(err: unknown): boolean {
@@ -237,7 +317,12 @@ async function apiFetch<T>(
   }
 
   const payload = (await res.json().catch(() => ({}))) as T & {
-    error?: { code?: string; message?: string; details?: Record<string, unknown> };
+    error?: {
+      code?: string;
+      message?: string;
+      details?: Record<string, unknown>;
+      i18n?: VaelErrorI18nMeta;
+    };
   };
   if (!res.ok) {
     throw new ApiError(
@@ -245,6 +330,7 @@ async function apiFetch<T>(
       payload.error?.details,
       res.status,
       payload.error?.code,
+      payload.error?.i18n,
     );
   }
   return payload;
@@ -255,11 +341,15 @@ async function apiFetch<T>(
  * `Authorization` header on a WebSocket handshake, so the saved token is exchanged for a
  * short-lived single-use ticket instead of being placed in the URL.
  */
-export async function buildWsAuthParams(): Promise<Record<string, string>> {
+export async function buildWsAuthParams(options?: {
+  signal?: AbortSignal;
+}): Promise<Record<string, string>> {
   if (!getSavedAuthToken()) return {};
   const { ticket } = await apiFetch<{ ticket: string; expiresAt: number }>(
     "POST",
     "/api/ws-tickets",
+    undefined,
+    options,
   );
   return { ticket };
 }
@@ -346,6 +436,7 @@ export async function fetchAuthenticatedAttachmentUrl(attachmentId: string): Pro
 export interface CachedTaskImageEntry {
   blobUrl: string;
   resolvedPath: string;
+  absolutePath?: string | null;
   mimeType: string;
   sizeBytes: number;
   mountSlug?: string | null;
@@ -567,6 +658,7 @@ export async function fetchTaskImage(
         const blob = await res.blob();
         const blobUrl = URL.createObjectURL(blob);
         const resolvedPath = decodeHeaderValue(res.headers.get("x-vael-display-path")) ?? filePath;
+        const absolutePath = decodeHeaderValue(res.headers.get("x-vael-absolute-path"));
         const sizeHeader = Number(res.headers.get("x-vael-size-bytes"));
         const sizeBytes = Number.isFinite(sizeHeader) && sizeHeader >= 0 ? sizeHeader : blob.size;
         const mountSlug = decodeHeaderValue(res.headers.get("x-vael-mount-slug"));
@@ -575,6 +667,7 @@ export async function fetchTaskImage(
         return storeTaskImageEntry(taskId, [candidateKey, filePath, resolvedPath], {
           blobUrl,
           resolvedPath,
+          absolutePath,
           mimeType: contentType || blob.type || "image/png",
           sizeBytes,
           mountSlug,
@@ -623,11 +716,30 @@ function triggerBrowserDownload(href: string, filename: string): void {
 export async function downloadTaskFile(
   taskId: string,
   filePath: string,
-  options?: { filename?: string; sizeBytes?: number | null },
+  options?: { filename?: string; sizeBytes?: number | null; maxBytes?: number; nodeId?: string },
 ): Promise<{ filename: string; sizeBytes: number | null }> {
+  if (
+    typeof options?.maxBytes === "number" &&
+    typeof options?.sizeBytes === "number" &&
+    options.sizeBytes > options.maxBytes
+  ) {
+    const maxMb = Number((options.maxBytes / (1024 * 1024)).toFixed(1));
+    throw new ApiError(
+      `File exceeds the ${maxMb} MB download limit.`,
+      undefined,
+      400,
+      "VALIDATION_ERROR",
+      {
+        key: "errors.fileDownload.sizeExceeded",
+        params: { maxMb },
+      },
+    );
+  }
+
   const fallbackName =
     options?.filename?.trim() || filePath.trim().split(/[\\/]/).filter(Boolean).pop() || "download";
-  const url = `/api/tasks/${encodeURIComponent(taskId)}/files/raw?path=${encodeURIComponent(filePath)}&download=1`;
+  const nodeParam = options?.nodeId ? `&nodeId=${encodeURIComponent(options.nodeId)}` : "";
+  const url = `/api/tasks/${encodeURIComponent(taskId)}/files/raw?path=${encodeURIComponent(filePath)}&download=1${nodeParam}`;
   const token = getSavedAuthToken();
 
   if (!token && typeof options?.sizeBytes === "number" && options.sizeBytes > 25_000_000) {
@@ -648,13 +760,14 @@ export async function downloadTaskFile(
   });
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as {
-      error?: { code?: string; message?: string };
+      error?: { code?: string; message?: string; i18n?: VaelErrorI18nMeta };
     };
     throw new ApiError(
       errBody.error?.message ?? `Failed to download file (HTTP ${res.status})`,
       undefined,
       res.status,
       errBody.error?.code,
+      errBody.error?.i18n,
     );
   }
 
@@ -782,7 +895,7 @@ export const vaelApi = {
   getSettings: () => apiFetch<{ settings: GlobalSettings }>("GET", "/api/settings"),
   undoAutomaticLead: () =>
     apiFetch<{ settings: GlobalSettings }>("POST", "/api/settings/undo-auto-lead", {}),
-  updateSettings: (patch: Partial<GlobalSettings>) =>
+  updateSettings: (patch: GlobalSettingsPatch) =>
     apiFetch<{ settings: GlobalSettings }>("PUT", "/api/settings", patch),
   getPushStatus: (endpoint?: string) =>
     apiFetch<PushStatus>(
@@ -799,12 +912,18 @@ export const vaelApi = {
     apiFetch<{ removed: boolean; status: PushStatus }>("POST", "/api/push/unsubscribe", {
       endpoint,
     }),
+  updatePushLocale: (endpoint: string, locale: string) =>
+    apiFetch<{ updated: boolean }>("PATCH", "/api/push/locale", {
+      endpoint,
+      locale,
+    }),
   sendTestPush: () => apiFetch<{ result: PushTestResult }>("POST", "/api/push/test", {}),
   getOrchestratorPreview: () =>
     apiFetch<{ preview: OrchestratorPreview }>("GET", "/api/orchestrator/preview"),
-  startReview: (taskId: string, mountSlug: string) =>
+  startReview: (taskId: string, mountSlug: string, mountId?: string) =>
     apiFetch<{ review: ReviewRecord }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/reviews`, {
       mountSlug,
+      ...(mountId ? { mountId } : {}),
     }),
   handReviewToLead: (reviewId: string) =>
     apiFetch<{ review: ReviewRecord }>(
@@ -893,7 +1012,40 @@ export const vaelApi = {
     apiFetch<{ update: SystemUpdateStatus }>("POST", "/api/system/update/check", {}),
   getSystemTls: () => apiFetch<{ tls: HubTlsStatus }>("GET", "/api/system/tls"),
   reloadSystemTls: () => apiFetch<{ tls: HubTlsStatus }>("POST", "/api/system/tls/reload", {}),
-  applyHubUpdate: (input?: { targetVersion?: string; force?: boolean }) =>
+  getSystemStorage: () => apiFetch<{ storage: SystemStorageReport }>("GET", "/api/system/storage"),
+  compactSystemDatabase: (forceVacuum = false) =>
+    apiFetch<{
+      result: {
+        pageSize: number;
+        pageCountBefore: number;
+        pageCountAfter: number;
+        freelistPagesBefore: number;
+        freelistPagesAfter: number;
+        logicalBytesBefore: number;
+        logicalBytesAfter: number;
+        autoVacuumBefore: number;
+        autoVacuumAfter: number;
+        vacuumed: boolean;
+        compactedTranscripts: number;
+        prunedToolEvents: number;
+        compactedEvents: number;
+        scrubbedOutbox: number;
+        deletedOutbox: number;
+      };
+      storage: SystemStorageReport;
+    }>("POST", "/api/system/compact-db", { forceVacuum }),
+  pruneNodeMergedBranches: (nodeId: string) =>
+    apiFetch<{ result: NodePruneMergedBranchesResult }>(
+      "POST",
+      `/api/nodes/${encodeURIComponent(nodeId)}/prune-merged-branches`,
+      {},
+    ),
+  getSystemDrain: () => apiFetch<{ drain: HubDrainStatus }>("GET", "/api/system/drain"),
+  scheduleHubDrainRestart: (input?: { waitForIdle?: boolean; triggerExit?: boolean }) =>
+    apiFetch<{ drain: HubDrainStatus }>("POST", "/api/system/drain-restart", input ?? {}),
+  cancelHubDrainRestart: () =>
+    apiFetch<{ drain: HubDrainStatus }>("DELETE", "/api/system/drain-restart"),
+  applyHubUpdate: (input?: { targetVersion?: string; force?: boolean; waitForIdle?: boolean }) =>
     apiFetch<{
       result: {
         ok: boolean;
@@ -902,6 +1054,7 @@ export const vaelApi = {
         targetVersion: string;
         message: string;
       };
+      drain?: HubDrainStatus;
     }>("POST", "/api/system/update/apply", input ?? {}),
 
   listAgents: (refresh = false, nodeId?: string) => {
@@ -1058,6 +1211,11 @@ export const vaelApi = {
       "DELETE",
       `/api/repos/${encodeURIComponent(repoId)}`,
     ),
+  removeRepoLocation: (repoId: string, nodeId: string) =>
+    apiFetch<{ repo: RepoWithLocations }>(
+      "DELETE",
+      `/api/repos/${encodeURIComponent(repoId)}/locations/${encodeURIComponent(nodeId)}`,
+    ),
   listRepoRefs: (
     repoIdOrSlug: string,
     options?: { fetch?: boolean; nodeId?: string; excludeTaskId?: string },
@@ -1183,6 +1341,17 @@ export const vaelApi = {
       `/api/runs/${encodeURIComponent(runId)}/permissions/${encodeURIComponent(requestId)}/respond`,
       input,
     ),
+  listPendingElicitations: (taskId?: string) =>
+    apiFetch<{ elicitations: PendingElicitationRequest[] }>(
+      "GET",
+      `/api/elicitations${taskId ? `?taskId=${encodeURIComponent(taskId)}` : ""}`,
+    ),
+  respondRunElicitation: (runId: string, requestId: string, input: RespondRunElicitationInput) =>
+    apiFetch<{ ok: boolean }>(
+      "POST",
+      `/api/runs/${encodeURIComponent(runId)}/elicitations/${encodeURIComponent(requestId)}/respond`,
+      input,
+    ),
   updateRunPermissionMode: (runId: string, permissionMode: "ask" | "auto_edits" | "full_auto") =>
     apiFetch<{ run: RunRecord; autoApprovedCount: number }>(
       "PATCH",
@@ -1202,6 +1371,7 @@ export const vaelApi = {
     providerOptions?: Record<string, string>;
     initialRepos?: InitialRepoMountSpec[];
     attachmentIds?: string[];
+    references?: PromptReferenceInput[];
     autoStart?: boolean;
     asyncStart?: boolean;
     cwdScope?: string;
@@ -1235,23 +1405,41 @@ export const vaelApi = {
   retargetMount: (
     taskId: string,
     slug: string,
-    input: { baseRef: string; mode?: RetargetMountMode; fetchRemote?: boolean },
+    input: {
+      baseRef: string;
+      mode?: RetargetMountMode;
+      fetchRemote?: boolean;
+      mountId?: string;
+      nodeId?: string;
+    },
   ) =>
     apiFetch<{ mount: TaskRepoRecord; result: NodeRetargetMountResult }>(
       "POST",
       `/api/tasks/${encodeURIComponent(taskId)}/mounts/${encodeURIComponent(slug)}/retarget`,
       input,
     ),
-  unmountRepo: (taskId: string, slug: string, deleteBranch = false) =>
-    apiFetch<{ ok: boolean }>(
+  unmountRepo: (
+    taskId: string,
+    slug: string,
+    deleteBranch = false,
+    options?: { mountId?: string; nodeId?: string },
+  ) => {
+    const params = new URLSearchParams();
+    if (deleteBranch) params.set("deleteBranch", "true");
+    if (options?.mountId) params.set("mountId", options.mountId);
+    if (options?.nodeId) params.set("nodeId", options.nodeId);
+    const qs = params.toString();
+    return apiFetch<{ ok: boolean }>(
       "DELETE",
-      `/api/tasks/${encodeURIComponent(taskId)}/mounts/${encodeURIComponent(slug)}${deleteBranch ? "?deleteBranch=true" : ""}`,
-    ),
+      `/api/tasks/${encodeURIComponent(taskId)}/mounts/${encodeURIComponent(slug)}${qs ? `?${qs}` : ""}`,
+    );
+  },
   startRun: (
     taskId: string,
     input: {
       prompt: string;
       attachmentIds?: string[];
+      references?: PromptReferenceInput[];
       profileId?: string;
       agentId?: string;
       model?: string;
@@ -1474,11 +1662,18 @@ export const vaelApi = {
       `/api/decisions/${encodeURIComponent(decisionId)}/restore`,
       {},
     ),
-  closeTask: (taskId: string, mode: "completed" | "killed", deleteBranches = true, force = false) =>
+  closeTask: (
+    taskId: string,
+    mode: "completed" | "killed",
+    deleteBranches = true,
+    force = false,
+    branchCleanupPolicy?: BranchCleanupPolicy,
+  ) =>
     apiFetch<{ task: TaskDetail }>("POST", `/api/tasks/${encodeURIComponent(taskId)}/close`, {
       mode,
       deleteBranches,
       force,
+      ...(branchCleanupPolicy ? { branchCleanupPolicy } : {}),
     }),
   reopenTask: (taskId: string) =>
     apiFetch<{
@@ -1492,6 +1687,20 @@ export const vaelApi = {
       `/api/tasks/${encodeURIComponent(taskId)}`,
       input ?? { deleteBranches: true, force: true },
     ),
+  previewTaskForkSummary: (taskId: string) =>
+    apiFetch<{ summary: TaskForkSummaryResult }>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/fork-summary`,
+      {},
+    ),
+  forkTask: (taskId: string, input: ForkTaskInput) =>
+    apiFetch<ForkTaskResult>("POST", `/api/tasks/${encodeURIComponent(taskId)}/fork`, input),
+  retractRun: (runId: string) =>
+    apiFetch<{ retracted: true; task: TaskDetail }>(
+      "POST",
+      `/api/runs/${encodeURIComponent(runId)}/retract`,
+      {},
+    ),
 
   getRun: (runId: string) =>
     apiFetch<{ run: RunRecord }>("GET", `/api/runs/${encodeURIComponent(runId)}`),
@@ -1502,8 +1711,16 @@ export const vaelApi = {
       undefined,
       options?.signal ? { signal: options.signal } : undefined,
     ),
-  getRunLiveSnapshot: (runId: string) =>
-    apiFetch<{ snapshot: RunLiveSnapshot }>("GET", `/api/runs/${encodeURIComponent(runId)}/live`),
+  getRunLiveSnapshot: (runId: string, options?: { sinceStreamSeq?: number }) => {
+    const qs =
+      options?.sinceStreamSeq !== undefined && options.sinceStreamSeq > 0
+        ? `?sinceStreamSeq=${encodeURIComponent(String(options.sinceStreamSeq))}`
+        : "";
+    return apiFetch<{ snapshot: RunLiveSnapshot }>(
+      "GET",
+      `/api/runs/${encodeURIComponent(runId)}/live${qs}`,
+    );
+  },
 
   listEvents: (
     sinceSeq = 0,

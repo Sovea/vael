@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import { type BotConnection, type BotConversationTurn, BRAND } from "@vael/shared";
 import {
   ArrowLeft,
@@ -124,6 +125,7 @@ function TopicMessages({
   initialTop?: number;
   openTask: (runId?: string) => void;
 }) {
+  const { t } = useT();
   const { task, permissions } = topic;
   const { origin } = chat;
   const [history, setHistory] = useState<{ turns: BotConversationTurn[]; version: string }>();
@@ -207,6 +209,15 @@ function TopicMessages({
             }
           />
         ))}
+      {(task.pendingElicitations ?? []).map((request) => (
+        <div key={request.requestId} className={styles.permission}>
+          <MessagesSquare size={17} />
+          <strong>{t("tasks.attention.elicitation.whyNowFallback")}</strong>
+          <button type="button" className={ui.btn} onClick={() => openTask(request.runId)}>
+            {t("tasks.attention.elicitation.reviewAction")} <ArrowUpRight size={14} />
+          </button>
+        </div>
+      ))}
       {permissions.map((request) => (
         <div key={request.requestId} className={styles.permission}>
           <ShieldCheck size={17} />

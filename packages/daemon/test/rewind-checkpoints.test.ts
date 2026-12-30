@@ -599,10 +599,13 @@ describe("Turn Checkpoints, Edit-from-here Rewind & Undo (Local + Remote WS)", (
       return origCapture(req);
     };
 
-    let titleCompleteCalls = 0;
-    localNode.completeText = async () => {
-      titleCompleteCalls += 1;
-      return { text: '{"action":"keep"}', agentId: "mock", model: "default" };
+    const titleCompletePrompts: string[] = [];
+    localNode.completeText = async (req) => {
+      titleCompletePrompts.push(req.prompt);
+      if (req.prompt.includes("Review whether the current title")) {
+        return { text: '{"action":"keep"}', agentId: "mock", model: "default" };
+      }
+      return { text: '{"title":"Initial settled task title"}', agentId: "mock", model: "default" };
     };
 
     const cp = new VaelControlPlane({
@@ -611,6 +614,11 @@ describe("Turn Checkpoints, Edit-from-here Rewind & Undo (Local + Remote WS)", (
       outboxPollIntervalMs: 60_000,
     });
     await cp.start();
+    cp.configureAgent("mock", {
+      enabled: true,
+      defaultModel: "default",
+    });
+    await cp.probeAgent("mock");
 
     try {
       await cp.registerRepo({
@@ -634,13 +642,10 @@ describe("Turn Checkpoints, Edit-from-here Rewind & Undo (Local + Remote WS)", (
       await cp.waitForRun(r1.id);
       expect(observedCalls).toHaveLength(1);
 
-      // Mark task title as auto-named so rewind refinement check would fire if unguarded
-      cp.sqlite
-        .prepare(
-          "UPDATE tasks SET title_source = 'auto', title_context_hash = 'v1:1:abc:def' WHERE id = ?",
-        )
-        .run(task.id);
-      titleCompleteCalls = 0;
+      // Transition the task to an auto-managed title with Turn 1's real origin hash so a
+      // spurious rewind refinement check would fire if unguarded.
+      await cp.regenerateTaskTitle(task.id);
+      titleCompletePrompts.length = 0;
 
       // Start Turn 2: blocks inside captureCheckpoint before dispatch claim
       const startTurn2Promise = cp.startRun(task.id, {
@@ -702,9 +707,13 @@ describe("Turn Checkpoints, Edit-from-here Rewind & Undo (Local + Remote WS)", (
       expect(observedCalls[1]?.resumeProviderSessionId).toBe("sess_warm_1");
       expect(observedCalls[1]?.deltaContextMd).toBeNull();
 
-      // Give any detached title refinement microtasks a moment, then confirm none fired on rewind
-      await new Promise((r) => setTimeout(r, 50));
-      expect(titleCompleteCalls).toBe(0);
+      // Give detached title calibration microtasks a moment: rewinding the unsettled cancelled
+      // Turn 2 must NOT have triggered a spurious rewind call (only Turn 2 settling within the
+      // 2-turn origin window runs a single calibration check with Turn 2's settled outcome).
+      await new Promise((r) => setTimeout(r, 80));
+      expect(titleCompletePrompts).toHaveLength(1);
+      expect(titleCompletePrompts[0]).toContain("Turn 2: User: Turn 2 fixed prompt");
+      expect(titleCompletePrompts[0]).toContain("Reply to Turn 2 fixed prompt");
     } finally {
       cp.stop();
     }

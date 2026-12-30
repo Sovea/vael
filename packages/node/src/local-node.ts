@@ -38,6 +38,8 @@ import {
   type NodeProxyConfig,
   type NodeProxyTestResult,
   type NodePruneCheckpointsRequest,
+  type NodePruneMergedBranchesRequest,
+  type NodePruneMergedBranchesResult,
   type NodeReadTaskFileRawRequest,
   type NodeReadTaskFileRawResult,
   type NodeReadTaskFileRequest,
@@ -50,10 +52,13 @@ import {
   type NodeRetargetMountResult,
   type NodeSelfUpdateRequest,
   type NodeSelfUpdateResult,
+  type NodeStorageUsageRequest,
+  type NodeStorageUsageResult,
   type NodeTerminalAttachResult,
   type NodeTerminalEventListener,
   type NodeUnmountRepoRequest,
   type NormalizedRunEvent,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
   type PermissionMode,
   PROTOCOL_VERSION,
@@ -61,6 +66,7 @@ import {
   type RepoRefsResult,
   type RespondAuthElicitationInput,
   type RespondPermissionInput,
+  type RespondRunElicitationInput,
   readBrandEnv,
   type TaskRepoDiff,
   type TerminalSessionRecord,
@@ -68,6 +74,7 @@ import {
   VaelError,
 } from "@vael/shared";
 import { KeyedAsyncLock } from "@vael/shared/locks";
+import type { Logger } from "pino";
 import { materializeRunAttachments } from "./attachments.js";
 import {
   captureWorkspaceCheckpoint,
@@ -112,6 +119,7 @@ export interface LocalNodeOptions {
   capabilities?: string[];
   updateStrategy?: UpdateStrategy;
   onSelfUpdate?: (input: NodeSelfUpdateRequest) => Promise<NodeSelfUpdateResult>;
+  logger?: Logger;
 }
 
 export class LocalInProcessNode implements NodeExecutor {
@@ -121,6 +129,7 @@ export class LocalInProcessNode implements NodeExecutor {
   readonly acpRegistry: AcpRegistryManager;
   readonly acpAdapter: AcpAgentAdapter;
   readonly mockAdapter: MockProviderAdapter | null;
+  private readonly dataDir: string;
   private readonly enableMockAgent: boolean;
   private readonly adapters: AgentRuntimeAdapter[];
   private readonly checkpointLock = new KeyedAsyncLock();
@@ -128,8 +137,12 @@ export class LocalInProcessNode implements NodeExecutor {
   private readonly selfUpdateHandler?: (
     input: NodeSelfUpdateRequest,
   ) => Promise<NodeSelfUpdateResult>;
+  private fallbackHandoffResolver:
+    | ((runId: string, dispatchId: string) => Promise<string | null> | string | null)
+    | null = null;
 
   constructor(options: LocalNodeOptions) {
+    this.dataDir = path.resolve(options.dataDir);
     this.enableMockAgent =
       options.enableMockAgent ??
       (Boolean(options.mockAdapter) || readBrandEnv("ENABLE_MOCK_AGENT") === "1");
@@ -160,7 +173,9 @@ export class LocalInProcessNode implements NodeExecutor {
       updateStrategy,
       detectedSystemProxy: detectSystemProxyFromEnv(process.env).displayUrl,
     };
-    this.worktreeManager = new WorktreeManager(options.dataDir);
+    this.worktreeManager = new WorktreeManager(options.dataDir, {
+      logger: options.logger?.child({ component: "worktree" }),
+    });
     this.terminalManager = new TerminalManager({
       nodeId: this.descriptor.id,
       getTaskDir: (taskId) => this.worktreeManager.getTaskDir(taskId),
@@ -175,6 +190,7 @@ export class LocalInProcessNode implements NodeExecutor {
       : null;
     this.acpAdapter = new AcpAgentAdapter(this.acpRegistry, {
       utilityCwd: path.join(options.dataDir, "tmp", "utility-cwd"),
+      mcpTokenDir: path.join(options.dataDir, "tmp", "mcp-tokens"),
     });
     this.adapters = this.mockAdapter ? [this.mockAdapter, this.acpAdapter] : [this.acpAdapter];
   }
@@ -390,7 +406,7 @@ export class LocalInProcessNode implements NodeExecutor {
   }
 
   async dispose(): Promise<void> {
-    await this.acpAdapter.disposeUtilityPool();
+    await this.acpAdapter.disposeWarmPools();
   }
 
   ensureTaskWorkspace(input: {
@@ -409,11 +425,13 @@ export class LocalInProcessNode implements NodeExecutor {
     return this.worktreeManager.listRepoRefs(input, this.descriptor.id);
   }
 
-  retargetMount(input: NodeRetargetMountRequest): Promise<NodeRetargetMountResult> {
+  async retargetMount(input: NodeRetargetMountRequest): Promise<NodeRetargetMountResult> {
+    await this.acpAdapter.evictTaskSessions(input.taskId);
     return this.worktreeManager.retargetMount(input);
   }
 
-  unmountRepo(input: NodeUnmountRepoRequest): Promise<void> {
+  async unmountRepo(input: NodeUnmountRepoRequest): Promise<void> {
+    await this.acpAdapter.evictTaskSessions(input.taskId);
     return this.worktreeManager.unmountRepo(input);
   }
 
@@ -452,7 +470,10 @@ export class LocalInProcessNode implements NodeExecutor {
     return inspectCheckpointDiff(input, this.checkpointLock);
   }
 
-  restoreCheckpoint(input: NodeRestoreCheckpointRequest): Promise<NodeRestoreCheckpointResult> {
+  async restoreCheckpoint(
+    input: NodeRestoreCheckpointRequest,
+  ): Promise<NodeRestoreCheckpointResult> {
+    await this.acpAdapter.evictTaskSessions(input.taskId);
     return restoreWorkspaceCheckpoint(input, this.checkpointLock);
   }
 
@@ -460,10 +481,19 @@ export class LocalInProcessNode implements NodeExecutor {
     return pruneTaskCheckpoints(input, this.checkpointLock);
   }
 
+  setFallbackHandoffResolver(
+    resolver:
+      | ((runId: string, dispatchId: string) => Promise<string | null> | string | null)
+      | null,
+  ): void {
+    this.fallbackHandoffResolver = resolver;
+  }
+
   async executeRun(
     input: NodeExecuteRunRequest,
     onEvent: (event: NormalizedRunEvent) => void | Promise<void>,
     onPermissionRequest?: (request: PendingPermissionRequest) => void | Promise<void>,
+    onElicitationRequest?: (request: PendingElicitationRequest) => void | Promise<void>,
   ): Promise<void> {
     const adapter = this.adapters.find((a) => a.canHandle(input.agentId));
     if (!adapter) {
@@ -484,13 +514,21 @@ export class LocalInProcessNode implements NodeExecutor {
       resolvedCwd,
       input,
     );
+    const resolver = this.fallbackHandoffResolver;
     await adapter.execute({
       nodeId: this.descriptor.id,
       request: input,
       resolvedCwd,
       materializedAttachments,
+      ...(resolver
+        ? {
+            resolveFallbackContext: async () =>
+              (await resolver(input.runId, input.dispatchId)) ?? null,
+          }
+        : {}),
       onEvent,
       onPermissionRequest,
+      onElicitationRequest,
     });
   }
 
@@ -512,6 +550,27 @@ export class LocalInProcessNode implements NodeExecutor {
     throw new VaelError(
       "NOT_FOUND",
       `No pending permission request '${requestId}' for run '${runId}'`,
+    );
+  }
+
+  async respondRunElicitation(
+    runId: string,
+    requestId: string,
+    response: RespondRunElicitationInput,
+  ): Promise<void> {
+    for (const adapter of this.adapters) {
+      if (adapter.respondElicitation) {
+        try {
+          await adapter.respondElicitation(runId, requestId, response);
+          return;
+        } catch {
+          // Try next adapter
+        }
+      }
+    }
+    throw new VaelError(
+      "NOT_FOUND",
+      `No pending elicitation request '${requestId}' for run '${runId}'`,
     );
   }
 
@@ -570,8 +629,9 @@ export class LocalInProcessNode implements NodeExecutor {
     return this.terminalManager.subscribe(listener);
   }
 
-  cleanupTask(input: NodeCleanupTaskRequest): Promise<NodeCleanupTaskResult> {
+  async cleanupTask(input: NodeCleanupTaskRequest): Promise<NodeCleanupTaskResult> {
     this.terminalManager.closeTaskTerminals(input.taskId);
+    await this.acpAdapter.evictTaskSessions(input.taskId);
     return this.worktreeManager.cleanupTask(input);
   }
 
@@ -591,5 +651,15 @@ export class LocalInProcessNode implements NodeExecutor {
 
   reconcile(input: NodeReconcileRequest): Promise<NodeReconcileResult> {
     return this.worktreeManager.reconcile(input);
+  }
+
+  getStorageUsage(input: NodeStorageUsageRequest): Promise<NodeStorageUsageResult> {
+    return this.worktreeManager.getStorageUsage(input, path.join(this.dataDir, "agents"));
+  }
+
+  pruneMergedBranches(
+    input: NodePruneMergedBranchesRequest,
+  ): Promise<NodePruneMergedBranchesResult> {
+    return this.worktreeManager.pruneMergedBranches(input);
   }
 }

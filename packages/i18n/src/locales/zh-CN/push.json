@@ -1,0 +1,8 @@
+{
+  "decisionNeeded.bodyFallback": "有一个 Agent 正在等待你的决策。",
+  "decisionNeeded.title": "{brand} — 需要决策",
+  "runFailed.bodyFallback": "一次 Agent 运行发生错误。",
+  "runFailed.title": "{brand} — 运行失败",
+  "test.body": "后台推送已连通，点击返回 {brand}。",
+  "test.title": "{brand} — 推送通知已启用"
+}

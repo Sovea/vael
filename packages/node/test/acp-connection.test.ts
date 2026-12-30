@@ -776,7 +776,7 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
 
   it("exercises AcpAgentAdapter execute, probe, startAuth, and logout end-to-end via the shared factory", async () => {
     const registry = new AcpRegistryManager(dataDir);
-    const adapter = new AcpAgentAdapter(registry);
+    const adapter = new AcpAgentAdapter(registry, { interactiveIdleTtlMs: 0 });
 
     // 1. probe (including streamed available_commands_update)
     const probeRes = await adapter.probe("fake-agent", {
@@ -1010,7 +1010,9 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
     async function execute(
       overrides: Partial<NodeExecuteRunRequest>,
     ): Promise<NormalizedRunEvent[]> {
-      const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir));
+      const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir), {
+        interactiveIdleTtlMs: 0,
+      });
       const events: NormalizedRunEvent[] = [];
       await adapter.execute({
         nodeId: "node_local",
@@ -1163,7 +1165,9 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
     it.each(["reject-config", "ignore-config"])(
       "stops before prompting when the model is not applied (%s) and emits self-healing configOptions",
       async (mode) => {
-        const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir));
+        const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir), {
+          interactiveIdleTtlMs: 0,
+        });
         const events: NormalizedRunEvent[] = [];
         await expect(
           adapter.execute({
@@ -1280,7 +1284,9 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
   });
 
   it("falls back to the ACP v1 `logout` method when `auth/logout` is not implemented", async () => {
-    const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir));
+    const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir), {
+      interactiveIdleTtlMs: 0,
+    });
     await expect(
       adapter.logout("fake-agent", {
         commandOverride: process.execPath,
@@ -1291,7 +1297,9 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
   });
 
   it("reports `cancelled` when an auth flow is cancelled before any elicitation", async () => {
-    const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir));
+    const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir), {
+      interactiveIdleTtlMs: 0,
+    });
     const pending = adapter.startAuth(
       {
         sessionId: "auth_cancel",
@@ -1341,7 +1349,9 @@ describe("createAcpConnection and AcpAgentAdapter (fake stdio ACP agent)", () =>
     );
 
     const progressDetails: string[] = [];
-    const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir));
+    const adapter = new AcpAgentAdapter(new AcpRegistryManager(dataDir), {
+      interactiveIdleTtlMs: 0,
+    });
 
     if (process.platform === "win32") {
       // On Windows, resolveSpawnInvocation invokes Node's bundled npx-cli.js directly instead of

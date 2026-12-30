@@ -1,3 +1,5 @@
+import { useT } from "@vael/i18n/react";
+import { stripMarkdownToPlainText } from "@vael/shared";
 import { Loader2 } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import * as m from "motion/react-m";
@@ -9,6 +11,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useVaelStore } from "../store/vael-store.js";
 import styles from "../styles/timeline-scrubber.module.css";
 import ui from "../styles/ui.module.css";
 import { VAEL_SPRING_SNAPPY } from "../ui/index.js";
@@ -44,6 +47,18 @@ function getTickWidth(distance: number): number {
   return 9;
 }
 
+function ScrubberItemPreview({ item }: { item: TimelineScrubberItem }) {
+  const isActive = item.tone === "active";
+  const liveTranscript = useVaelStore((s) => (isActive ? s.liveTranscripts[item.id] : undefined));
+  const livePreview =
+    isActive && liveTranscript?.assistantText
+      ? stripMarkdownToPlainText(liveTranscript.assistantText, 180)
+      : "";
+  const text = livePreview || item.preview;
+  if (!text) return null;
+  return <div className={styles.previewBody}>{text}</div>;
+}
+
 export function TimelineScrubber({
   items,
   viewportRef,
@@ -71,6 +86,7 @@ export function TimelineScrubber({
   loadingNewer?: boolean;
   onLoadNewer?: () => void;
 }) {
+  const { t } = useT();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const railRef = useRef<HTMLElement | null>(null);
   const scrubbingRef = useRef<{ pointerId: number; lastRunId: string | null } | null>(null);
@@ -295,7 +311,7 @@ export function TimelineScrubber({
             setHoverTarget(null);
           }
         }}
-        aria-label="Jump to conversation turn"
+        aria-label={t("tasks.scrubber.navAria")}
       >
         {showTopAction && (
           <button
@@ -306,10 +322,10 @@ export function TimelineScrubber({
             disabled={loadingEarlier}
             aria-label={
               hiddenAboveCount > 0
-                ? `Show earlier turns (${hiddenAboveCount} more above)`
+                ? t("tasks.scrubber.showEarlierAbove", { count: hiddenAboveCount })
                 : earlierCount > 0
-                  ? `Load earlier turns (${earlierCount} remaining)`
-                  : "Load earlier turns"
+                  ? t("tasks.scrubber.loadEarlierRemaining", { count: earlierCount })
+                  : t("tasks.scrubber.loadEarlier")
             }
             onMouseEnter={(e) => {
               setHoverTarget({ kind: "top" });
@@ -364,7 +380,10 @@ export function TimelineScrubber({
               data-visible={isVisible ? "true" : "false"}
               data-hovered={isHovered ? "true" : "false"}
               data-tone={item.tone}
-              aria-label={`Jump to turn ${item.index}: ${item.headline}`}
+              aria-label={t("tasks.scrubber.jumpToTurnAria", {
+                index: item.index,
+                headline: item.headline,
+              })}
               onMouseEnter={(e) => {
                 setHoverTarget({ kind: "item", item, windowIdx });
                 updateAnchor(e.currentTarget);
@@ -390,10 +409,10 @@ export function TimelineScrubber({
             disabled={loadingNewer}
             aria-label={
               hiddenBelowCount > 0
-                ? `Show newer turns (${hiddenBelowCount} more below)`
+                ? t("tasks.scrubber.showNewerBelow", { count: hiddenBelowCount })
                 : newerCount > 0
-                  ? `Load newer turns (${newerCount} remaining)`
-                  : "Load newer turns"
+                  ? t("tasks.scrubber.loadNewerRemaining", { count: newerCount })
+                  : t("tasks.scrubber.loadNewer")
             }
             onMouseEnter={(e) => {
               setHoverTarget({ kind: "bottom" });
@@ -460,9 +479,7 @@ export function TimelineScrubber({
               )}
             </div>
             <div className={styles.previewHeadline}>{hoverTarget.item.headline}</div>
-            {hoverTarget.item.preview && (
-              <div className={styles.previewBody}>{hoverTarget.item.preview}</div>
-            )}
+            <ScrubberItemPreview item={hoverTarget.item} />
           </m.div>
         )}
 
@@ -478,18 +495,25 @@ export function TimelineScrubber({
             <div className={styles.previewMeta}>
               <span>
                 {hiddenAboveCount > 0
-                  ? `${hiddenAboveCount} earlier above${earlierCount > 0 ? ` · ${earlierCount} unloaded` : ""}`
+                  ? earlierCount > 0
+                    ? t("tasks.scrubber.earlierAboveUnloaded", {
+                        above: hiddenAboveCount,
+                        unloaded: earlierCount,
+                      })
+                    : t("tasks.scrubber.earlierAbove", { count: hiddenAboveCount })
                   : earlierCount > 0
-                    ? `${earlierCount} earlier turn${earlierCount === 1 ? "" : "s"}`
-                    : "Earlier history"}
+                    ? t("tasks.scrubber.earlierTurns", { count: earlierCount })
+                    : t("tasks.scrubber.earlierHistory")}
               </span>
             </div>
             <div className={styles.previewHeadline}>
               {loadingEarlier
-                ? "Loading earlier turns…"
+                ? t("tasks.scrubber.loadingEarlier")
                 : hiddenAboveCount > 0
-                  ? "Show earlier turns"
-                  : `Load ${Math.min(DEFAULT_PAGE_SIZE, earlierCount || DEFAULT_PAGE_SIZE)} earlier turns`}
+                  ? t("tasks.scrubber.showEarlier")
+                  : t("tasks.scrubber.loadEarlierCount", {
+                      count: Math.min(DEFAULT_PAGE_SIZE, earlierCount || DEFAULT_PAGE_SIZE),
+                    })}
             </div>
           </m.div>
         )}
@@ -506,18 +530,20 @@ export function TimelineScrubber({
             <div className={styles.previewMeta}>
               <span>
                 {hiddenBelowCount > 0
-                  ? `${hiddenBelowCount} newer below`
+                  ? t("tasks.scrubber.newerBelow", { count: hiddenBelowCount })
                   : newerCount > 0
-                    ? `${newerCount} newer turn${newerCount === 1 ? "" : "s"}`
-                    : "Newer turns"}
+                    ? t("tasks.scrubber.newerTurns", { count: newerCount })
+                    : t("tasks.scrubber.newerTurnsFallback")}
               </span>
             </div>
             <div className={styles.previewHeadline}>
               {loadingNewer
-                ? "Loading newer turns…"
+                ? t("tasks.scrubber.loadingNewer")
                 : hiddenBelowCount > 0
-                  ? "Show newer turns"
-                  : `Load ${Math.min(DEFAULT_PAGE_SIZE, newerCount || DEFAULT_PAGE_SIZE)} newer turns`}
+                  ? t("tasks.scrubber.showNewer")
+                  : t("tasks.scrubber.loadNewerCount", {
+                      count: Math.min(DEFAULT_PAGE_SIZE, newerCount || DEFAULT_PAGE_SIZE),
+                    })}
             </div>
           </m.div>
         )}

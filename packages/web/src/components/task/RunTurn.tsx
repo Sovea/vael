@@ -1,14 +1,19 @@
 import { Popover } from "@base-ui/react/popover";
+import type { Translator, VaelMessageCatalog } from "@vael/i18n";
+import { useT } from "@vael/i18n/react";
 import {
   type AgentCatalogEntry,
   buildTranscriptFromEvents,
   type CounselRecord,
   type DecisionRecord,
   getTranscriptBlocks,
+  type PendingElicitationRequest,
   type PendingPermissionRequest,
+  type PermissionMode,
   parseCounselWeighing,
   type ReviewRecord,
   type RunRecord,
+  type RunRoutingSource,
   type RunTranscript,
   type RunTranscriptBlock,
   type RunTriggerKind,
@@ -31,13 +36,13 @@ import {
   RotateCcw,
   Scale,
   Shield,
+  Undo2,
 } from "lucide-react";
 import { memo, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { skipTouchInitialFocus } from "../../lib/input-device.js";
 import { deriveRunLiveState, isUserStoppedRun } from "../../lib/live-activity.js";
 import { resolveRunScopedFileReference } from "../../lib/markdown-file-links.js";
 import { extractCitedAttachmentIds, type PromptReferenceCatalog } from "../../lib/prompt-tokens.js";
-import { ROUTING_SOURCE_TAGS } from "../../lib/routing.js";
 import type { GroupedRunChain } from "../../lib/timeline-grouping.js";
 import { isOptimisticRunId } from "../../store/event-snapshots.js";
 import { type InspectorToolId, useVaelStore } from "../../store/vael-store.js";
@@ -48,7 +53,6 @@ import { CollapsibleMotion } from "../../ui/index.js";
 import { RunAttachmentGallery } from "../AttachmentGallery.js";
 import { LiveElapsedClock, LiveWorkSpine } from "../LiveWorkSpine.js";
 import type { ParsedFileReference } from "../MarkdownView.js";
-import { PERMISSION_MODE_META } from "../Primitives.js";
 import { PromptRichText } from "../PromptRichText.js";
 import { resolveModelDisplayName } from "../ThinkingEffortSlider.js";
 import { DecisionCard } from "./DecisionCard.js";
@@ -117,49 +121,127 @@ function formatRunDuration(run: RunRecord): string | null {
   return `${mins}m ${rem}s`;
 }
 
-function formatRunTokens(tokenUsage: Record<string, unknown> | null): string | null {
+type TranslateFn = Translator<VaelMessageCatalog>["t"];
+
+function getPermissionModeShortLabel(mode: PermissionMode, t: TranslateFn): string {
+  switch (mode) {
+    case "ask":
+      return t("tasks.run.permissionMode.ask");
+    case "auto_edits":
+      return t("tasks.run.permissionMode.autoEdits");
+    case "full_auto":
+      return t("tasks.run.permissionMode.fullAuto");
+  }
+}
+
+function getRoutingSourceTag(source: RunRoutingSource, t: TranslateFn): string {
+  switch (source) {
+    case "user_selected":
+      return t("tasks.run.routing.userSelected");
+    case "user_preset":
+      return t("tasks.run.routing.userPreset");
+    case "lead_explicit":
+      return t("tasks.run.routing.leadExplicit");
+    case "lead_preset":
+      return t("tasks.run.routing.leadPreset");
+    case "inherited":
+      return t("tasks.run.routing.inherited");
+    case "resume":
+      return t("tasks.run.routing.resume");
+    case "policy_review":
+      return t("tasks.run.routing.policyReview");
+    case "legacy":
+      return t("tasks.run.routing.legacy");
+  }
+}
+
+function getRunStatusLabel(status: RunRecord["status"], t: TranslateFn): string {
+  switch (status) {
+    case "queued":
+      return t("tasks.run.status.queued");
+    case "starting":
+      return t("tasks.run.status.starting");
+    case "running":
+      return t("tasks.run.status.running");
+    case "waiting_decision":
+      return t("tasks.run.status.waitingDecision");
+    case "waiting_children":
+      return t("tasks.run.status.waitingChildren");
+    case "waiting_node":
+      return t("tasks.run.status.waitingNode");
+    case "completed":
+      return t("tasks.run.status.completed");
+    case "failed":
+      return t("tasks.run.status.failed");
+    case "cancelled":
+      return t("tasks.run.status.cancelled");
+  }
+}
+
+function formatRunTokens(
+  tokenUsage: Record<string, unknown> | null,
+  t?: TranslateFn,
+): string | null {
   if (!tokenUsage) return null;
   const inp = typeof tokenUsage.inputTokens === "number" ? tokenUsage.inputTokens : 0;
   const out = typeof tokenUsage.outputTokens === "number" ? tokenUsage.outputTokens : 0;
   const total = inp + out;
   if (total <= 0) return null;
-  if (total >= 1000) return `${(total / 1000).toFixed(1)}k tok`;
-  return `${total} tok`;
+  if (total >= 1000) {
+    const k = (total / 1000).toFixed(1);
+    return t ? t("tasks.run.tokensK", { count: k }) : `${k}k tok`;
+  }
+  return t ? t("tasks.run.tokens", { count: total }) : `${total} tok`;
 }
 
 export function isSyntheticSystemResumeRun(run: RunRecord): boolean {
   return run.triggerKind === "decision_resume" || run.triggerKind === "child_wakeup";
 }
 
-function formatScrubberHeadlineFromPrompt(prompt: string, triggerKind: RunTriggerKind): string {
+function formatScrubberHeadlineFromPrompt(
+  prompt: string,
+  triggerKind: RunTriggerKind,
+  t?: TranslateFn,
+): string | null {
   const trimmed = prompt.trim();
   if (triggerKind === "decision_resume") {
     const match = /^Human decision for "([^"]+)"/.exec(trimmed);
-    return match?.[1] ? `Decision: ${match[1]}` : "Decision resumed";
+    if (match?.[1]) {
+      return t
+        ? t("tasks.run.scrubber.decisionTitle", { title: match[1] })
+        : `Decision: ${match[1]}`;
+    }
+    return t ? t("tasks.run.scrubber.decisionResumed") : "Decision resumed";
   }
   if (triggerKind === "child_wakeup") {
-    return "Subagents completed";
+    return t ? t("tasks.run.scrubber.subagentsCompleted") : "Subagents completed";
   }
-  return trimmed.replace(/\s+/g, " ") || "Untitled turn";
+  const normalized = trimmed.replace(/\s+/g, " ");
+  return normalized || null;
 }
 
-export function formatScrubberHeadline(run: RunRecord): string {
-  const fromPrompt = formatScrubberHeadlineFromPrompt(run.prompt, run.triggerKind);
-  if (fromPrompt !== "Untitled turn") return fromPrompt;
+export function formatScrubberHeadline(run: RunRecord, t?: TranslateFn): string {
+  const fromPrompt = formatScrubberHeadlineFromPrompt(run.prompt, run.triggerKind, t);
+  if (fromPrompt) return fromPrompt;
   const atts = run.attachments ?? [];
   if (atts.length === 1 && atts[0]) {
-    return `Attached: ${atts[0].name}`;
+    return t
+      ? t("tasks.run.scrubber.attachedFile", { name: atts[0].name })
+      : `Attached: ${atts[0].name}`;
   }
   if (atts.length > 1) {
-    return `Attached ${atts.length} files`;
+    return t
+      ? t("tasks.run.scrubber.attachedFiles", { count: atts.length })
+      : `Attached ${atts.length} files`;
   }
-  return fromPrompt;
+  return t ? t("tasks.run.scrubber.untitledTurn") : "Untitled turn";
 }
 
 export function extractRunPreviewText(
   run: RunRecord,
   runEvents: VaelEvent[],
   liveTranscript: RunTranscript | undefined,
+  t?: TranslateFn,
 ): string {
   let raw = "";
   const transcript = run.transcript ?? liveTranscript;
@@ -177,9 +259,13 @@ export function extractRunPreviewText(
   }
   const preview = stripMarkdownToPlainText(raw, 180);
   if (preview) return preview;
-  if (run.status === "running" || run.status === "starting") return "Working…";
+  if (run.status === "running" || run.status === "starting") {
+    return t ? t("tasks.run.preview.working") : "Working…";
+  }
   if (run.errorMessage) return run.errorMessage;
-  if (run.status === "cancelled") return "Run cancelled.";
+  if (run.status === "cancelled") {
+    return t ? t("tasks.run.preview.cancelled") : "Run cancelled.";
+  }
   return "";
 }
 
@@ -187,23 +273,38 @@ export function parseRunErrorMessage(
   rawMessage: string | null,
   status: RunRecord["status"],
   interruptedReason?: string | null,
+  t?: TranslateFn,
 ): { title: string; summary: string; details: string | null; rawText: string } {
   const isCancelled = status === "cancelled";
   const isInterrupted = Boolean(interruptedReason);
   const title = isInterrupted
     ? interruptedReason === "node_disconnected"
-      ? "Execution node disconnected"
-      : "Interrupted by restart"
+      ? t
+        ? t("tasks.run.error.interruptedNodeDisconnected")
+        : "Execution node disconnected"
+      : t
+        ? t("tasks.run.error.interruptedRestart")
+        : "Interrupted by restart"
     : isCancelled
-      ? "Run cancelled"
-      : "Run failed";
+      ? t
+        ? t("tasks.run.error.cancelledTitle")
+        : "Run cancelled"
+      : t
+        ? t("tasks.run.error.failedTitle")
+        : "Run failed";
   const trimmed = (rawMessage ?? "").trim();
   if (!trimmed) {
     const fallback = isInterrupted
-      ? "The execution node restarted before this turn finished. Resume to continue with the saved session."
+      ? t
+        ? t("tasks.run.error.interruptedFallback")
+        : "The execution node restarted before this turn finished. Resume to continue with the saved session."
       : isCancelled
-        ? "This run was stopped before completion."
-        : "The agent run exited unexpectedly.";
+        ? t
+          ? t("tasks.run.error.cancelledFallback")
+          : "This run was stopped before completion."
+        : t
+          ? t("tasks.run.error.failedFallback")
+          : "The agent run exited unexpectedly.";
     return { title, summary: fallback, details: null, rawText: fallback };
   }
 
@@ -249,12 +350,13 @@ function RunErrorCard({
   onRetryRun: (runId: string) => Promise<void>;
   onEditFromHere?: (run: RunRecord) => void;
 }) {
+  const { t } = useT();
   const [retrying, setRetrying] = useState(false);
   const [copied, setCopied] = useState(false);
   const isInterrupted = Boolean(run.interruptedReason);
   const parsed = useMemo(
-    () => parseRunErrorMessage(run.errorMessage, run.status, run.interruptedReason),
-    [run.errorMessage, run.status, run.interruptedReason],
+    () => parseRunErrorMessage(run.errorMessage, run.status, run.interruptedReason, t),
+    [run.errorMessage, run.status, run.interruptedReason, t],
   );
 
   async function handleCopy() {
@@ -285,7 +387,7 @@ function RunErrorCard({
             onClick={() => void handleCopy()}
           >
             {copied ? <Check size={11} /> : <Copy size={11} />}
-            {copied ? "Copied" : "Copy"}
+            {copied ? t("common.actions.copied") : t("common.actions.copy")}
           </button>
           {canRetry &&
             !run.parentRunId &&
@@ -298,7 +400,7 @@ function RunErrorCard({
                 disabled={retrying}
                 onClick={() => onEditFromHere(run)}
               >
-                <Pencil size={11} /> Edit &amp; Retry
+                <Pencil size={11} /> {t("tasks.run.editAndRetry")}
               </button>
             )}
           {canRetry && (run.status === "failed" || run.status === "cancelled") && (
@@ -319,11 +421,11 @@ function RunErrorCard({
               <RotateCcw size={11} />{" "}
               {retrying
                 ? isInterrupted
-                  ? "Resuming..."
-                  : "Retrying..."
+                  ? t("tasks.run.error.resuming")
+                  : t("tasks.run.error.retrying")
                 : isInterrupted
-                  ? "Resume"
-                  : "Retry"}
+                  ? t("tasks.run.error.resume")
+                  : t("common.actions.retry")}
             </button>
           )}
         </div>
@@ -333,7 +435,9 @@ function RunErrorCard({
 
       {parsed.details && (
         <details className={styles.errorDetails}>
-          <summary className={styles.errorDetailsSummary}>Technical details</summary>
+          <summary className={styles.errorDetailsSummary}>
+            {t("tasks.run.error.technicalDetails")}
+          </summary>
           <pre className={styles.errorDetailsPre}>{parsed.details}</pre>
         </details>
       )}
@@ -352,6 +456,7 @@ function StoppedTurnActions({
   onRetryRun: (runId: string) => Promise<void>;
   onEditFromHere?: (run: RunRecord) => void;
 }) {
+  const { t } = useT();
   const [retrying, setRetrying] = useState(false);
   if (!canRetry) return null;
 
@@ -365,7 +470,7 @@ function StoppedTurnActions({
           onClick={() => onEditFromHere(run)}
         >
           <Pencil size={11} />
-          <span>Edit &amp; retry</span>
+          <span>{t("tasks.run.editAndRetry")}</span>
         </button>
       )}
       <button
@@ -382,7 +487,7 @@ function StoppedTurnActions({
         }}
       >
         <RotateCcw size={11} />
-        <span>{retrying ? "Retrying…" : "Retry"}</span>
+        <span>{retrying ? t("tasks.run.error.retrying") : t("common.actions.retry")}</span>
       </button>
     </div>
   );
@@ -397,6 +502,7 @@ export function RunTranscriptTimeline({
   suppressStoppedNote = false,
   activeSubagentCount = 0,
   hasPendingPermission = false,
+  hasPendingElicitation = false,
   hasPendingDecision = false,
   hasDeltaContext = false,
   isStreaming,
@@ -429,6 +535,7 @@ export function RunTranscriptTimeline({
   suppressStoppedNote?: boolean;
   activeSubagentCount?: number;
   hasPendingPermission?: boolean;
+  hasPendingElicitation?: boolean;
   hasPendingDecision?: boolean;
   hasDeltaContext?: boolean;
   isStreaming: boolean;
@@ -470,6 +577,7 @@ export function RunTranscriptTimeline({
       suppressStoppedNote={suppressStoppedNote}
       activeSubagentCount={activeSubagentCount}
       hasPendingPermission={hasPendingPermission}
+      hasPendingElicitation={hasPendingElicitation}
       hasPendingDecision={hasPendingDecision}
       hasDeltaContext={hasDeltaContext}
       isStreaming={isStreaming}
@@ -512,6 +620,7 @@ export const RunTurn = memo(function RunTurn({
   mountEventsByRunId,
   decisionsByRun,
   pendingPermissionsByRunId,
+  pendingElicitationsByRunId,
   primaryPendingDecisionId,
   agentById,
   agentNameById,
@@ -524,6 +633,9 @@ export const RunTurn = memo(function RunTurn({
   promptCatalog,
   canRetry,
   canEditFromHere,
+  isStopAndEdit = false,
+  canRetract = false,
+  retracting = false,
   editBlockedByActiveRun = false,
   isEditingThisTurn = false,
   canSeekCounsel,
@@ -531,6 +643,7 @@ export const RunTurn = memo(function RunTurn({
   onToggleSeekCounsel,
   onRetryRun,
   onEditFromHere,
+  onRetractRun,
   onUndoRewind,
   onOpenFile,
   onOpenToolOutput,
@@ -557,6 +670,7 @@ export const RunTurn = memo(function RunTurn({
   mountEventsByRunId: Map<string, VaelEvent[]>;
   decisionsByRun: Map<string, DecisionRecord[]>;
   pendingPermissionsByRunId: ReadonlyMap<string, PendingPermissionRequest[]>;
+  pendingElicitationsByRunId: ReadonlyMap<string, PendingElicitationRequest[]>;
   primaryPendingDecisionId: string | null;
   agentById: Map<string, AgentCatalogEntry>;
   agentNameById: Map<string, string>;
@@ -569,6 +683,9 @@ export const RunTurn = memo(function RunTurn({
   promptCatalog: PromptReferenceCatalog;
   canRetry: boolean;
   canEditFromHere: boolean;
+  isStopAndEdit?: boolean;
+  canRetract?: boolean;
+  retracting?: boolean;
   editBlockedByActiveRun?: boolean;
   isEditingThisTurn?: boolean;
   canSeekCounsel?: boolean;
@@ -576,6 +693,7 @@ export const RunTurn = memo(function RunTurn({
   onToggleSeekCounsel?: () => void;
   onRetryRun: (runId: string) => Promise<void>;
   onEditFromHere: (run: RunRecord) => void;
+  onRetractRun?: (run: RunRecord) => Promise<void>;
   onUndoRewind: (rewindId: string) => Promise<void>;
   onOpenFile: (ref: ParsedFileReference) => void;
   onOpenToolOutput: (payload: {
@@ -589,6 +707,7 @@ export const RunTurn = memo(function RunTurn({
   }) => void;
   onOpenInspectorTool: (tool: InspectorToolId) => void;
 }) {
+  const { t, rich, format } = useT();
   const latestIndex = attempts.length - 1;
   const [selectedAttemptIdx, setSelectedAttemptIdx] = useState(latestIndex);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
@@ -688,9 +807,16 @@ export const RunTurn = memo(function RunTurn({
   }, [runEvents, run.summary, run.transcript, liveTranscript, weighedCounsel?.position]);
 
   const isOptimisticRun = isOptimisticRunId(run.id);
+  const canRetractTurn =
+    canRetract &&
+    !isOptimisticRun &&
+    !isEditingThisTurn &&
+    (run.transcript?.tools?.length ?? 0) === 0 &&
+    (liveTranscript?.tools?.length ?? 0) === 0;
   const isStreaming =
     run.status === "queued" || run.status === "running" || run.status === "starting";
   const hasPendingPermission = (pendingPermissionsByRunId.get(run.id)?.length ?? 0) > 0;
+  const hasPendingElicitation = (pendingElicitationsByRunId.get(run.id)?.length ?? 0) > 0;
   const hasPendingDecision = decisions.some((d) => d.status === "pending");
   const activeSubagentCount = useMemo(
     () =>
@@ -711,8 +837,10 @@ export const RunTurn = memo(function RunTurn({
         mountEventCount: runMountEvents.length,
         activeSubagentCount,
         hasPendingPermission,
+        hasPendingElicitation,
         hasPendingDecision,
         hasDeltaContext,
+        t,
       }),
     [
       run,
@@ -720,18 +848,24 @@ export const RunTurn = memo(function RunTurn({
       runMountEvents.length,
       activeSubagentCount,
       hasPendingPermission,
+      hasPendingElicitation,
       hasPendingDecision,
       hasDeltaContext,
+      t,
     ],
   );
   const showLiveClock =
     isStreaming ||
     hasPendingPermission ||
+    hasPendingElicitation ||
     hasPendingDecision ||
     run.status === "waiting_decision" ||
     run.status === "waiting_children";
   const clockPaused =
-    hasPendingPermission || hasPendingDecision || run.status === "waiting_decision";
+    hasPendingPermission ||
+    hasPendingElicitation ||
+    hasPendingDecision ||
+    run.status === "waiting_decision";
   const assistantTextForCopy = useMemo(
     () =>
       blocks
@@ -754,23 +888,24 @@ export const RunTurn = memo(function RunTurn({
       ? (nodeNameById.get(run.nodeId) ?? run.nodeId)
       : null;
   const durationLabel = formatRunDuration(run);
-  const tokenLabel = formatRunTokens(run.tokenUsage);
+  const tokenLabel = formatRunTokens(run.tokenUsage, t);
   const optionEntries = Object.entries(run.providerOptions ?? {});
   const optionValues = Object.values(run.providerOptions ?? {}).filter(Boolean);
   const primarySpeakerLabel = profileDisplayName ?? modelDisplayName ?? agentDisplayName;
   const runConfigTooltip = [
-    profileDisplayName ? `Preset: ${profileDisplayName}` : null,
+    profileDisplayName ? t("tasks.run.presetTooltip", { name: profileDisplayName }) : null,
     agentDisplayName,
     run.model !== "default" ? run.model : null,
-    run.readOnly ? "Read-only" : PERMISSION_MODE_META[run.permissionMode].shortLabel,
+    run.readOnly ? t("tasks.run.readOnly") : getPermissionModeShortLabel(run.permissionMode, t),
     run.cwdScope !== "." ? run.cwdScope : null,
     ...optionEntries.map(([k, v]) => `${k}=${v}`),
   ]
     .filter(Boolean)
     .join(" · ");
+  const routingSourceTag = getRoutingSourceTag(run.routingSource, t);
   const routingTooltip = run.routingReason
-    ? `${ROUTING_SOURCE_TAGS[run.routingSource]}: ${run.routingReason}`
-    : ROUTING_SOURCE_TAGS[run.routingSource];
+    ? `${routingSourceTag}: ${run.routingReason}`
+    : routingSourceTag;
   const brainChanged =
     !isDelegatedChild &&
     prevRun !== null &&
@@ -803,6 +938,7 @@ export const RunTurn = memo(function RunTurn({
             mountEventsByRunId={mountEventsByRunId}
             decisionsByRun={decisionsByRun}
             pendingPermissionsByRunId={pendingPermissionsByRunId}
+            pendingElicitationsByRunId={pendingElicitationsByRunId}
             primaryPendingDecisionId={primaryPendingDecisionId}
             agentById={agentById}
             agentNameById={agentNameById}
@@ -848,10 +984,11 @@ export const RunTurn = memo(function RunTurn({
           blocks={blocks}
           runMountEvents={runMountEvents}
           hasPendingPermission={hasPendingPermission}
+          hasPendingElicitation={hasPendingElicitation}
           hasPendingDecision={hasPendingDecision}
           hasDeltaContext={hasDeltaContext}
           isStreaming={isStreaming}
-          idlePlaceholder="Reading the changes"
+          idlePlaceholder={t("tasks.run.idle.readingChanges")}
           taskId={run.taskId}
           baseDir={run.cwdScope}
           onOpenFile={handleOpenRunFile}
@@ -883,7 +1020,7 @@ export const RunTurn = memo(function RunTurn({
               </span>
               {run.readOnly && (
                 <span className="mono" style={{ fontSize: 11, color: "var(--brand-gold)" }}>
-                  Read-only
+                  {t("tasks.run.readOnly")}
                 </span>
               )}
               {run.cwdScope !== "." && (
@@ -892,11 +1029,13 @@ export const RunTurn = memo(function RunTurn({
                 </span>
               )}
               {crossMachineName && (
-                <span className={styles.crossMachineTag}>Ran on {crossMachineName}</span>
+                <span className={styles.crossMachineTag}>
+                  {t("tasks.run.crossMachine", { machine: crossMachineName })}
+                </span>
               )}
               {run.routingSource !== "legacy" && (
                 <span className={styles.routingTag} title={routingTooltip}>
-                  {ROUTING_SOURCE_TAGS[run.routingSource]}
+                  {routingSourceTag}
                 </span>
               )}
               {showLiveClock && (
@@ -951,7 +1090,7 @@ export const RunTurn = memo(function RunTurn({
                           : "active"
                   }
                 >
-                  {run.status.replace(/_/g, " ")}
+                  {getRunStatusLabel(run.status, t)}
                 </span>
               )}
             </>
@@ -1006,10 +1145,11 @@ export const RunTurn = memo(function RunTurn({
             }
             activeSubagentCount={activeSubagentCount}
             hasPendingPermission={hasPendingPermission}
+            hasPendingElicitation={hasPendingElicitation}
             hasPendingDecision={hasPendingDecision}
             hasDeltaContext={hasDeltaContext}
             isStreaming={isStreaming}
-            idlePlaceholder="Waking subagent"
+            idlePlaceholder={t("tasks.run.idle.wakingSubagent")}
             taskId={run.taskId}
             baseDir={run.cwdScope}
             onOpenFile={handleOpenRunFile}
@@ -1052,17 +1192,30 @@ export const RunTurn = memo(function RunTurn({
               <Popover.Trigger className={styles.handoffBadgeBtn}>
                 <ArrowRightLeft size={11} color="var(--brand-gold)" />
                 <span>
-                  {handoffMeta.mode === "full" ? "Handed off to" : "Context synced to"}{" "}
-                  {profileDisplayName
-                    ? `${profileDisplayName} · ${modelDisplayName ?? agentDisplayName}`
-                    : (modelDisplayName ?? agentDisplayName)}
+                  {handoffMeta.mode === "full"
+                    ? t("tasks.run.handoff.handedOffTo", {
+                        target: profileDisplayName
+                          ? `${profileDisplayName} · ${modelDisplayName ?? agentDisplayName}`
+                          : (modelDisplayName ?? agentDisplayName),
+                      })
+                    : t("tasks.run.handoff.contextSyncedTo", {
+                        target: profileDisplayName
+                          ? `${profileDisplayName} · ${modelDisplayName ?? agentDisplayName}`
+                          : (modelDisplayName ?? agentDisplayName),
+                      })}
                 </span>
                 <span className={styles.handoffMetaPill}>
                   {handoffMeta.includedTurnNumbers.length > 0
                     ? handoffMeta.omittedTurnCount > 0
-                      ? `${handoffMeta.includedTurnNumbers.length}/${handoffMeta.includedTurnNumbers.length + handoffMeta.omittedTurnCount} turns`
-                      : `${handoffMeta.includedTurnNumbers.length} turn${handoffMeta.includedTurnNumbers.length === 1 ? "" : "s"}`
-                    : `${handoffMeta.eventCount} event${handoffMeta.eventCount === 1 ? "" : "s"}`}
+                      ? t("tasks.run.handoff.turnsRatio", {
+                          included: handoffMeta.includedTurnNumbers.length,
+                          total:
+                            handoffMeta.includedTurnNumbers.length + handoffMeta.omittedTurnCount,
+                        })
+                      : t("tasks.run.handoff.turnsCount", {
+                          count: handoffMeta.includedTurnNumbers.length,
+                        })
+                    : t("tasks.run.handoff.eventsCount", { count: handoffMeta.eventCount })}
                 </span>
               </Popover.Trigger>
               <Popover.Portal>
@@ -1073,35 +1226,37 @@ export const RunTurn = memo(function RunTurn({
                   >
                     <div className={styles.handoffPopupTitle}>
                       {handoffMeta.mode === "full"
-                        ? "Provider context handoff"
-                        : "Incremental delta sync"}
+                        ? t("tasks.run.handoff.fullTitle")
+                        : t("tasks.run.handoff.deltaTitle")}
                     </div>
                     <div className={styles.handoffPopupRow}>
-                      <span>Included turns</span>
+                      <span>{t("tasks.run.handoff.includedTurns")}</span>
                       <span className="mono">
                         {handoffMeta.includedTurnNumbers.length > 0
                           ? handoffMeta.includedTurnNumbers.map((n) => `#${n}`).join(", ")
-                          : "None"}
+                          : t("tasks.run.handoff.none")}
                       </span>
                     </div>
                     {handoffMeta.omittedTurnCount > 0 && (
                       <div className={styles.handoffPopupRow}>
-                        <span>Omitted (on-demand via MCP)</span>
+                        <span>{t("tasks.run.handoff.omittedMcp")}</span>
                         <span className="mono">{handoffMeta.omittedTurnCount}</span>
                       </div>
                     )}
                     {handoffMeta.eventCount > 0 && (
                       <div className={styles.handoffPopupRow}>
-                        <span>Workspace events</span>
+                        <span>{t("tasks.run.handoff.workspaceEvents")}</span>
                         <span className="mono">{handoffMeta.eventCount}</span>
                       </div>
                     )}
                     <div className={styles.handoffPopupRow}>
-                      <span>Payload size</span>
+                      <span>{t("tasks.run.handoff.payloadSize")}</span>
                       <span className="mono">
                         {handoffMeta.charCount >= 1000
-                          ? `${(handoffMeta.charCount / 1000).toFixed(1)}k chars`
-                          : `${handoffMeta.charCount} chars`}
+                          ? t("tasks.run.handoff.charsK", {
+                              count: (handoffMeta.charCount / 1000).toFixed(1),
+                            })
+                          : t("tasks.run.handoff.chars", { count: handoffMeta.charCount })}
                       </span>
                     </div>
                   </Popover.Popup>
@@ -1111,10 +1266,17 @@ export const RunTurn = memo(function RunTurn({
           ) : (
             <span className={styles.handoffBadge}>
               <ArrowRightLeft size={11} color="var(--brand-gold)" />
-              {hasDeltaContext ? "Context synced to" : "Switched to"}{" "}
-              {profileDisplayName
-                ? `${profileDisplayName} · ${modelDisplayName ?? agentDisplayName}`
-                : (modelDisplayName ?? agentDisplayName)}
+              {hasDeltaContext
+                ? t("tasks.run.handoff.contextSyncedTo", {
+                    target: profileDisplayName
+                      ? `${profileDisplayName} · ${modelDisplayName ?? agentDisplayName}`
+                      : (modelDisplayName ?? agentDisplayName),
+                  })
+                : t("tasks.run.handoff.switchedTo", {
+                    target: profileDisplayName
+                      ? `${profileDisplayName} · ${modelDisplayName ?? agentDisplayName}`
+                      : (modelDisplayName ?? agentDisplayName),
+                  })}
             </span>
           )}
         </div>
@@ -1125,8 +1287,8 @@ export const RunTurn = memo(function RunTurn({
           <span className={styles.handoffBadge} title={sessionFallback.reason ?? undefined}>
             <RefreshCw size={11} color="var(--brand-gold)" />
             {sessionFallback.requested === "fork"
-              ? "Could not fork the agent session · started fresh with a context handoff"
-              : "Could not resume the agent session · started fresh with a context handoff"}
+              ? t("tasks.run.sessionFallback.fork")
+              : t("tasks.run.sessionFallback.resume")}
           </span>
         </div>
       )}
@@ -1136,9 +1298,9 @@ export const RunTurn = memo(function RunTurn({
           <span className={styles.rewindDividerInner}>
             <History size={11} style={{ flexShrink: 0, opacity: 0.8 }} />
             <span>
-              Rewound {rewindRecord.supersededCount} turn
-              {rewindRecord.supersededCount === 1 ? "" : "s"}
-              {rewindRecord.codeRestored ? ", restored code" : ""}
+              {rewindRecord.codeRestored
+                ? t("tasks.run.rewind.summaryWithCode", { count: rewindRecord.supersededCount })
+                : t("tasks.run.rewind.summary", { count: rewindRecord.supersededCount })}
             </span>
             {canUndoRewind && (
               <button
@@ -1147,7 +1309,7 @@ export const RunTurn = memo(function RunTurn({
                 disabled={undoingRewind}
                 onClick={() => void onUndoRewind(rewindRecord.id)}
               >
-                {undoingRewind ? "Undoing…" : "Undo"}
+                {undoingRewind ? t("tasks.run.rewind.undoing") : t("tasks.run.rewind.undo")}
               </button>
             )}
           </span>
@@ -1182,7 +1344,7 @@ export const RunTurn = memo(function RunTurn({
                   {isEditingThisTurn && !hasUserPromptBubble && (
                     <span className={styles.userTurnEditingBadge}>
                       <Pencil size={10} />
-                      <span>Editing</span>
+                      <span>{t("tasks.run.editingBadge")}</span>
                     </span>
                   )}
                 </div>
@@ -1198,19 +1360,22 @@ export const RunTurn = memo(function RunTurn({
                     {handedReview ? (
                       <HandedPrompt
                         icon={Shield}
-                        linkLabel="Show findings"
+                        linkLabel={t("tasks.run.handedReviewLink")}
                         onShow={() => onShowRun(handedReview.runId)}
                       >
-                        Handed the review of <span className="mono">{handedReview.mountSlug}</span>{" "}
-                        to the Lead
+                        {rich(
+                          "tasks.run.handedReview",
+                          { slug: handedReview.mountSlug },
+                          { mono: (children) => <span className="mono">{children}</span> },
+                        )}
                       </HandedPrompt>
                     ) : weighedCounsel ? (
                       <HandedPrompt
                         icon={Scale}
-                        linkLabel="Show counsel"
+                        linkLabel={t("tasks.run.handedCounselLink")}
                         onShow={() => onShowRun(weighedCounsel.targetRunId)}
                       >
-                        Asked the Lead to weigh the counsel on its answer
+                        {t("tasks.run.handedCounsel")}
                       </HandedPrompt>
                     ) : (
                       <div className={styles.userTurnText}>
@@ -1227,7 +1392,7 @@ export const RunTurn = memo(function RunTurn({
                   {isEditingThisTurn && (
                     <span className={styles.userTurnEditingBadge}>
                       <Pencil size={10} />
-                      <span>Editing</span>
+                      <span>{t("tasks.run.editingBadge")}</span>
                     </span>
                   )}
                 </div>
@@ -1239,6 +1404,7 @@ export const RunTurn = memo(function RunTurn({
                   data-visible={copiedPrompt || copiedRunLink ? "true" : undefined}
                 >
                   {(canEditFromHere || editBlockedByActiveRun) &&
+                    !canRetractTurn &&
                     !isOptimisticRun &&
                     !isEditingThisTurn && (
                       <button
@@ -1246,10 +1412,18 @@ export const RunTurn = memo(function RunTurn({
                         className={styles.userTurnIconBtn}
                         disabled={!canEditFromHere}
                         title={
-                          canEditFromHere ? "Edit from here" : "Stop the current run before editing"
+                          isStopAndEdit
+                            ? t("tasks.run.stopAndEdit")
+                            : canEditFromHere
+                              ? t("tasks.run.editFromHere")
+                              : t("tasks.run.editBlocked")
                         }
                         aria-label={
-                          canEditFromHere ? "Edit from here" : "Stop the current run before editing"
+                          isStopAndEdit
+                            ? t("tasks.run.stopAndEdit")
+                            : canEditFromHere
+                              ? t("tasks.run.editFromHere")
+                              : t("tasks.run.editBlocked")
                         }
                         onClick={() => {
                           if (canEditFromHere) onEditFromHere(run);
@@ -1263,8 +1437,10 @@ export const RunTurn = memo(function RunTurn({
                       type="button"
                       className={styles.userTurnIconBtn}
                       data-copied={copiedRunLink ? "true" : undefined}
-                      title={copiedRunLink ? "Link copied" : "Copy turn link"}
-                      aria-label="Copy turn link"
+                      title={
+                        copiedRunLink ? t("tasks.run.linkCopied") : t("tasks.run.copyTurnLink")
+                      }
+                      aria-label={t("tasks.run.copyTurnLink")}
                       onClick={handleCopyRunLink}
                     >
                       {copiedRunLink ? <Check size={13} /> : <Link2 size={13} />}
@@ -1274,19 +1450,36 @@ export const RunTurn = memo(function RunTurn({
                     type="button"
                     className={styles.userTurnIconBtn}
                     data-copied={copiedPrompt ? "true" : undefined}
-                    title={copiedPrompt ? "Copied" : "Copy message"}
-                    aria-label="Copy message"
+                    title={copiedPrompt ? t("common.actions.copied") : t("tasks.run.copyMessage")}
+                    aria-label={t("tasks.run.copyMessage")}
                     onClick={handleCopyPrompt}
                   >
                     {copiedPrompt ? <Check size={13} /> : <Copy size={13} />}
                   </button>
                 </div>
 
+                {canRetractTurn && onRetractRun && (
+                  <button
+                    type="button"
+                    className={styles.userTurnRetractBtn}
+                    disabled={retracting}
+                    title={t("tasks.detail.undoSend.undoTitle")}
+                    onClick={() => void onRetractRun(run)}
+                  >
+                    <Undo2 size={11.5} />
+                    <span>
+                      {retracting
+                        ? t("tasks.detail.undoSend.undoing")
+                        : t("tasks.detail.undoSend.undo")}
+                    </span>
+                  </button>
+                )}
+
                 <div className={styles.userTurnMeta}>
                   {run.steeredFromRunId && (
                     <span className={styles.userTurnSteeredMeta}>
                       <CornerDownRight size={11} />
-                      <span>Steered</span>
+                      <span>{t("tasks.run.steered")}</span>
                     </span>
                   )}
                   {run.cwdScope !== "." && <span className="mono">{run.cwdScope}</span>}
@@ -1294,7 +1487,7 @@ export const RunTurn = memo(function RunTurn({
                     !rewindRecord.codeRestored &&
                     rewindRecord.supersededCount <= 1 && (
                       <span className={styles.userTurnEditedMeta}>
-                        <span>Edited</span>
+                        <span>{t("tasks.run.edited")}</span>
                         {canUndoRewind && (
                           <button
                             type="button"
@@ -1302,7 +1495,9 @@ export const RunTurn = memo(function RunTurn({
                             disabled={undoingRewind}
                             onClick={() => void onUndoRewind(rewindRecord.id)}
                           >
-                            {undoingRewind ? "Undoing…" : "Undo"}
+                            {undoingRewind
+                              ? t("tasks.run.rewind.undoing")
+                              : t("tasks.run.rewind.undo")}
                           </button>
                         )}
                       </span>
@@ -1328,7 +1523,9 @@ export const RunTurn = memo(function RunTurn({
               {primarySpeakerLabel}
             </strong>
             {crossMachineName && (
-              <span className={styles.crossMachineTag}>Ran on {crossMachineName}</span>
+              <span className={styles.crossMachineTag}>
+                {t("tasks.run.crossMachine", { machine: crossMachineName })}
+              </span>
             )}
             {run.status !== "completed" &&
               !(run.status === "cancelled" && run.interruptedReason === "steered") &&
@@ -1347,21 +1544,23 @@ export const RunTurn = memo(function RunTurn({
                   }
                 >
                   {run.interruptedReason
-                    ? "interrupted"
+                    ? t("tasks.run.status.interrupted")
                     : run.status === "waiting_children" && run.waitingForRunIds.length > 0
-                      ? `Waiting on ${run.waitingForRunIds.length} subagent${run.waitingForRunIds.length > 1 ? "s" : ""}`
-                      : run.status.replace(/_/g, " ")}
+                      ? t("tasks.run.status.waitingChildrenCount", {
+                          count: run.waitingForRunIds.length,
+                        })
+                      : getRunStatusLabel(run.status, t)}
                 </span>
               )}
           </div>
           <div className={ui.row} style={{ gap: 8 }}>
             {attempts.length > 1 && (
-              <span className={styles.attemptPager} title="Switch between retry attempts">
+              <span className={styles.attemptPager} title={t("tasks.run.attempt.pagerTitle")}>
                 <button
                   type="button"
                   className={styles.attemptPagerBtn}
                   disabled={safeIdx === 0}
-                  aria-label="Previous attempt"
+                  aria-label={t("tasks.run.attempt.prevAria")}
                   onClick={() => setSelectedAttemptIdx((i) => Math.max(0, i - 1))}
                 >
                   <ChevronLeft size={11} />
@@ -1373,7 +1572,7 @@ export const RunTurn = memo(function RunTurn({
                   type="button"
                   className={styles.attemptPagerBtn}
                   disabled={safeIdx >= latestIndex}
-                  aria-label="Next attempt"
+                  aria-label={t("tasks.run.attempt.nextAria")}
                   onClick={() => setSelectedAttemptIdx((i) => Math.min(latestIndex, i + 1))}
                 >
                   <ChevronRight size={11} />
@@ -1400,10 +1599,7 @@ export const RunTurn = memo(function RunTurn({
               )
             )}
             <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              {new Date(run.createdAt).toLocaleTimeString([], {
-                hour: "2-digit",
-                minute: "2-digit",
-              })}
+              {format.dateTime(run.createdAt, "time")}
             </span>
           </div>
         </div>
@@ -1426,10 +1622,11 @@ export const RunTurn = memo(function RunTurn({
           suppressStoppedNote={isEditingThisTurn}
           activeSubagentCount={activeSubagentCount}
           hasPendingPermission={hasPendingPermission}
+          hasPendingElicitation={hasPendingElicitation}
           hasPendingDecision={hasPendingDecision}
           hasDeltaContext={hasDeltaContext}
           isStreaming={isStreaming}
-          idlePlaceholder="Waking session"
+          idlePlaceholder={t("tasks.run.idle.wakingSession")}
           taskId={run.taskId}
           baseDir={run.cwdScope}
           onOpenFile={handleOpenRunFile}
@@ -1443,7 +1640,7 @@ export const RunTurn = memo(function RunTurn({
         {isEditingThisTurn && (run.status === "cancelled" || run.status === "failed") ? (
           <div className={styles.editingTurnPlaceholder}>
             <Pencil size={12} />
-            <span>Rewriting in composer below…</span>
+            <span>{t("tasks.run.editingInComposer")}</span>
           </div>
         ) : (
           !isUserStoppedRun(run) &&
@@ -1459,7 +1656,7 @@ export const RunTurn = memo(function RunTurn({
           )
         )}
 
-        {!isStreaming && (canSeekCounsel || assistantTextForCopy.length > 0) && (
+        {!isStreaming && (canSeekCounsel || assistantTextForCopy.length > 0) ? (
           <div className={styles.agentTurnFooter}>
             <div
               className={styles.agentTurnActions}
@@ -1470,8 +1667,8 @@ export const RunTurn = memo(function RunTurn({
                   type="button"
                   className={styles.userTurnIconBtn}
                   data-active={seekingCounsel ? "true" : undefined}
-                  title="Seek counsel from other models"
-                  aria-label="Seek counsel"
+                  title={t("tasks.run.seekCounselTitle")}
+                  aria-label={t("tasks.run.seekCounselAria")}
                   aria-expanded={Boolean(seekingCounsel)}
                   onClick={onToggleSeekCounsel}
                 >
@@ -1483,8 +1680,8 @@ export const RunTurn = memo(function RunTurn({
                   type="button"
                   className={styles.userTurnIconBtn}
                   data-copied={copiedAnswer ? "true" : undefined}
-                  title={copiedAnswer ? "Copied" : "Copy response"}
-                  aria-label="Copy response"
+                  title={copiedAnswer ? t("common.actions.copied") : t("tasks.run.copyResponse")}
+                  aria-label={t("tasks.run.copyResponse")}
                   onClick={handleCopyAnswer}
                 >
                   {copiedAnswer ? <Check size={13} /> : <Copy size={13} />}
@@ -1492,6 +1689,11 @@ export const RunTurn = memo(function RunTurn({
               )}
             </div>
           </div>
+        ) : (
+          isStreaming &&
+          assistantTextForCopy.length > 0 && (
+            <div className={styles.agentTurnFooter} data-streaming-slot="true" aria-hidden="true" />
+          )
         )}
       </div>
 

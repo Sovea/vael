@@ -409,7 +409,8 @@ describe("WorktreeManager", () => {
     );
     expect(await readFile(path.join(linkTarget, "keep.txt"), "utf8")).toBe("outside-safe");
 
-    // 2. Completed task must NOT delete branches even when deleteBranches: true
+    // 2. Completed task defaults to prune_merged: preserves branches with unmerged commits
+    //    even when deleteBranches: true, while pruning already-merged branches.
     const doneTaskId = "task_done01";
     const mDone = await manager.mountRepo({
       taskId: doneTaskId,
@@ -427,6 +428,9 @@ describe("WorktreeManager", () => {
       specMd: "Done spec",
       portSlot: { slotId: 2, portBase: 4200, portEnd: 4299 },
     });
+    await writeFile(path.join(mDone.worktreePath, "unmerged.txt"), "keep me\n", "utf8");
+    await execGit(["add", "unmerged.txt"], mDone.worktreePath);
+    await execGit(["commit", "-m", "unmerged work"], mDone.worktreePath);
 
     const doneRes = await manager.cleanupTask({
       taskId: doneTaskId,
@@ -444,6 +448,7 @@ describe("WorktreeManager", () => {
     });
 
     expect(doneRes.deletedBranches).toEqual([]);
+    expect(doneRes.preservedBranches).toEqual([{ branchName: mDone.branchName, aheadCount: 1 }]);
     expect(await hasGitRef(repoCompleted, `refs/heads/${mDone.branchName}`)).toBe(true);
   });
 
@@ -474,6 +479,7 @@ describe("WorktreeManager", () => {
       taskId,
       mode: "completed" as const,
       deleteBranches: false,
+      branchCleanupPolicy: "keep" as const,
       pgids: [],
       mounts: [{ repoId: "r", sourceGitDir, worktreePath, branchName }],
     };

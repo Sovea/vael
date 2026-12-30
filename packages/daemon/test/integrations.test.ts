@@ -458,6 +458,8 @@ describe("Scoped integration HTTP API", () => {
     const { id } = (await res.json()) as { id: string };
     const input = { ...submit, attachmentIds: [id] };
     expect((await command({ ...input, actorId: "other" })).status).toBe(404);
+    const toolsReady = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
     mock.setHandler(async ({ onEvent }) => {
       await onEvent({ kind: "delta", channel: "thought", text: "private" });
       await onEvent({ kind: "delta", channel: "assistant", text: "working" });
@@ -468,13 +470,17 @@ describe("Scoped integration HTTP API", () => {
           name: "test",
           input: { raw: "private" },
         });
+      toolsReady.resolve();
+      await finish.promise;
       await onEvent({ kind: "delta", channel: "assistant", text: "final" });
       await onEvent({ kind: "finished", stopReason: "end_turn", summary: "private" });
     });
     const first = await accepted(input);
+    // Tool events occupy a page only while the turn is live. Settlement compacts them.
+    const a = await toolsReady.promise.then(() => poll()).finally(() => finish.resolve());
     await cp.waitForRun(String(first.runId));
     expect(cp.getAttachment(id).runId).toBe(first.runId);
-    const a = await poll();
+    expect(a.hasMore).toBe(true);
     const b = await poll(a.cursor);
     expect(a.events.map((e) => e.kind)).toEqual(["turn.started"]);
     expect(b.events).toEqual([
@@ -545,6 +551,37 @@ describe("Scoped integration HTTP API", () => {
     } finally {
       await finish();
     }
+  });
+
+  it("reports waiting without exposing an ACP input request to the bot", async () => {
+    const { base, emit, finish } = await startLiveRun("fixture-acp");
+    try {
+      await emit({ kind: "delta", channel: "assistant", text: "Working draft" });
+      const { runId, taskId } = base;
+      const { nodeId, currentDispatchId } = cp.getRun(runId);
+      const request = {
+        requestId: "input",
+        nodeId,
+        runId,
+        taskId,
+        mode: "url" as const,
+        message: "Private sign-in",
+        url: "https://example.org/private",
+        fields: [],
+        createdAt: Date.now(),
+      };
+      cp.handleNodeElicitationRequest(nodeId, runId, "stale", request);
+      expect(cp.listPendingElicitations(taskId)).toEqual([]);
+      cp.handleNodeElicitationRequest(nodeId, runId, currentDispatchId ?? "", request);
+      expect(cp.listPendingElicitations(taskId)).toEqual([request]);
+      const page = await livePage();
+      expect(page.live).toEqual([{ ...base, state: "waiting" }]);
+      expect(JSON.stringify(page)).not.toContain(request.url);
+      expect(JSON.stringify(page)).not.toContain(request.message);
+    } finally {
+      await finish();
+    }
+    expect(cp.listPendingElicitations(base.taskId)).toEqual([]);
   });
 
   it("limits opt-in activity to recent public categories and states on live and completed replies", async () => {
@@ -630,7 +667,12 @@ describe("Scoped integration HTTP API", () => {
           await emit({ kind: "tool_use", toolCallId, name: "lookup" });
         }
         await emit({ ...delta, text: "Searching" });
-        await emit({ kind: "tool_result", toolCallId: "b", status: "completed" });
+        await emit({
+          kind: "tool_result",
+          toolCallId: "b",
+          status: "completed",
+          output: "private".repeat(2048),
+        });
         await emit({ ...delta, text: "Checking" });
         await emit({ kind: "tool_result", toolCallId: "a", status: "failed" });
         expect((await livePage()).live).toEqual([{ ...base, state: "tools" }]);
@@ -641,6 +683,10 @@ describe("Scoped integration HTTP API", () => {
       } finally {
         await finish();
       }
+      // The full transcript rehydrates large tool payloads. The gateway uses the compact copy.
+      const full = cp.getRun(base.runId).transcript;
+      expect(full?.tools.find((tool) => tool.id === "b")?.output).toBe("private".repeat(2048));
+      expect(full?.lastToolBoundary).toBe(4);
       expect((await poll()).events.at(-1)).toMatchObject({ kind: "turn.completed", text: answer });
     },
   );

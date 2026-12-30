@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import type {
   ArtifactRecord,
   DecisionRecord,
@@ -27,7 +28,7 @@ import ws from "../../styles/workspace-strip.module.css";
 import { AdaptiveOverlay } from "../AdaptiveOverlay.js";
 import { MountedRepoActions } from "./MountedRepoActions.js";
 
-function formatDecisionChoice(decision: DecisionRecord): string {
+function formatDecisionChoice(decision: DecisionRecord, answeredFallback: string): string {
   const matched = decision.selectedOption
     ? decision.options.find((opt) => opt.id === decision.selectedOption)
     : undefined;
@@ -40,7 +41,7 @@ function formatDecisionChoice(decision: DecisionRecord): string {
   if (decision.answerText?.trim()) {
     parts.push(decision.answerText.trim());
   }
-  return parts.join(" — ") || "Answered";
+  return parts.join(" — ") || answeredFallback;
 }
 
 function formatShortBase(baseRef: string | null, defaultBranch?: string): string {
@@ -100,12 +101,13 @@ function DecisionAccordionRow({
   onRefreshTasks: () => Promise<void>;
   onCloseParentPopover?: () => void;
 }) {
+  const { t } = useT();
   const [reasonDraft, setReasonDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const isSuperseded = decision.status === "superseded";
-  const choiceText = formatDecisionChoice(decision);
+  const choiceText = formatDecisionChoice(decision, t("tasks.ambient.decisions.answeredFallback"));
 
   async function handleSupersede() {
     if (busy) return;
@@ -172,15 +174,17 @@ function DecisionAccordionRow({
             }`}
           >
             {isSuperseded
-              ? "Superseded · historical only"
-              : "Active · injected into handoff & review"}
+              ? t("tasks.ambient.decisions.supersededMeta")
+              : t("tasks.ambient.decisions.activeMeta")}
           </span>
           <div className={styles.decisionAnswer}>{choiceText}</div>
 
           {isSuperseded ? (
             <>
               {decision.supersededReason && (
-                <div className={styles.decisionReason}>Reason: {decision.supersededReason}</div>
+                <div className={styles.decisionReason}>
+                  {t("tasks.ambient.decisions.reason", { reason: decision.supersededReason })}
+                </div>
               )}
               {error && <div style={{ fontSize: 11, color: "var(--status-failed)" }}>{error}</div>}
               <div className={styles.decisionActions}>
@@ -193,7 +197,7 @@ function DecisionAccordionRow({
                     onJumpToRun(decision.runId);
                   }}
                 >
-                  Jump
+                  {t("tasks.ambient.decisions.jump")}
                 </button>
                 <button
                   type="button"
@@ -202,7 +206,9 @@ function DecisionAccordionRow({
                   disabled={busy}
                   onClick={() => void handleRestore()}
                 >
-                  {busy ? "Restoring…" : "Restore"}
+                  {busy
+                    ? t("tasks.ambient.decisions.restoring")
+                    : t("tasks.ambient.decisions.restore")}
                 </button>
               </div>
             </>
@@ -211,7 +217,7 @@ function DecisionAccordionRow({
               <input
                 type="text"
                 className={styles.decisionInput}
-                placeholder="Optional reason for superseding…"
+                placeholder={t("tasks.ambient.decisions.supersedePlaceholder")}
                 value={reasonDraft}
                 onChange={(e) => setReasonDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -232,7 +238,7 @@ function DecisionAccordionRow({
                     onJumpToRun(decision.runId);
                   }}
                 >
-                  Jump
+                  {t("tasks.ambient.decisions.jump")}
                 </button>
                 <button
                   type="button"
@@ -241,7 +247,9 @@ function DecisionAccordionRow({
                   disabled={busy}
                   onClick={() => void handleSupersede()}
                 >
-                  {busy ? "Updating…" : "Supersede"}
+                  {busy
+                    ? t("tasks.ambient.decisions.updating")
+                    : t("tasks.ambient.decisions.supersede")}
                 </button>
               </div>
             </>
@@ -263,18 +271,23 @@ function MountRowMeta({
   diffStats?: AmbientRepoDiffStats;
   workerAlias?: string;
 }) {
+  const { t } = useT();
   const isDirect = mount.mountMode === "direct";
   const branchHint = isDirect
     ? mount.branchName && mount.branchName !== "HEAD"
       ? mount.branchName
-      : "local"
+      : t("tasks.ambient.mount.localTag")
     : formatShortBase(mount.baseRef, defaultBranch);
   const hasDiff = Boolean(diffStats && (diffStats.additions > 0 || diffStats.deletions > 0));
 
   return (
     <span className={styles.rowMeta}>
       {workerAlias && (
-        <span className={styles.workerDot} title={`Running: ${workerAlias}`} aria-hidden="true" />
+        <span
+          className={styles.workerDot}
+          title={t("tasks.ambient.mount.runningWorker", { alias: workerAlias })}
+          aria-hidden="true"
+        />
       )}
       {hasDiff && diffStats ? (
         <>
@@ -319,6 +332,7 @@ function WideAmbientMountRow({
   onUnmount: () => void;
   onRetargeted: () => void;
 }) {
+  const { t } = useT();
   const [open, setOpen] = useState(false);
   const [retargeting, setRetargeting] = useState(false);
   const isDirect = mount.mountMode === "direct";
@@ -336,7 +350,10 @@ function WideAmbientMountRow({
         title={
           isDirect
             ? `${mount.mountSlug} (${mount.worktreePath})`
-            : `${mount.mountSlug} · branch ${mount.branchName}`
+            : t("tasks.ambient.mount.branchTitle", {
+                slug: mount.mountSlug,
+                branch: mount.branchName,
+              })
         }
       >
         <span className={styles.rowLeft}>
@@ -352,7 +369,11 @@ function WideAmbientMountRow({
       </AdaptiveOverlay.Trigger>
 
       <AdaptiveOverlay.Content
-        title={retargeting ? `Switch branch · ${mount.mountSlug}` : mount.mountSlug}
+        title={
+          retargeting
+            ? t("tasks.ambient.mount.switchBranchTitle", { slug: mount.mountSlug })
+            : mount.mountSlug
+        }
         side="left"
         align="start"
         sideOffset={8}
@@ -397,7 +418,7 @@ export function TaskAmbientCard({
   unmountingSlug,
   inPopover = false,
   renderQuickMountContent,
-  quickMountTitle = "Mount repository",
+  quickMountTitle,
   onQuickMountOpenChange,
   onJumpToRun,
   onFocusScope,
@@ -408,6 +429,8 @@ export function TaskAmbientCard({
   onRefreshTasks,
   onCloseParentPopover,
 }: TaskAmbientCardProps) {
+  const { t } = useT();
+  const resolvedQuickMountTitle = quickMountTitle ?? t("tasks.ambient.mount.mountRepo");
   const [expandedDecisionId, setExpandedDecisionId] = useState<string | null>(null);
   const [wideQuickMountOpen, setWideQuickMountOpen] = useState(false);
   const [drill, setDrill] = useState<PopoverDrillState>({ kind: "root" });
@@ -428,7 +451,7 @@ export function TaskAmbientCard({
             defaultFetchRemote={defaultFetchRemote}
             isClosed={isClosed}
             unmounting={unmountingSlug === focusedMount.mountSlug}
-            backLabel="Context"
+            backLabel={t("tasks.ambient.backToContext")}
             onBack={() => setDrill({ kind: "root" })}
             onFocusScope={() => {
               onFocusScope(`repos/${focusedMount.mountSlug}`);
@@ -463,9 +486,9 @@ export function TaskAmbientCard({
             }}
           >
             <ChevronLeft size={13} />
-            <span>Context</span>
+            <span>{t("tasks.ambient.backToContext")}</span>
           </button>
-          <span className={styles.groupCount}>{quickMountTitle}</span>
+          <span className={styles.groupCount}>{resolvedQuickMountTitle}</span>
         </div>
         {renderQuickMountContent(
           () => {
@@ -499,7 +522,7 @@ export function TaskAmbientCard({
   return (
     <div className={`${styles.card} ${inPopover ? styles.cardInPopover : ""}`}>
       {/* 1. Workspace Block (Host + Mounted Repos + Searchable Quick Mount) */}
-      <section className={styles.group} aria-label="Task workspace">
+      <section className={styles.group} aria-label={t("tasks.ambient.aria.taskWorkspace")}>
         {primaryNode && (
           <div className={styles.rowStatic}>
             <span className={styles.rowLeft}>
@@ -513,7 +536,13 @@ export function TaskAmbientCard({
                 }`}
                 aria-hidden="true"
               />
-              <span>{primaryNode.status}</span>
+              <span>
+                {primaryNode.status === "online"
+                  ? t("tasks.ambient.node.online")
+                  : primaryNode.status === "draining"
+                    ? t("tasks.ambient.node.draining")
+                    : t("tasks.ambient.node.offline")}
+              </span>
             </span>
           </div>
         )}
@@ -574,7 +603,10 @@ export function TaskAmbientCard({
                 type="button"
                 className={styles.rowBtn}
                 disabled={Boolean(mountingSlug)}
-                title={`Mount related repository ${sug.repo.slug} (${sug.badgeText})`}
+                title={t("tasks.ambient.mount.relatedTitle", {
+                  slug: sug.repo.slug,
+                  badge: sug.badgeText,
+                })}
                 onClick={() => {
                   onCloseParentPopover?.();
                   onQuickMountRepo(sug.repo.slug);
@@ -583,7 +615,9 @@ export function TaskAmbientCard({
                 <span className={styles.rowLeft}>
                   <Plus size={12} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
                   <span className={`${styles.rowLabel} mono`}>
-                    {isMounting ? `Mounting ${sug.repo.slug}…` : sug.repo.slug}
+                    {isMounting
+                      ? t("tasks.ambient.mount.mounting", { slug: sug.repo.slug })
+                      : sug.repo.slug}
                   </span>
                 </span>
                 <span className={styles.rowMeta}>{sug.badgeText}</span>
@@ -604,7 +638,7 @@ export function TaskAmbientCard({
               >
                 <span className={styles.rowLeft}>
                   <Plus size={12} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
-                  <span className={styles.rowLabel}>Mount repository</span>
+                  <span className={styles.rowLabel}>{t("tasks.ambient.mount.mountRepo")}</span>
                 </span>
                 <span className={styles.rowMeta}>
                   <ChevronRight size={12} />
@@ -621,11 +655,11 @@ export function TaskAmbientCard({
                 <AdaptiveOverlay.Trigger className={styles.rowBtn}>
                   <span className={styles.rowLeft}>
                     <Plus size={12} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
-                    <span className={styles.rowLabel}>Mount repository</span>
+                    <span className={styles.rowLabel}>{t("tasks.ambient.mount.mountRepo")}</span>
                   </span>
                 </AdaptiveOverlay.Trigger>
                 <AdaptiveOverlay.Content
-                  title={quickMountTitle}
+                  title={resolvedQuickMountTitle}
                   side="left"
                   align="start"
                   sideOffset={8}
@@ -650,7 +684,7 @@ export function TaskAmbientCard({
             >
               <span className={styles.rowLeft}>
                 <Plus size={12} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
-                <span className={styles.rowLabel}>Mount repository</span>
+                <span className={styles.rowLabel}>{t("tasks.ambient.mount.mountRepo")}</span>
               </span>
             </button>
           ))}
@@ -658,11 +692,14 @@ export function TaskAmbientCard({
 
       {/* 3. Decisions (Inline Accordion) & Artifacts */}
       {showGovernanceGroup && (
-        <section className={styles.group} aria-label="Decisions and artifacts">
+        <section
+          className={styles.group}
+          aria-label={t("tasks.ambient.aria.decisionsAndArtifacts")}
+        >
           {settledDecisions.length > 0 && (
             <>
               <div className={styles.groupHead}>
-                <span>Decisions</span>
+                <span>{t("tasks.ambient.decisions.heading")}</span>
                 <span className={styles.groupCount}>{activeDecisionCount}</span>
               </div>
               {settledDecisions.slice(-5).map((dec) => (
@@ -687,7 +724,7 @@ export function TaskAmbientCard({
                 className={styles.groupHead}
                 style={settledDecisions.length > 0 ? { marginTop: 6 } : undefined}
               >
-                <span>Artifacts</span>
+                <span>{t("tasks.ambient.artifacts.heading")}</span>
                 <span className={styles.groupCount}>{sortedArtifacts.length}</span>
               </div>
               {sortedArtifacts.slice(0, 3).map((art) => {
@@ -698,7 +735,12 @@ export function TaskAmbientCard({
                     type="button"
                     className={`${styles.rowBtn} ${isStale ? styles.rowWarn : ""}`}
                     title={
-                      isStale ? `${art.title} — stale in ${art.staleRepos.join(", ")}` : art.title
+                      isStale
+                        ? t("tasks.ambient.artifacts.staleTitle", {
+                            title: art.title,
+                            repos: art.staleRepos.join(", "),
+                          })
+                        : art.title
                     }
                     onClick={() => {
                       onCloseParentPopover?.();
@@ -715,7 +757,9 @@ export function TaskAmbientCard({
                     </span>
                     <span className={styles.rowMeta}>
                       {isStale ? (
-                        <span className={styles.staleBadge}>stale</span>
+                        <span className={styles.staleBadge}>
+                          {t("tasks.ambient.artifacts.staleBadge")}
+                        </span>
                       ) : (
                         (art.status ?? art.kind)
                       )}

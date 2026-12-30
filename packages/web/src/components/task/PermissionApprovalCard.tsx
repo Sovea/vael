@@ -1,3 +1,4 @@
+import { useT } from "@vael/i18n/react";
 import type { PendingPermissionRequest } from "@vael/shared";
 import { Shield, ShieldCheck } from "lucide-react";
 import * as m from "motion/react-m";
@@ -23,6 +24,7 @@ export function PermissionApprovalCard({
   request: PendingPermissionRequest;
   canSwitchToFullAuto?: boolean;
 }) {
+  const { t } = useT();
   const respondRunPermission = useVaelStore((s) => s.respondRunPermission);
   const updateRunPermissionMode = useVaelStore((s) => s.updateRunPermissionMode);
   const [submitting, setSubmitting] = useState(false);
@@ -45,10 +47,10 @@ export function PermissionApprovalCard({
     try {
       const res = await updateRunPermissionMode(request.runId, "full_auto");
       toast.success(
-        "Switched turn to Auto-All",
+        t("tasks.permission.autoAllToastTitle"),
         res.autoApprovedCount > 0
-          ? `${res.autoApprovedCount} pending approval${res.autoApprovedCount === 1 ? "" : "s"} auto-approved; future turns stay on Auto-All.`
-          : "Current turn and future turns are now set to Auto-All.",
+          ? t("tasks.permission.autoAllToastBodyWithCount", { count: res.autoApprovedCount })
+          : t("tasks.permission.autoAllToastBodyDefault"),
       );
     } finally {
       setSubmitting(false);
@@ -66,11 +68,11 @@ export function PermissionApprovalCard({
       <div className={ui.rowBetween}>
         <div className={ui.row} style={{ gap: 7 }}>
           <Shield size={14} color="var(--status-approval)" />
-          <strong style={{ fontSize: 13.5, fontWeight: 620 }}>Tool approval needed</strong>
+          <strong style={{ fontSize: 13.5, fontWeight: 620 }}>{t("tasks.permission.title")}</strong>
           {request.toolKind && <span className={ui.monoChip}>{request.toolKind}</span>}
         </div>
         <span style={{ fontSize: 11.5, fontWeight: 560, color: "var(--status-approval)" }}>
-          Waiting for approval
+          {t("tasks.permission.waiting")}
         </span>
       </div>
 
@@ -99,7 +101,7 @@ export function PermissionApprovalCard({
                 disabled={submitting}
                 onClick={() => void decide({ optionId: opt.optionId })}
               >
-                {opt.name || (isAllow ? "Allow" : "Reject")}
+                {opt.name || (isAllow ? t("tasks.permission.allow") : t("tasks.permission.reject"))}
               </button>
             );
           })
@@ -111,7 +113,7 @@ export function PermissionApprovalCard({
               disabled={submitting}
               onClick={() => void decide({ decision: "allow_once" })}
             >
-              Allow once
+              {t("tasks.permission.allowOnce")}
             </button>
             <button
               type="button"
@@ -119,7 +121,7 @@ export function PermissionApprovalCard({
               disabled={submitting}
               onClick={() => void decide({ decision: "allow_always" })}
             >
-              Allow for run
+              {t("tasks.permission.allowForRun")}
             </button>
             <button
               type="button"
@@ -127,7 +129,7 @@ export function PermissionApprovalCard({
               disabled={submitting}
               onClick={() => void decide({ decision: "reject" })}
             >
-              Reject
+              {t("tasks.permission.reject")}
             </button>
           </>
         )}
@@ -136,11 +138,11 @@ export function PermissionApprovalCard({
             type="button"
             className={ui.btn}
             disabled={submitting}
-            title="Approves pending tool requests and switches this turn and future turns to Auto-All"
+            title={t("tasks.permission.switchToAutoAllTitle")}
             onClick={() => void switchTurnToAutoAll()}
           >
             <ShieldCheck size={12} color="var(--accent-interactive)" />
-            <span>Switch turn to Auto-All</span>
+            <span>{t("tasks.permission.switchToAutoAll")}</span>
           </button>
         )}
       </div>
